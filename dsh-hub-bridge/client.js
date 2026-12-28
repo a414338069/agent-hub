@@ -1,27 +1,91 @@
 (function () {
   // Same-origin relative base: the settings page resolves it against document.baseURI.
   const API_BASE = 'api/dsh-hub-bridge'
+  const STYLE_ID = 'dsh-hub-bridge-settings-css'
   const CONNECTION_LABELS = {
     connected: '桥接：已连接',
     connecting: '桥接：连接中',
     disconnected: '桥接：已断开',
   }
 
-  const sectionStyle = { display: 'flex', flexDirection: 'column', gap: '4px' }
-  const fieldStyle = { display: 'flex', flexDirection: 'column', gap: '6px', marginBottom: '12px' }
-  const fieldsetStyle = {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: '4px',
-    border: '1px solid #d0d7de',
-    borderRadius: '6px',
-    padding: '10px 12px',
-    margin: '0 0 12px',
+  // Scoped stylesheet following DSH's native --dsw-* design tokens (Light/Dark aware).
+  const STYLE_CSS = [
+    '.ahb-wrap{width:100%;max-width:680px;display:flex;flex-direction:column;gap:16px;color:var(--dsw-alias-label-primary,#1f2328);font-family:var(--dsw-font-family,inherit);font-size:var(--dsh-content-font-size-secondary,13px);line-height:20px}',
+    '.ahb-wrap,.ahb-wrap *{box-sizing:border-box}',
+    '.ahb-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex-wrap:wrap}',
+    '.ahb-head-main{display:flex;align-items:center;gap:12px;min-width:0}',
+    '.ahb-head-icon{flex:none;width:36px;height:36px;border-radius:10px;display:grid;place-items:center;color:var(--dsw-alias-brand-primary,var(--dsw-alias-state-business-primary,#0f766e));background:var(--dsw-alias-bg-layer-2,rgba(15,118,110,.08));border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.22))}',
+    '.ahb-head-text{display:flex;flex-direction:column;gap:2px;min-width:0}',
+    '.ahb-head-title{margin:0;font-size:16px;font-weight:600;line-height:22px;color:var(--dsw-alias-label-primary,#1f2328)}',
+    '.ahb-head-sub{margin:0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary,#656d76)}',
+    '.ahb-status{margin:0;flex:none;display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:500;line-height:16px;border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.25));background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.06));color:var(--dsw-alias-label-secondary,#57606a);max-width:100%;overflow-wrap:anywhere}',
+    '.ahb-status::before{content:"";flex:none;width:7px;height:7px;border-radius:50%;background:currentColor}',
+    '.ahb-status[data-state="connected"]{color:var(--dsw-alias-state-success-primary,#1a7f37);border-color:color-mix(in srgb,var(--dsw-alias-state-success-primary,#1a7f37) 28%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-success-primary,#1a7f37) 9%,transparent)}',
+    '.ahb-status[data-state="connecting"]{color:var(--dsw-alias-state-warn-primary,#9a6700);border-color:color-mix(in srgb,var(--dsw-alias-state-warn-primary,#9a6700) 28%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-warn-primary,#9a6700) 9%,transparent)}',
+    '.ahb-status[data-state="disconnected"]{color:var(--dsw-alias-state-error-primary,#cf222e);border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary,#cf222e) 28%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#cf222e) 9%,transparent)}',
+    '.ahb-group{display:flex;flex-direction:column;gap:6px}',
+    '.ahb-sec-title{margin:0;padding:0 2px;font-size:12px;font-weight:600;line-height:18px;color:var(--dsw-alias-label-secondary,#57606a);letter-spacing:.02em}',
+    '.ahb-card{border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.25));background:var(--dsw-alias-bg-layer-3,rgba(128,128,128,.04));border-radius:var(--dsw-radius-md,10px);overflow:hidden}',
+    '.ahb-fieldset{border:0;margin:0;padding:0;min-width:0}',
+    '.ahb-card-legend{float:left;width:100%;padding:10px 14px;border-bottom:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.25));background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.04));font-size:12px;font-weight:600;line-height:18px;color:var(--dsw-alias-label-secondary,#57606a);letter-spacing:.02em}',
+    '.ahb-card-legend+*{clear:both}',
+    '.ahb-row{display:flex;flex-direction:column;gap:6px;padding:12px 14px}',
+    '.ahb-row+.ahb-row{border-top:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.25))}',
+    '.ahb-field{display:flex;flex-direction:column;gap:6px;min-width:0}',
+    '.ahb-label-text{font-size:13px;font-weight:500;line-height:20px;color:var(--dsw-alias-label-primary,#1f2328)}',
+    '.ahb-field-hint{font-size:12px;font-weight:400;line-height:17px;color:var(--dsw-alias-label-tertiary,#656d76)}',
+    '.ahb-grid-2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;padding:12px 14px}',
+    '.ahb-grid-2+.ahb-row{border-top:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.25))}',
+    '@media (max-width:520px){.ahb-grid-2{grid-template-columns:minmax(0,1fr)}}',
+    '.ahb-inline-bar{display:flex;gap:8px;align-items:center}',
+    '.ahb-inline-bar .ahb-input{flex:1 1 auto;min-width:0}',
+    '.ahb-input,.ahb-select{width:100%;height:34px;padding:0 10px;border:1px solid var(--dsw-alias-border-l3,rgba(128,128,128,.32));border-radius:var(--dsw-radius-sm,8px);background:var(--dsw-alias-bg-layer-1,#ffffff);color:var(--dsw-alias-label-primary,#1f2328);font-size:13px;font-family:inherit;line-height:20px;outline:none;transition:border-color .15s ease,box-shadow .15s ease}',
+    '.ahb-input:hover,.ahb-select:hover{border-color:var(--dsw-alias-label-tertiary,rgba(128,128,128,.55))}',
+    '.ahb-input:focus,.ahb-select:focus{border-color:var(--dsw-alias-brand-primary,var(--dsw-alias-state-business-primary,#1f6feb));box-shadow:0 0 0 2px color-mix(in srgb,var(--dsw-alias-brand-primary,var(--dsw-alias-state-business-primary,#1f6feb)) 18%,transparent)}',
+    '.ahb-mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px}',
+    '.ahb-select{padding-right:28px;cursor:pointer;appearance:none;-webkit-appearance:none;background-image:url("data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 width=%2712%27 height=%2712%27 viewBox=%270 0 24 24%27 fill=%27none%27 stroke=%27%23656d76%27 stroke-width=%272%27 stroke-linecap=%27round%27 stroke-linejoin=%27round%27%3E%3Cpolyline points=%276 9 12 15 18 9%27/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 10px center;background-size:12px 12px}',
+    '.ahb-btn{flex:none;height:34px;padding:0 14px;border:1px solid var(--dsw-alias-border-l3,rgba(128,128,128,.35));border-radius:var(--dsw-radius-sm,8px);background:var(--dsw-alias-bg-layer-1,transparent);color:var(--dsw-alias-label-primary,#1f2328);font-size:13px;font-weight:500;font-family:inherit;line-height:1;cursor:pointer;white-space:nowrap;transition:background .15s ease,border-color .15s ease,opacity .15s ease}',
+    '.ahb-btn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.08))}',
+    '.ahb-btn:active:not(:disabled){background:var(--dsw-alias-interactive-bg-active,rgba(128,128,128,.14))}',
+    '.ahb-btn:disabled{opacity:.5;cursor:default}',
+    '.ahb-btn--primary{background:var(--dsw-alias-brand-primary,var(--dsw-alias-state-business-primary,#1f6feb));color:var(--dsw-alias-label-on-color,#ffffff);border-color:transparent;min-width:88px}',
+    '.ahb-btn--primary:hover:not(:disabled){background:var(--dsw-alias-brand-primary,var(--dsw-alias-state-business-primary,#1f6feb));opacity:.9}',
+    '.ahb-hint{margin:0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary,#656d76)}',
+    '.ahb-notice{margin:0;padding:8px 14px;border-top:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.25));background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.04));font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary,#57606a)}',
+    '.ahb-feedback{margin:2px 0 0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary,#57606a)}',
+    '.ahb-feedback[data-ok="true"]{color:var(--dsw-alias-state-success-primary,#1a7f37)}',
+    '.ahb-feedback[data-ok="false"]{color:var(--dsw-alias-state-error-primary,#cf222e)}',
+    '.ahb-alert{margin:0;padding:9px 12px;border-radius:var(--dsw-radius-sm,8px);border-left:3px solid var(--dsw-alias-state-error-primary,#cf222e);background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#cf222e) 8%,transparent);color:var(--dsw-alias-state-error-primary,#cf222e);font-size:13px;line-height:19px}',
+    '.ahb-footer{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding-top:2px}',
+    '.ahb-toast{padding:9px 12px;border-radius:var(--dsw-radius-sm,8px);background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.06));border-left:3px solid var(--dsw-alias-border-l3,rgba(128,128,128,.4));display:flex;flex-direction:column;gap:2px}',
+    '.ahb-toast p{margin:0;font-size:12.5px;line-height:18px;color:var(--dsw-alias-label-primary,#1f2328)}',
+    '.ahb-toast[data-kind="success"]{border-left-color:var(--dsw-alias-state-success-primary,#1a7f37)}',
+    '.ahb-toast[data-kind="warn"]{border-left-color:var(--dsw-alias-state-warn-primary,#9a6700)}',
+    '.ahb-toast[data-kind="error"]{border-left-color:var(--dsw-alias-state-error-primary,#cf222e)}',
+    '.ahb-toast[data-kind="error"] p{color:var(--dsw-alias-state-error-primary,#cf222e)}',
+    '.ahb-state-card{padding:16px 14px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}',
+    '.ahb-state-text{margin:0;font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary,#57606a)}',
+  ].join('')
+
+  function ensureStyles() {
+    if (
+      typeof document === 'undefined' ||
+      !document ||
+      typeof document.createElement !== 'function' ||
+      !document.head
+    ) {
+      return null
+    }
+    if (typeof document.getElementById === 'function') {
+      const existing = document.getElementById(STYLE_ID)
+      if (existing) return existing
+    }
+    const style = document.createElement('style')
+    style.id = STYLE_ID
+    style.textContent = STYLE_CSS
+    document.head.appendChild(style)
+    return style
   }
-  const inputStyle = { padding: '6px 8px', fontSize: '14px' }
-  const rowStyle = { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }
-  const hintStyle = { color: '#57606a', fontSize: '12px', margin: '4px 0' }
-  const errorStyle = { color: '#cf222e', fontSize: '13px', margin: '4px 0' }
 
   function errorMessage(error) {
     return error && typeof error.message === 'string' ? error.message : String(error)
@@ -118,6 +182,13 @@
     return `跟随 DSH 全局默认（当前：${defaultModel.provider}/${defaultModel.model}${effort}）`
   }
 
+  function connectionStateOf(status) {
+    const state = status?.connection?.state
+    return state === 'connected' || state === 'connecting' || state === 'disconnected'
+      ? state
+      : 'unknown'
+  }
+
   function connectionText(status) {
     const connection = status?.connection ?? {}
     const base = CONNECTION_LABELS[connection.state] ?? '桥接：未知'
@@ -174,6 +245,29 @@
       const { useState, useEffect, useMemo, useCallback } = React
       const h = React.createElement
 
+      function renderHeader(statusNode) {
+        return h('header', { className: 'ahb-head' },
+          h('div', { className: 'ahb-head-main' },
+            h('span', { className: 'ahb-head-icon', 'aria-hidden': 'true' },
+              h('svg', {
+                width: 20,
+                height: 20,
+                viewBox: '0 0 24 24',
+                fill: 'none',
+                stroke: 'currentColor',
+                strokeWidth: 1.8,
+                strokeLinecap: 'round',
+                strokeLinejoin: 'round',
+              },
+                h('polygon', { points: '12 2.5 16.2 5 16.2 9.8 12 12.2 7.8 9.8 7.8 5' }),
+                h('polygon', { points: '7.8 12.2 12 14.6 12 19.4 7.8 21.8 3.6 19.4 3.6 14.6' }),
+                h('polygon', { points: '16.2 12.2 20.4 14.6 20.4 19.4 16.2 21.8 12 19.4 12 14.6' }))),
+            h('div', { className: 'ahb-head-text' },
+              h('h2', { className: 'ahb-head-title' }, 'Agent Hub 桥接'),
+              h('p', { className: 'ahb-head-sub' }, '配置交付席独立模型、本地中台地址与接力轮转阈值'))),
+          statusNode ?? null)
+      }
+
       function AgentHubBridgeSection() {
         const [loading, setLoading] = useState(true)
         const [loadError, setLoadError] = useState(null)
@@ -191,6 +285,10 @@
         const [testResult, setTestResult] = useState(null)
         const [saving, setSaving] = useState(false)
         const [saveMessage, setSaveMessage] = useState(null)
+
+        useEffect(() => {
+          ensureStyles()
+        }, [])
 
         // State setters are stable, so an empty dependency list keeps the mount fetch to once.
         const loadState = useCallback(async ({ silent = false } = {}) => {
@@ -325,66 +423,91 @@
           try {
             const result = await apiRequest('config', { method: 'POST', body: payload })
             const notice = result?.persisted === false ? `未持久化：${result?.notice ?? ''}` : null
-            setSaveMessage({ text: '已保存并立即生效。', notice })
+            setSaveMessage({ kind: notice ? 'warn' : 'success', text: '已保存并立即生效。', notice })
             await loadState({ silent: true })
           } catch (error) {
-            setSaveMessage({ text: `保存失败：${errorMessage(error)}`, notice: null })
+            setSaveMessage({ kind: 'error', text: `保存失败：${errorMessage(error)}`, notice: null })
           } finally {
             setSaving(false)
           }
         }
 
         if (loading) {
-          return h('section', { style: sectionStyle },
-            h('p', null, '正在读取桥接配置…'))
+          return h('section', { className: 'ahb-wrap' },
+            renderHeader(null),
+            h('div', { className: 'ahb-card ahb-state-card' },
+              h('p', { className: 'ahb-state-text' }, '正在读取桥接配置…')))
         }
 
         if (loadError && !server) {
-          return h('section', { style: sectionStyle },
-            h('p', { role: 'alert', style: errorStyle }, `读取失败：${loadError}`),
-            h('button', { type: 'button', onClick: () => { loadState() } }, '重试'))
+          return h('section', { className: 'ahb-wrap' },
+            renderHeader(null),
+            h('div', { className: 'ahb-card ahb-state-card' },
+              h('p', { role: 'alert', className: 'ahb-alert', style: { flex: '1 1 200px' } }, `读取失败：${loadError}`),
+              h('button', {
+                type: 'button',
+                className: 'ahb-btn',
+                onClick: () => { loadState() },
+              }, '重试')))
         }
 
-        const children = []
+        const statusBadge = h('p', {
+          className: 'ahb-status',
+          'data-state': connectionStateOf(server?.status),
+        }, connectionText(server?.status))
 
+        const catalogNotice = server?.catalogNotice
+        let modelSection
         if (catalog.length === 0) {
-          children.push(
-            h('fieldset', { key: 'manual', style: fieldsetStyle },
-              h('legend', null, '手动填写'),
-              h('label', { style: fieldStyle }, 'Provider',
-                h('input', {
-                  type: 'text',
-                  'aria-label': 'Provider',
-                  value: manualProvider,
-                  onChange: (event) => {
-                    setManualProvider(event.target.value)
-                    setValidationError(null)
-                  },
-                  style: inputStyle,
-                })),
-              h('label', { style: fieldStyle }, 'Model',
-                h('input', {
-                  type: 'text',
-                  'aria-label': 'Model',
-                  value: manualModel,
-                  onChange: (event) => {
-                    setManualModel(event.target.value)
-                    setValidationError(null)
-                  },
-                  style: inputStyle,
-                })),
-              h('label', { style: fieldStyle }, '思考强度',
-                h('input', {
-                  type: 'text',
-                  'aria-label': '思考强度',
-                  value: manualEffort,
-                  onChange: (event) => {
-                    setManualEffort(event.target.value)
-                    setValidationError(null)
-                  },
-                  style: inputStyle,
-                }))),
-          )
+          modelSection = h('div', { key: 'model-group', className: 'ahb-group' },
+            h('div', { className: 'ahb-card' },
+              h('fieldset', { key: 'manual', className: 'ahb-fieldset' },
+                h('legend', { className: 'ahb-card-legend' }, '手动填写'),
+                h('div', { className: 'ahb-grid-2' },
+                  h('label', { className: 'ahb-field' },
+                    h('span', { className: 'ahb-label-text' }, 'Provider'),
+                    h('input', {
+                      type: 'text',
+                      className: 'ahb-input ahb-mono',
+                      'aria-label': 'Provider',
+                      placeholder: '例如 deepseek',
+                      value: manualProvider,
+                      onChange: (event) => {
+                        setManualProvider(event.target.value)
+                        setValidationError(null)
+                      },
+                    })),
+                  h('label', { className: 'ahb-field' },
+                    h('span', { className: 'ahb-label-text' }, 'Model'),
+                    h('input', {
+                      type: 'text',
+                      className: 'ahb-input ahb-mono',
+                      'aria-label': 'Model',
+                      placeholder: '例如 deepseek-chat',
+                      value: manualModel,
+                      onChange: (event) => {
+                        setManualModel(event.target.value)
+                        setValidationError(null)
+                      },
+                    }))),
+                h('div', { className: 'ahb-row' },
+                  h('label', { className: 'ahb-field' },
+                    h('span', { className: 'ahb-label-text' }, '思考强度'),
+                    h('span', { className: 'ahb-field-hint' }, '可选；留空使用模型默认设置'),
+                    h('input', {
+                      type: 'text',
+                      className: 'ahb-input',
+                      'aria-label': '思考强度',
+                      placeholder: '例如 high / medium / low',
+                      value: manualEffort,
+                      onChange: (event) => {
+                        setManualEffort(event.target.value)
+                        setValidationError(null)
+                      },
+                    })))),
+              catalogNotice !== null && catalogNotice !== undefined
+                ? h('p', { key: 'catalog-notice', className: 'ahb-notice' }, catalogNotice)
+                : null))
         } else {
           const options = [
             h('option', { key: 'default', value: '' }, formatDefaultModel(server?.defaultModel ?? null)),
@@ -409,105 +532,139 @@
               }, label),
             )
           }
-          children.push(
-            h('label', { key: 'model', style: fieldStyle }, '交付席执行模型',
-              h('select', {
-                'aria-label': '交付席执行模型',
-                value: modelValue,
-                onChange: handleModelChange,
-                style: inputStyle,
-              }, options)),
-          )
-          if (selectedEfforts.length > 0) {
-            children.push(
-              h('label', { key: 'effort', style: fieldStyle }, '思考强度',
-                h('select', {
-                  'aria-label': '思考强度',
-                  value: effectiveEffort,
+          modelSection = h('div', { key: 'model-group', className: 'ahb-group' },
+            h('h3', { className: 'ahb-sec-title' }, '交付席模型'),
+            h('div', { className: 'ahb-card' },
+              h('div', { className: 'ahb-row' },
+                h('label', { className: 'ahb-field' },
+                  h('span', { className: 'ahb-label-text' }, '交付席执行模型'),
+                  h('span', { className: 'ahb-field-hint' }, '仅作用于后续认领或恢复的交付会话，不影响运行中的会话'),
+                  h('select', {
+                    className: 'ahb-select',
+                    'aria-label': '交付席执行模型',
+                    value: modelValue,
+                    onChange: handleModelChange,
+                  }, options))),
+              selectedEfforts.length > 0
+                ? h('div', { className: 'ahb-row' },
+                  h('label', { className: 'ahb-field' },
+                    h('span', { className: 'ahb-label-text' }, '思考强度'),
+                    h('select', {
+                      className: 'ahb-select',
+                      'aria-label': '思考强度',
+                      value: effectiveEffort,
+                      onChange: (event) => {
+                        setEffort(event.target.value)
+                        setValidationError(null)
+                      },
+                    }, selectedEfforts.map((entry) =>
+                      h('option', { key: entry.id, value: entry.id }, entry.name ?? entry.id)))))
+                : null,
+              catalogNotice !== null && catalogNotice !== undefined
+                ? h('p', { key: 'catalog-notice', className: 'ahb-notice' }, catalogNotice)
+                : null))
+        }
+
+        const connectionSection = h('div', { key: 'conn-group', className: 'ahb-group' },
+          h('h3', { className: 'ahb-sec-title' }, '中台连接'),
+          h('div', { className: 'ahb-card' },
+            h('div', { className: 'ahb-row' },
+              h('label', { className: 'ahb-field' },
+                h('span', { className: 'ahb-label-text' }, 'Agent Hub 服务地址'),
+                h('span', { className: 'ahb-field-hint' }, '修改保存后立即中止旧连接并按新地址重连 SSE 事件流'),
+                h('div', { className: 'ahb-inline-bar' },
+                  h('input', {
+                    type: 'text',
+                    className: 'ahb-input ahb-mono',
+                    'aria-label': 'Agent Hub 服务地址',
+                    placeholder: 'http://127.0.0.1:7788',
+                    value: baseUrl,
+                    onChange: (event) => setBaseUrl(event.target.value),
+                  }),
+                  h('button', {
+                    type: 'button',
+                    className: 'ahb-btn',
+                    onClick: handleTest,
+                    disabled: testing,
+                  }, testing ? '测试中…' : '测试连接'))),
+              testResult
+                ? h('p', {
+                  key: 'test-result',
+                  className: 'ahb-feedback',
+                  'data-ok': testResult.ok ? 'true' : 'false',
+                }, formatTestResult(testResult))
+                : null)))
+
+        const thresholdsSection = h('div', { key: 'thresholds-group', className: 'ahb-group' },
+          h('fieldset', { key: 'thresholds', className: 'ahb-fieldset ahb-card' },
+            h('legend', { className: 'ahb-card-legend' }, '接力轮转阈值'),
+            h('div', { className: 'ahb-grid-2' },
+              h('label', { className: 'ahb-field' },
+                h('span', { className: 'ahb-label-text' }, 'Token 阈值'),
+                h('input', {
+                  type: 'number',
+                  min: '1',
+                  step: '1',
+                  className: 'ahb-input ahb-mono',
+                  'aria-label': 'Token 阈值',
+                  value: tokenThreshold,
                   onChange: (event) => {
-                    setEffort(event.target.value)
+                    setTokenThreshold(event.target.value)
                     setValidationError(null)
                   },
-                  style: inputStyle,
-                }, selectedEfforts.map((entry) =>
-                  h('option', { key: entry.id, value: entry.id }, entry.name ?? entry.id)))),
-            )
-          }
-        }
+                }),
+                h('span', { className: 'ahb-field-hint' }, '单会话达到后提示交接，默认 400000')),
+              h('label', { className: 'ahb-field' },
+                h('span', { className: 'ahb-label-text' }, '轮数阈值'),
+                h('input', {
+                  type: 'number',
+                  min: '1',
+                  step: '1',
+                  className: 'ahb-input ahb-mono',
+                  'aria-label': '轮数阈值',
+                  value: roundThreshold,
+                  onChange: (event) => {
+                    setRoundThreshold(event.target.value)
+                    setValidationError(null)
+                  },
+                }),
+                h('span', { className: 'ahb-field-hint' }, '单会话连续推进轮次上限，默认 3')))))
 
-        const catalogNotice = server?.catalogNotice
-        if (catalogNotice !== null && catalogNotice !== undefined) {
-          children.push(h('p', { key: 'catalog-notice', style: hintStyle }, catalogNotice))
-        }
-
-        children.push(
-          h('label', { key: 'base-url', style: fieldStyle }, 'Agent Hub 服务地址',
-            h('input', {
-              type: 'text',
-              'aria-label': 'Agent Hub 服务地址',
-              value: baseUrl,
-              onChange: (event) => setBaseUrl(event.target.value),
-              style: inputStyle,
-            })),
-          h('div', { key: 'test-row', style: rowStyle },
-            h('button', { type: 'button', onClick: handleTest, disabled: testing }, '测试连接')),
-        )
-        if (testResult) {
-          children.push(
-            h('p', { key: 'test-result', style: hintStyle }, formatTestResult(testResult)),
-          )
-        }
-        children.push(
-          h('p', { key: 'connection', style: hintStyle }, connectionText(server?.status)),
-          h('fieldset', { key: 'thresholds', style: fieldsetStyle },
-            h('legend', null, '接力轮转阈值'),
-            h('label', { style: fieldStyle }, 'Token 阈值',
-              h('input', {
-                type: 'number',
-                min: '1',
-                step: '1',
-                'aria-label': 'Token 阈值',
-                value: tokenThreshold,
-                onChange: (event) => {
-                  setTokenThreshold(event.target.value)
-                  setValidationError(null)
-                },
-                style: inputStyle,
-              })),
-            h('label', { style: fieldStyle }, '轮数阈值',
-              h('input', {
-                type: 'number',
-                min: '1',
-                step: '1',
-                'aria-label': '轮数阈值',
-                value: roundThreshold,
-                onChange: (event) => {
-                  setRoundThreshold(event.target.value)
-                  setValidationError(null)
-                },
-                style: inputStyle,
-              }))),
-        )
+        const children = [
+          renderHeader(statusBadge),
+          modelSection,
+          connectionSection,
+          thresholdsSection,
+        ]
         if (validationError) {
           children.push(
-            h('p', { key: 'validation', role: 'alert', style: errorStyle }, validationError),
+            h('p', { key: 'validation', role: 'alert', className: 'ahb-alert' }, validationError),
           )
         }
         children.push(
-          h('div', { key: 'save-row', style: rowStyle },
-            h('button', { type: 'button', onClick: handleSave, disabled: saving }, '保存')),
-          h('p', { key: 'save-hint', style: hintStyle }, '保存后立即生效，无需重启 DSH。'),
+          h('div', { key: 'save-row', className: 'ahb-footer' },
+            h('p', { key: 'save-hint', className: 'ahb-hint' }, '保存后立即生效，无需重启 DSH。'),
+            h('button', {
+              type: 'button',
+              className: 'ahb-btn ahb-btn--primary',
+              onClick: handleSave,
+              disabled: saving,
+            }, saving ? '保存中…' : '保存')),
         )
         if (saveMessage) {
           children.push(
-            h('div', { key: 'save-message' },
-              h('p', { style: saveMessage.notice ? hintStyle : fieldStyle }, saveMessage.text),
+            h('div', {
+              key: 'save-message',
+              className: 'ahb-toast',
+              'data-kind': saveMessage.kind ?? 'success',
+            },
+              h('p', null, saveMessage.text),
               saveMessage.notice
-                ? h('p', { style: hintStyle }, saveMessage.notice)
+                ? h('p', { className: 'ahb-hint' }, saveMessage.notice)
                 : null),
           )
         }
-        return h('section', { style: sectionStyle }, children)
+        return h('section', { className: 'ahb-wrap' }, children)
       }
 
       return {
@@ -515,6 +672,12 @@
         inject: ['slots'],
         apply(ctx) {
           if (typeof ctx?.slots?.inject !== 'function') return
+          const styleEl = ensureStyles()
+          if (styleEl && typeof ctx?.effect === 'function') {
+            ctx.effect(() => () => {
+              if (typeof styleEl.remove === 'function') styleEl.remove()
+            })
+          }
           return ctx.slots.inject('settings.section', () =>
             ctx.slots.register({
               name: 'settings.section',
