@@ -1,0 +1,540 @@
+/* ==========================================================================
+   Agent Hub · 折纸蜂巢设计令牌（唯一事实来源）
+   --------------------------------------------------------------------------
+   主看板 `/`、悬浮小窗 `/panel`、使用指南 docs/agent-hub-使用指南.html
+   三端共用本文件：品牌色、8 级字号、5 档圆角、4px 栅格、11 个 WP 状态
+   与 5 类红线语义色均不得在别处另起一套。
+   ========================================================================== */
+
+:root {
+  color-scheme: light;
+
+  /* 字体 */
+  --font-sans: "Inter", "SF Pro Text", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  --font-mono: "Cascadia Code", "JetBrains Mono", "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+
+  /* 品牌：折纸蜂巢翠绿 + 琥珀金 */
+  --brand-green: #0b7a62;
+  --brand-green-bright: #52d1b3;
+  --brand-gold: #d99b1e;
+  --brand-gold-bright: #f4b942;
+
+  /* 字号：8 级比例尺，最小 11px，根除 8–9px 极小字 */
+  --fs-11: 11px;
+  --fs-12: 12px;
+  --fs-13: 13px;
+  --fs-14: 14px;
+  --fs-16: 16px;
+  --fs-18: 18px;
+  --fs-22: 22px;
+  --fs-28: 28px;
+
+  /* 圆角：恰好 5 档 */
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-pill: 999px;
+
+  /* 4px 栅格 */
+  --grid: 4px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-7: 28px;
+  --space-8: 32px;
+  --space-10: 40px;
+  --space-12: 48px;
+
+  /* 表面与文本（Light） */
+  --bg: #f4f6f2;
+  --bg-glow-a: rgba(11, 122, 98, 0.10);
+  --bg-glow-b: rgba(217, 155, 30, 0.08);
+  --topbar-bg: rgba(244, 246, 242, 0.88);
+  --surface: #ffffff;
+  --surface-2: #f8faf7;
+  --surface-3: #f5f7f4;
+  --code-bg: #f3f6f2;
+  --text: #17211d;
+  --text-soft: #384742;
+  --muted: #5e7069;
+  /* 亮色 --fg-faint 提深至 #5f7069：对 --bg 4.82:1、对 --surface 5.24:1 */
+  --fg-faint: #5f7069;
+  --faint: var(--fg-faint);
+  --line: #dfe6df;
+  --line-strong: #c8d3cb;
+
+  /* 主色（Light） */
+  --accent: var(--brand-green);
+  --accent-strong: #086251;
+  --accent-soft: #e1f2ed;
+  --accent-line: #b8ddcf;
+  --accent-contrast: #ffffff;
+
+  /* 语义色（Light） */
+  --danger: #b43d32;
+  --danger-soft: #fcedea;
+  --danger-line: #f0c8c0;
+  --danger-contrast: #ffffff;
+  --warn: #8a5a14;
+  --warn-soft: #faf2df;
+  --warn-line: #ead9b3;
+  --ok: #1e7a4a;
+  --ok-soft: #e7f4ec;
+  --ok-line: #c1e4d0;
+  --info: #28659e;
+  --info-soft: #e9f1fb;
+  --info-line: #c8dcf0;
+  --violet: #6a4bc7;
+  --violet-soft: #efebfc;
+  --violet-line: #d8cef5;
+  --amber: #8a5a14;
+  --amber-soft: #faf2df;
+  --amber-line: #ead9b3;
+  --rose: #b33b66;
+  --rose-soft: #fbeaf1;
+  --rose-line: #f0c7d8;
+
+  /* 兼容旧语义别名（仍指向同一套令牌） */
+  --red: var(--danger);
+  --red-soft: var(--danger-soft);
+  --red-line: var(--danger-line);
+  --blue: var(--info);
+  --blue-soft: var(--info-soft);
+  --blue-line: var(--info-line);
+  --green: var(--ok);
+  --green-soft: var(--ok-soft);
+  --green-line: var(--ok-line);
+  --slate: #5c716b;
+  --slate-soft: #edf2ef;
+  --slate-line: #d4dfda;
+
+  /* Token 水位：0–74% 翠绿 / 75–94% 琥珀 / ≥95% 橙红 / ≥100% 轮转 */
+  --token-normal: var(--accent);
+  --token-warn: #a86608;
+  --token-warn-soft: #fbf2de;
+  --token-warn-line: #ecd6a8;
+  --token-critical: #c2410c;
+  --token-critical-soft: #fdece3;
+  --token-critical-line: #f4c8ae;
+  --token-rotate: var(--danger);
+  --token-rotate-soft: var(--danger-soft);
+  --token-rotate-line: var(--danger-line);
+
+  /* 阴影（Light） */
+  --shadow-sm: 0 1px 2px rgba(18, 37, 31, 0.035), 0 10px 26px -22px rgba(18, 37, 31, 0.28);
+  --shadow-md: 0 16px 36px -24px rgba(18, 37, 31, 0.35);
+  --shadow-lg: 0 30px 72px -30px rgba(10, 24, 20, 0.44), 0 2px 8px rgba(10, 24, 20, 0.07);
+
+  /* 11 个 WP 状态（Light）：全端唯一状态色表 */
+  --status-draft-fg: #5c716b;
+  --status-draft-soft: #edf2ef;
+  --status-draft-line: #d4dfda;
+  --status-blocked_by_dep-fg: #5c716b;
+  --status-blocked_by_dep-soft: #edf2ef;
+  --status-blocked_by_dep-line: #d4dfda;
+  --status-ready_for_dev-fg: #28659e;
+  --status-ready_for_dev-soft: #e9f1fb;
+  --status-ready_for_dev-line: #c8dcf0;
+  --status-in_dev-fg: #0b7a62;
+  --status-in_dev-soft: #e1f2ed;
+  --status-in_dev-line: #b8ddcf;
+  --status-gate_checking-fg: #6a4bc7;
+  --status-gate_checking-soft: #efebfc;
+  --status-gate_checking-line: #d8cef5;
+  --status-in_review-fg: #8a5a14;
+  --status-in_review-soft: #faf2df;
+  --status-in_review-line: #ead9b3;
+  --status-merging-fg: #8a5a14;
+  --status-merging-soft: #faf2df;
+  --status-merging-line: #ead9b3;
+  --status-done-fg: #1e7a4a;
+  --status-done-soft: #e7f4ec;
+  --status-done-line: #c1e4d0;
+  --status-blocked_on_human-fg: #b43d32;
+  --status-blocked_on_human-soft: #fcedea;
+  --status-blocked_on_human-line: #f0c8c0;
+  --status-paused-fg: #a1580a;
+  --status-paused-soft: #fdf0df;
+  --status-paused-line: #f1d6b2;
+  --status-cancelled-fg: #5f7069;
+  --status-cancelled-soft: #edf2ef;
+  --status-cancelled-line: #dfe6df;
+
+  /* 5 类红线语义色（Light）：返工熔断 / 蓝图越界 / 合入冲突 / 执行异常 / 高风险红线 */
+  --redline-rework-fg: #b43d32;
+  --redline-rework-soft: #fcedea;
+  --redline-rework-line: #f0c8c0;
+  --redline-blueprint-fg: #28659e;
+  --redline-blueprint-soft: #e9f1fb;
+  --redline-blueprint-line: #c8dcf0;
+  --redline-merge-fg: #8a5a14;
+  --redline-merge-soft: #faf2df;
+  --redline-merge-line: #ead9b3;
+  --redline-anomaly-fg: #6a4bc7;
+  --redline-anomaly-soft: #efebfc;
+  --redline-anomaly-line: #d8cef5;
+  --redline-risk-fg: #b33b66;
+  --redline-risk-soft: #fbeaf1;
+  --redline-risk-line: #f0c7d8;
+}
+
+/* --------------------------------------------------------------------------
+   Dark 主题：显式 data-theme="dark"；未显式指定时跟随系统。
+   -------------------------------------------------------------------------- */
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg: #0b1214;
+  --bg-glow-a: rgba(82, 209, 179, 0.10);
+  --bg-glow-b: rgba(244, 185, 66, 0.07);
+  --topbar-bg: rgba(11, 18, 20, 0.88);
+  --surface: #121b1e;
+  --surface-2: #162327;
+  --surface-3: #1c2d30;
+  --code-bg: #0d181a;
+  --text: #e7f0ec;
+  --text-soft: #bccdc7;
+  --muted: #95a8a1;
+  --fg-faint: #8fa59d;
+  --line: #24363a;
+  --line-strong: #334a4e;
+
+  --accent: var(--brand-green-bright);
+  --accent-strong: #82e6cc;
+  --accent-soft: #12352d;
+  --accent-line: #295947;
+  --accent-contrast: #042019;
+
+  --danger: #ff9182;
+  --danger-soft: #3a1e1b;
+  --danger-line: #693732;
+  --danger-contrast: #2a0d0a;
+  --warn: #f4b942;
+  --warn-soft: #352b17;
+  --warn-line: #5d4924;
+  --ok: #78d9a5;
+  --ok-soft: #143226;
+  --ok-line: #28543c;
+  --info: #8bc4f4;
+  --info-soft: #152b3d;
+  --info-line: #2b4a66;
+  --violet: #b7a2ff;
+  --violet-soft: #281f3e;
+  --violet-line: #46386a;
+  --amber: #eebf70;
+  --amber-soft: #352b17;
+  --amber-line: #5d4924;
+  --rose: #ff9dc1;
+  --rose-soft: #3a1e2c;
+  --rose-line: #69374c;
+
+  --slate: #9cb3ad;
+  --slate-soft: #1c2c2c;
+  --slate-line: #334747;
+
+  --token-normal: var(--accent);
+  --token-warn: var(--brand-gold-bright);
+  --token-warn-soft: #352b17;
+  --token-warn-line: #5d4924;
+  --token-critical: #ff7b54;
+  --token-critical-soft: #3b2117;
+  --token-critical-line: #6d3a26;
+  --token-rotate: var(--danger);
+  --token-rotate-soft: var(--danger-soft);
+  --token-rotate-line: var(--danger-line);
+
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.22), 0 12px 28px -24px rgba(0, 0, 0, 0.6);
+  --shadow-md: 0 18px 42px -26px rgba(0, 0, 0, 0.7);
+  --shadow-lg: 0 32px 80px -30px rgba(0, 0, 0, 0.8), 0 2px 8px rgba(0, 0, 0, 0.25);
+
+  --status-draft-fg: #9cb3ad;
+  --status-draft-soft: #1c2c2c;
+  --status-draft-line: #334747;
+  --status-blocked_by_dep-fg: #9cb3ad;
+  --status-blocked_by_dep-soft: #1c2c2c;
+  --status-blocked_by_dep-line: #334747;
+  --status-ready_for_dev-fg: #8bc4f4;
+  --status-ready_for_dev-soft: #152b3d;
+  --status-ready_for_dev-line: #2b4a66;
+  --status-in_dev-fg: #52d1b3;
+  --status-in_dev-soft: #12352d;
+  --status-in_dev-line: #295947;
+  --status-gate_checking-fg: #b7a2ff;
+  --status-gate_checking-soft: #281f3e;
+  --status-gate_checking-line: #46386a;
+  --status-in_review-fg: #f4b942;
+  --status-in_review-soft: #352b17;
+  --status-in_review-line: #5d4924;
+  --status-merging-fg: #f4b942;
+  --status-merging-soft: #352b17;
+  --status-merging-line: #5d4924;
+  --status-done-fg: #78d9a5;
+  --status-done-soft: #143226;
+  --status-done-line: #28543c;
+  --status-blocked_on_human-fg: #ff9182;
+  --status-blocked_on_human-soft: #3a1e1b;
+  --status-blocked_on_human-line: #693732;
+  --status-paused-fg: #ffb86b;
+  --status-paused-soft: #3a2718;
+  --status-paused-line: #6b4528;
+  --status-cancelled-fg: #95a8a1;
+  --status-cancelled-soft: #1c2c2c;
+  --status-cancelled-line: #334747;
+
+  --redline-rework-fg: #ff9182;
+  --redline-rework-soft: #3a1e1b;
+  --redline-rework-line: #693732;
+  --redline-blueprint-fg: #8bc4f4;
+  --redline-blueprint-soft: #152b3d;
+  --redline-blueprint-line: #2b4a66;
+  --redline-merge-fg: #eebf70;
+  --redline-merge-soft: #352b17;
+  --redline-merge-line: #5d4924;
+  --redline-anomaly-fg: #b7a2ff;
+  --redline-anomaly-soft: #281f3e;
+  --redline-anomaly-line: #46386a;
+  --redline-risk-fg: #ff9dc1;
+  --redline-risk-soft: #3a1e2c;
+  --redline-risk-line: #69374c;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) {
+    color-scheme: dark;
+
+    --bg: #0b1214;
+    --bg-glow-a: rgba(82, 209, 179, 0.10);
+    --bg-glow-b: rgba(244, 185, 66, 0.07);
+    --topbar-bg: rgba(11, 18, 20, 0.88);
+    --surface: #121b1e;
+    --surface-2: #162327;
+    --surface-3: #1c2d30;
+    --code-bg: #0d181a;
+    --text: #e7f0ec;
+    --text-soft: #bccdc7;
+    --muted: #95a8a1;
+    --fg-faint: #8fa59d;
+    --line: #24363a;
+    --line-strong: #334a4e;
+
+    --accent: var(--brand-green-bright);
+    --accent-strong: #82e6cc;
+    --accent-soft: #12352d;
+    --accent-line: #295947;
+    --accent-contrast: #042019;
+
+    --danger: #ff9182;
+    --danger-soft: #3a1e1b;
+    --danger-line: #693732;
+    --danger-contrast: #2a0d0a;
+    --warn: #f4b942;
+    --warn-soft: #352b17;
+    --warn-line: #5d4924;
+    --ok: #78d9a5;
+    --ok-soft: #143226;
+    --ok-line: #28543c;
+    --info: #8bc4f4;
+    --info-soft: #152b3d;
+    --info-line: #2b4a66;
+    --violet: #b7a2ff;
+    --violet-soft: #281f3e;
+    --violet-line: #46386a;
+    --amber: #eebf70;
+    --amber-soft: #352b17;
+    --amber-line: #5d4924;
+    --rose: #ff9dc1;
+    --rose-soft: #3a1e2c;
+    --rose-line: #69374c;
+
+    --slate: #9cb3ad;
+    --slate-soft: #1c2c2c;
+    --slate-line: #334747;
+
+    --token-normal: var(--accent);
+    --token-warn: var(--brand-gold-bright);
+    --token-warn-soft: #352b17;
+    --token-warn-line: #5d4924;
+    --token-critical: #ff7b54;
+    --token-critical-soft: #3b2117;
+    --token-critical-line: #6d3a26;
+    --token-rotate: var(--danger);
+    --token-rotate-soft: var(--danger-soft);
+    --token-rotate-line: var(--danger-line);
+
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.22), 0 12px 28px -24px rgba(0, 0, 0, 0.6);
+    --shadow-md: 0 18px 42px -26px rgba(0, 0, 0, 0.7);
+    --shadow-lg: 0 32px 80px -30px rgba(0, 0, 0, 0.8), 0 2px 8px rgba(0, 0, 0, 0.25);
+
+    --status-draft-fg: #9cb3ad;
+    --status-draft-soft: #1c2c2c;
+    --status-draft-line: #334747;
+    --status-blocked_by_dep-fg: #9cb3ad;
+    --status-blocked_by_dep-soft: #1c2c2c;
+    --status-blocked_by_dep-line: #334747;
+    --status-ready_for_dev-fg: #8bc4f4;
+    --status-ready_for_dev-soft: #152b3d;
+    --status-ready_for_dev-line: #2b4a66;
+    --status-in_dev-fg: #52d1b3;
+    --status-in_dev-soft: #12352d;
+    --status-in_dev-line: #295947;
+    --status-gate_checking-fg: #b7a2ff;
+    --status-gate_checking-soft: #281f3e;
+    --status-gate_checking-line: #46386a;
+    --status-in_review-fg: #f4b942;
+    --status-in_review-soft: #352b17;
+    --status-in_review-line: #5d4924;
+    --status-merging-fg: #f4b942;
+    --status-merging-soft: #352b17;
+    --status-merging-line: #5d4924;
+    --status-done-fg: #78d9a5;
+    --status-done-soft: #143226;
+    --status-done-line: #28543c;
+    --status-blocked_on_human-fg: #ff9182;
+    --status-blocked_on_human-soft: #3a1e1b;
+    --status-blocked_on_human-line: #693732;
+    --status-paused-fg: #ffb86b;
+    --status-paused-soft: #3a2718;
+    --status-paused-line: #6b4528;
+    --status-cancelled-fg: #95a8a1;
+    --status-cancelled-soft: #1c2c2c;
+    --status-cancelled-line: #334747;
+
+    --redline-rework-fg: #ff9182;
+    --redline-rework-soft: #3a1e1b;
+    --redline-rework-line: #693732;
+    --redline-blueprint-fg: #8bc4f4;
+    --redline-blueprint-soft: #152b3d;
+    --redline-blueprint-line: #2b4a66;
+    --redline-merge-fg: #eebf70;
+    --redline-merge-soft: #352b17;
+    --redline-merge-line: #5d4924;
+    --redline-anomaly-fg: #b7a2ff;
+    --redline-anomaly-soft: #281f3e;
+    --redline-anomaly-line: #46386a;
+    --redline-risk-fg: #ff9dc1;
+    --redline-risk-soft: #3a1e2c;
+    --redline-risk-line: #69374c;
+  }
+}
+
+/* --------------------------------------------------------------------------
+   11 个 WP 状态 → 同一组 --wp-status-* 变量。
+   主看板用 .status-pill--<status>，悬浮小窗用 .wp-status--<status>，
+   两边读到的 fg / soft / line 完全相同，彻底消除跨窗配色冲突。
+   -------------------------------------------------------------------------- */
+
+.status-pill--draft,
+.wp-status--draft {
+  --wp-status-fg: var(--status-draft-fg);
+  --wp-status-soft: var(--status-draft-soft);
+  --wp-status-line: var(--status-draft-line);
+}
+
+.status-pill--blocked_by_dep,
+.wp-status--blocked_by_dep {
+  --wp-status-fg: var(--status-blocked_by_dep-fg);
+  --wp-status-soft: var(--status-blocked_by_dep-soft);
+  --wp-status-line: var(--status-blocked_by_dep-line);
+}
+
+.status-pill--ready_for_dev,
+.wp-status--ready_for_dev {
+  --wp-status-fg: var(--status-ready_for_dev-fg);
+  --wp-status-soft: var(--status-ready_for_dev-soft);
+  --wp-status-line: var(--status-ready_for_dev-line);
+}
+
+.status-pill--in_dev,
+.wp-status--in_dev {
+  --wp-status-fg: var(--status-in_dev-fg);
+  --wp-status-soft: var(--status-in_dev-soft);
+  --wp-status-line: var(--status-in_dev-line);
+}
+
+.status-pill--gate_checking,
+.wp-status--gate_checking {
+  --wp-status-fg: var(--status-gate_checking-fg);
+  --wp-status-soft: var(--status-gate_checking-soft);
+  --wp-status-line: var(--status-gate_checking-line);
+}
+
+.status-pill--in_review,
+.wp-status--in_review {
+  --wp-status-fg: var(--status-in_review-fg);
+  --wp-status-soft: var(--status-in_review-soft);
+  --wp-status-line: var(--status-in_review-line);
+}
+
+.status-pill--merging,
+.wp-status--merging {
+  --wp-status-fg: var(--status-merging-fg);
+  --wp-status-soft: var(--status-merging-soft);
+  --wp-status-line: var(--status-merging-line);
+}
+
+.status-pill--done,
+.wp-status--done {
+  --wp-status-fg: var(--status-done-fg);
+  --wp-status-soft: var(--status-done-soft);
+  --wp-status-line: var(--status-done-line);
+}
+
+.status-pill--blocked_on_human,
+.wp-status--blocked_on_human {
+  --wp-status-fg: var(--status-blocked_on_human-fg);
+  --wp-status-soft: var(--status-blocked_on_human-soft);
+  --wp-status-line: var(--status-blocked_on_human-line);
+}
+
+.status-pill--paused,
+.wp-status--paused {
+  --wp-status-fg: var(--status-paused-fg);
+  --wp-status-soft: var(--status-paused-soft);
+  --wp-status-line: var(--status-paused-line);
+}
+
+.status-pill--cancelled,
+.wp-status--cancelled {
+  --wp-status-fg: var(--status-cancelled-fg);
+  --wp-status-soft: var(--status-cancelled-soft);
+  --wp-status-line: var(--status-cancelled-line);
+}
+
+/* --------------------------------------------------------------------------
+   5 类红线语义色 → 主看板与悬浮小窗共用 .kind-* 类。
+   -------------------------------------------------------------------------- */
+
+.decision-card.kind-rework_breaker {
+  --kind: var(--redline-rework-fg);
+  --kind-soft: var(--redline-rework-soft);
+  --kind-line: var(--redline-rework-line);
+}
+
+.decision-card.kind-blueprint_boundary {
+  --kind: var(--redline-blueprint-fg);
+  --kind-soft: var(--redline-blueprint-soft);
+  --kind-line: var(--redline-blueprint-line);
+}
+
+.decision-card.kind-merge_conflict {
+  --kind: var(--redline-merge-fg);
+  --kind-soft: var(--redline-merge-soft);
+  --kind-line: var(--redline-merge-line);
+}
+
+.decision-card.kind-execution_anomaly {
+  --kind: var(--redline-anomaly-fg);
+  --kind-soft: var(--redline-anomaly-soft);
+  --kind-line: var(--redline-anomaly-line);
+}
+
+.decision-card.kind-high_risk {
+  --kind: var(--redline-risk-fg);
+  --kind-soft: var(--redline-risk-soft);
+  --kind-line: var(--redline-risk-line);
+}

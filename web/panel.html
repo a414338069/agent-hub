@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#f2f4ef" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0b1214" media="(prefers-color-scheme: dark)">
+  <title>Agent Hub · 悬浮小窗</title>
+  <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/tokens.css">
+  <link rel="stylesheet" href="/assets/panel.css">
+  <script src="/assets/panel.js" defer></script>
+</head>
+<body>
+  <div class="panel-shell">
+    <header class="panel-top">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 36 36" aria-hidden="true">
+          <defs>
+            <linearGradient id="ah-origami-bg" x1="1" y1="1" x2="35" y2="35" gradientUnits="userSpaceOnUse">
+              <stop offset="0" stop-color="#0A6B57"/>
+              <stop offset="1" stop-color="#0E8F74"/>
+            </linearGradient>
+          </defs>
+          <rect x="1" y="1" width="34" height="34" rx="10" fill="url(#ah-origami-bg)"/>
+          <path d="M18 6.85 23.196 9.85 23.196 15.85 18 18.85 12.804 15.85 12.804 9.85Z" fill="#F4B942"/>
+          <path d="M18 6.85 12.804 9.85 12.804 15.85 18 18.85Z" fill="#FFD36A"/>
+          <path d="M12.05 17.15 17.246 20.15 17.246 26.15 12.05 29.15 6.854 26.15 6.854 20.15Z" fill="#F7FCF8"/>
+          <path d="M12.05 17.15 17.246 20.15 17.246 26.15 12.05 29.15Z" fill="#E3EFE9"/>
+          <path d="M23.95 17.15 29.146 20.15 29.146 26.15 23.95 29.15 18.754 26.15 18.754 20.15Z" fill="#F7FCF8"/>
+          <path d="M23.95 17.15 29.146 20.15 29.146 26.15 23.95 29.15Z" fill="#E3EFE9"/>
+        </svg>
+        <div class="brand-copy">
+          <span class="brand-name">Agent Hub</span>
+          <span class="brand-sub">本地研发协同中台</span>
+        </div>
+      </div>
+      <div class="top-actions">
+        <span id="status-pill" class="status-pill pill--running" role="status" aria-live="polite" title="自动流转运行中"><span class="pill-dot" aria-hidden="true"></span><span id="status-pill-text">运行中</span></span>
+        <button id="global-control" class="btn btn--sm btn--danger" type="button" data-action="global-control" title="冻结全部自动流转">全局急停</button>
+        <button id="theme-btn" class="icon-btn" type="button" data-action="toggle-theme" aria-label="切换亮色或暗色主题" title="切换主题">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 14.2A8.5 8.5 0 0 1 9.8 3.5a8.5 8.5 0 1 0 10.7 10.7Z"/></svg>
+        </button>
+        <button id="refresh-btn" class="icon-btn" type="button" data-action="refresh" aria-label="刷新全部数据" title="刷新全部数据">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M20 11a8 8 0 0 0-14.48-4.58"/><path d="M4.5 4.5v4h4"/>
+            <path d="M4 13a8 8 0 0 0 14.48 4.58"/><path d="M19.5 19.5v-4h-4"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="bridge-strip" title="DSH 桥接插件连接状态（按桥接事件流连接数判断）">
+      <span id="bridge-badge" class="bridge-badge bridge-badge--unknown" role="status" aria-live="polite" title="DSH 桥接插件连接状态">
+        <span class="bridge-badge-dot" aria-hidden="true"></span>
+        <span id="bridge-badge-label">DSH 桥接未知</span>
+      </span>
+      <span id="bridge-strip-note" class="bridge-strip-note">等待按端统计</span>
+    </div>
+
+    <div id="tabs" class="panel-tabs" role="tablist" aria-label="面板视图">
+      <button id="tab-btn-overview" class="tab-btn" type="button" role="tab" aria-selected="true" aria-controls="tab-overview" tabindex="0" data-action="switch-tab" data-tab="overview">概览</button>
+      <button id="tab-btn-decisions" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="tab-decisions" tabindex="-1" data-action="switch-tab" data-tab="decisions">待裁决 (<span id="tab-decisions-count">0</span>)</button>
+      <button id="tab-btn-running" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="tab-running" tabindex="-1" data-action="switch-tab" data-tab="running">运行中</button>
+    </div>
+
+    <div id="connection-banner" class="conn-banner" role="status" aria-live="polite" hidden>
+      <span id="connection-banner-text" class="conn-banner-text"></span>
+      <button id="connection-retry" class="btn btn--xs" type="button" data-action="refresh">重试</button>
+    </div>
+
+    <main class="panel-main" id="panel-main">
+      <section id="tab-overview" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-overview" tabindex="0">
+        <div class="stat-grid">
+          <div class="stat-card">
+            <span class="stat-label">活跃需求单</span>
+            <div class="stat-value" id="stat-active">—</div>
+            <div class="stat-note" id="stat-active-note">状态为 ACTIVE 的需求单</div>
+          </div>
+          <div class="stat-card stat-card--slots">
+            <span class="stat-label">并发槽位</span>
+            <div class="stat-value" id="stat-slots">—</div>
+            <div class="stat-meter" id="stat-slots-meter" role="progressbar" aria-label="并发槽位占用" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0"><span id="stat-slots-fill"></span></div>
+            <div class="stat-note" id="stat-slots-note">占用槽位 / 并发上限</div>
+          </div>
+          <div class="stat-card stat-card--decisions">
+            <span class="stat-label">待裁决 OPEN</span>
+            <div class="stat-value" id="stat-decisions">—</div>
+            <div class="stat-note">待主人批复的 OPEN 裁决单</div>
+          </div>
+          <div class="stat-card stat-card--attention">
+            <span class="stat-label">需要关注</span>
+            <div class="stat-value" id="stat-attention">—</div>
+            <div class="stat-note" id="stat-attention-note">待裁决 + Token ≥75% 临近轮转</div>
+          </div>
+        </div>
+        <div class="list-head">
+          <h2 class="list-title">活跃需求单进度</h2>
+          <span class="list-meta" id="initiatives-meta">—</span>
+        </div>
+        <div id="initiatives-list" class="card-list"></div>
+      </section>
+
+      <section id="tab-decisions" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-decisions" tabindex="0" hidden>
+        <div class="list-head">
+          <h2 class="list-title">待裁决单</h2>
+          <span class="list-meta" id="decisions-meta">—</span>
+        </div>
+        <div id="decisions-list" class="card-list"></div>
+      </section>
+
+      <section id="tab-running" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-running" tabindex="0" hidden>
+        <div class="list-head">
+          <h2 class="list-title">运行中工作包</h2>
+          <span class="list-meta" id="running-meta">—</span>
+        </div>
+        <div id="running-list" class="card-list"></div>
+      </section>
+    </main>
+
+    <footer class="panel-foot">
+      <div class="foot-info">
+        <span id="host-address" class="foot-addr" title="当前服务地址">127.0.0.1</span>
+        <span class="foot-sep" aria-hidden="true">·</span>
+        <span id="service-mode" class="foot-mode">本机服务</span>
+        <span class="foot-sep" aria-hidden="true">·</span>
+        <span id="sse-indicator" class="sse sse--connecting" role="status" aria-live="polite" title="实时事件流：连接中"><span class="sse-dot" aria-hidden="true"></span><span id="sse-label">连接中</span></span>
+      </div>
+      <div class="foot-actions">
+        <button id="open-harness-btn" class="btn btn--sm" type="button" data-action="open-harness-main" title="在主窗口中打开执行端装配">执行端装配</button>
+        <button id="open-main-btn" class="btn btn--sm" type="button" data-action="open-main" title="在主窗口中打开看板">打开主窗口</button>
+        <button id="quit-btn" class="btn btn--sm" type="button" data-action="quit" title="退出桌面端">退出</button>
+      </div>
+    </footer>
+
+    <div id="toast-region" class="toast-region" role="status" aria-live="polite" aria-atomic="false"></div>
+  </div>
+
+  <dialog id="confirm-dialog" class="panel-dialog" aria-labelledby="confirm-title"></dialog>
+  <dialog id="blueprint-dialog" class="panel-dialog" aria-labelledby="blueprint-title"></dialog>
+</body>
+</html>

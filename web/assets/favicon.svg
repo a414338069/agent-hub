@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36">
+  <defs>
+    <linearGradient id="ah-origami-bg" x1="1" y1="1" x2="35" y2="35" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#0A6B57"/>
+      <stop offset="1" stop-color="#0E8F74"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="34" height="34" rx="10" fill="url(#ah-origami-bg)"/>
+  <path d="M18 6.85 23.196 9.85 23.196 15.85 18 18.85 12.804 15.85 12.804 9.85Z" fill="#F4B942"/>
+  <path d="M18 6.85 12.804 9.85 12.804 15.85 18 18.85Z" fill="#FFD36A"/>
+  <path d="M12.05 17.15 17.246 20.15 17.246 26.15 12.05 29.15 6.854 26.15 6.854 20.15Z" fill="#F7FCF8"/>
+  <path d="M12.05 17.15 17.246 20.15 17.246 26.15 12.05 29.15Z" fill="#E3EFE9"/>
+  <path d="M23.95 17.15 29.146 20.15 29.146 26.15 23.95 29.15 18.754 26.15 18.754 20.15Z" fill="#F7FCF8"/>
+  <path d="M23.95 17.15 29.146 20.15 29.146 26.15 23.95 29.15Z" fill="#E3EFE9"/>
+</svg>

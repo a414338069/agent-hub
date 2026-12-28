@@ -1,0 +1,2256 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use agent_hub::harness::assets::{
+    BRIDGE_RUNTIME_FILE_COUNT, EmbeddedBridge, EmbeddedSkills, bridge_files, render_bridge_patch,
+    skill_source,
+};
+use agent_hub::harness::env::parse_dsh_install_location;
+use agent_hub::harness::{
+    ChangeAction, HarnessEnv, HarnessError, HarnessId, SeatPrefs, SeatRole, apply, load_prefs,
+    local_timestamp, plan_apply, plan_uninstall, probe, probe_all, save_prefs, uninstall,
+    validate_dsh_home,
+};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+const HUB_URL: &str = "http://127.0.0.1:7788";
+const MCP_HARNESSES: [HarnessId; 3] = [
+    HarnessId::Antigravity,
+    HarnessId::ClaudeCode,
+    HarnessId::CodexCli,
+];
+
+fn exe_name() -> String {
+    format!("agent-hub{}", std::env::consts::EXE_SUFFIX)
+}
+
+fn test_env(temp: &TempDir, hub_url: &str) -> HarnessEnv {
+    let root = temp.path();
+    HarnessEnv::new(
+        root.join("home"),
+        root.join("local"),
+        Some(root.join("dsh-home")),
+        root.join("bin").join(exe_name()),
+        hub_url,
+        root.join("harness-prefs.json"),
+    )
+}
+
+fn test_env_with_dsh(temp: &TempDir, hub_url: &str, dsh_home: Option<PathBuf>) -> HarnessEnv {
+    let root = temp.path();
+    HarnessEnv::new(
+        root.join("home"),
+        root.join("local"),
+        dsh_home,
+        root.join("bin").join(exe_name()),
+        hub_url,
+        root.join("harness-prefs.json"),
+    )
+}
+
+fn with_hub_url(env: &HarnessEnv, hub_url: &str) -> HarnessEnv {
+    HarnessEnv::new(
+        &env.home_dir,
+        &env.local_appdata,
+        env.dsh_home.clone(),
+        &env.cli_path,
+        hub_url,
+        &env.prefs_path,
+    )
+}
+
+fn mcp_config_path(env: &HarnessEnv, id: HarnessId) -> PathBuf {
+    match id {
+        HarnessId::Antigravity => env
+            .home_dir
+            .join(".gemini")
+            .join("config")
+            .join("mcp_config.json"),
+        HarnessId::ClaudeCode => env.home_dir.join(".claude.json"),
+        HarnessId::CodexCli => env.home_dir.join(".codex").join("config.toml"),
+        HarnessId::DshDesktop => panic!("DSH Desktop has no MCP config file"),
+    }
+}
+
+fn skill_root(env: &HarnessEnv, id: HarnessId) -> PathBuf {
+    match id {
+        HarnessId::Antigravity => env.home_dir.join(".gemini").join("config").join("skills"),
+        HarnessId::ClaudeCode => env.home_dir.join(".claude").join("skills"),
+        HarnessId::CodexCli => env.home_dir.join(".codex").join("skills"),
+        HarnessId::DshDesktop => env
+            .effective_dsh_home(None)
+            .expect("test DSH env has dsh_home")
+            .join("skills"),
+    }
+}
+
+fn skill_file(env: &HarnessEnv, id: HarnessId, role: SeatRole) -> PathBuf {
+    skill_root(env, id).join(role.skill()).join("SKILL.md")
+}
+
+fn bridge_dir(env: &HarnessEnv) -> PathBuf {
+    env.local_appdata.join("agent-hub").join("dsh-hub-bridge")
+}
+
+fn write_file(path: &Path, content: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create parent dir");
+    }
+    fs::write(path, content).expect("write fixture file");
+}
+
+fn collect_entries(root: &Path) -> Vec<PathBuf> {
+    let mut entries = Vec::new();
+    collect_entries_into(root, &mut entries);
+    entries.sort();
+    entries
+}
+
+fn collect_entries_into(current: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(read_dir) = fs::read_dir(current) else {
+        return;
+    };
+    for entry in read_dir {
+        let entry = entry.expect("read dir entry");
+        let path = entry.path();
+        out.push(path.clone());
+        if entry.file_type().expect("file type").is_dir() {
+            collect_entries_into(&path, out);
+        }
+    }
+}
+
+fn collect_files(root: &Path) -> Vec<PathBuf> {
+    collect_entries(root)
+        .into_iter()
+        .filter(|path| path.is_file())
+        .collect()
+}
+
+fn config_backups(root: &Path) -> Vec<PathBuf> {
+    collect_files(root)
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().contains(".bak-"))
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
+fn parse_json(path: &Path) -> Value {
+    let text = fs::read_to_string(path).expect("read JSON fixture");
+    serde_json::from_str(&text).expect("parse JSON fixture")
+}
+
+fn cli_path_string(env: &HarnessEnv) -> String {
+    env.cli_path.to_string_lossy().into_owned()
+}
+
+fn mcp_entry(env: &HarnessEnv, id: HarnessId) -> Value {
+    let root = parse_json(&mcp_config_path(env, id));
+    root.get("mcpServers")
+        .and_then(Value::as_object)
+        .and_then(|servers| servers.get("agent-hub"))
+        .cloned()
+        .unwrap_or_else(|| panic!("missing agent-hub entry for {id:?}"))
+}
+
+/// Remove only the injected `[mcp_servers.agent-hub]` header and its body
+/// lines, leaving surrounding blank lines and other tables untouched.
+fn remove_toml_table_block(applied: &str, header: &str) -> String {
+    let mut output = String::new();
+    let mut in_block = false;
+    for line in applied.split_inclusive('\n') {
+        let content = line.trim_end_matches(['\r', '\n']);
+        if !in_block {
+            if content == header {
+                in_block = true;
+                continue;
+            }
+            output.push_str(line);
+            continue;
+        }
+        if content.trim_start().starts_with('[') || content.trim().is_empty() {
+            in_block = false;
+            output.push_str(line);
+        }
+    }
+    output
+}
+
+#[test]
+fn model_ids_seats_and_prefs_round_trip() {
+    assert_eq!(
+        HarnessId::ALL,
+        [
+            HarnessId::Antigravity,
+            HarnessId::DshDesktop,
+            HarnessId::ClaudeCode,
+            HarnessId::CodexCli,
+        ]
+    );
+    let expected = [
+        (HarnessId::Antigravity, "antigravity", "Antigravity"),
+        (HarnessId::DshDesktop, "dsh_desktop", "DSH Desktop"),
+        (HarnessId::ClaudeCode, "claude_code", "Claude Code"),
+        (HarnessId::CodexCli, "codex_cli", "Codex CLI"),
+    ];
+    for (id, text, label) in expected {
+        assert_eq!(id.as_str(), text);
+        assert_eq!(id.label(), label);
+        assert_eq!(HarnessId::parse(text), Some(id));
+        assert_eq!(HarnessId::parse("unknown"), None);
+        let encoded = serde_json::to_string(&id).expect("serialize id");
+        assert_eq!(encoded, format!("\"{text}\""));
+        assert_eq!(
+            serde_json::from_str::<HarnessId>(&encoded).expect("deserialize id"),
+            id
+        );
+    }
+
+    assert_eq!(SeatRole::ALL, [SeatRole::Architect, SeatRole::TechLead]);
+    let seats = [
+        (SeatRole::Architect, "architect", "审阅席", "hub-architect"),
+        (SeatRole::TechLead, "tech_lead", "交付席", "hub-tech-lead"),
+    ];
+    for (seat, text, label, skill) in seats {
+        assert_eq!(seat.as_str(), text);
+        assert_eq!(seat.label(), label);
+        assert_eq!(seat.skill(), skill);
+        assert_eq!(SeatRole::parse(text), Some(seat));
+        assert_eq!(SeatRole::parse("reviewer"), None);
+        let encoded = serde_json::to_string(&seat).expect("serialize seat");
+        assert_eq!(encoded, format!("\"{text}\""));
+        assert_eq!(
+            serde_json::from_str::<SeatRole>(&encoded).expect("deserialize seat"),
+            seat
+        );
+    }
+
+    let defaults = SeatPrefs::default();
+    assert_eq!(defaults.architect, HarnessId::Antigravity);
+    assert_eq!(defaults.tech_lead, HarnessId::DshDesktop);
+    assert_eq!(defaults.dsh_home, None);
+}
+
+#[test]
+fn env_resolve_dsh_home_four_levels() {
+    let home = Path::new(r"C:\Users\someone");
+    assert_eq!(
+        HarnessEnv::resolve_dsh_home(
+            Some(PathBuf::from(r"D:\explicit")),
+            Some("D:\\env-dsh".into()),
+            true,
+            home,
+        ),
+        Some(PathBuf::from(r"D:\explicit"))
+    );
+    assert_eq!(
+        HarnessEnv::resolve_dsh_home(None, Some("D:\\env-dsh".into()), true, home),
+        Some(PathBuf::from(r"D:\env-dsh"))
+    );
+    assert_eq!(
+        HarnessEnv::resolve_dsh_home(None, Some("".into()), true, home),
+        Some(PathBuf::from(r"D:\dsh_home"))
+    );
+    assert_eq!(
+        HarnessEnv::resolve_dsh_home(None, None, true, home),
+        Some(PathBuf::from(r"D:\dsh_home"))
+    );
+    assert_eq!(
+        HarnessEnv::resolve_dsh_home(None, None, false, home),
+        Some(home.join(".dsh"))
+    );
+}
+
+#[test]
+fn env_resolve_cli_path_order_and_fallback() {
+    let local = Path::new(r"C:\Local\AppData");
+    let name = exe_name();
+    let current = PathBuf::from(r"C:\tools\bin").join(&name);
+    let first = current.parent().unwrap().join(&name);
+    let second = local.join("Programs").join("agent-hub").join(&name);
+
+    let only_first = HarnessEnv::resolve_cli_path(Some(current.clone()), local, &|path| {
+        path == first.as_path()
+    });
+    assert_eq!(only_first, (first.clone(), true));
+
+    let both = HarnessEnv::resolve_cli_path(Some(current.clone()), local, &|path| {
+        path == first.as_path() || path == second.as_path()
+    });
+    assert_eq!(both, (first.clone(), true));
+
+    let only_second = HarnessEnv::resolve_cli_path(Some(current.clone()), local, &|path| {
+        path == second.as_path()
+    });
+    assert_eq!(only_second, (second.clone(), true));
+
+    let missing = HarnessEnv::resolve_cli_path(Some(current), local, &|_| false);
+    assert_eq!(missing, (second.clone(), false));
+
+    let no_current = HarnessEnv::resolve_cli_path(None, local, &|path| path == second.as_path());
+    assert_eq!(no_current, (second.clone(), true));
+
+    let no_current_missing = HarnessEnv::resolve_cli_path(None, local, &|_| false);
+    assert_eq!(no_current_missing, (second, false));
+}
+
+#[test]
+fn env_for_smoke_and_prefs_path() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path();
+    let db_path = data_dir.join("agent-hub.sqlite3");
+    let env = HarnessEnv::for_smoke(data_dir, &db_path, HUB_URL);
+    let root = data_dir.join("smoke-harness");
+
+    assert_eq!(env.home_dir, root.join("home"));
+    assert_eq!(
+        env.local_appdata,
+        root.join("home").join("AppData").join("Local")
+    );
+    assert_eq!(env.dsh_home, Some(root.join("dsh-home")));
+    assert_eq!(
+        env.cli_path,
+        root.join("home")
+            .join("AppData")
+            .join("Local")
+            .join("Programs")
+            .join("agent-hub")
+            .join(exe_name())
+    );
+    assert_eq!(env.prefs_path, HarnessEnv::prefs_path_for(&db_path));
+    assert_eq!(env.hub_url, HUB_URL);
+    assert!(env.dsh_cli_path.is_none());
+    assert!(env.home_dir.starts_with(&root));
+    assert!(env.local_appdata.starts_with(&root));
+    assert!(env.cli_path.starts_with(&root));
+    assert!(!root.exists(), "for_smoke must not create any directory");
+
+    let prefs = HarnessEnv::prefs_path_for(Path::new(r"C:\data\hub.sqlite3"));
+    assert_eq!(prefs, Path::new(r"C:\data\harness-prefs.json"));
+    assert_eq!(
+        HarnessEnv::resolve_home(Some("C:\\Users\\u".into())),
+        PathBuf::from(r"C:\Users\u")
+    );
+    assert_eq!(HarnessEnv::resolve_home(None), PathBuf::from("."));
+    assert_eq!(
+        HarnessEnv::resolve_local_appdata(None, Path::new("C:\\Users\\u")),
+        PathBuf::from(r"C:\Users\u").join("AppData").join("Local")
+    );
+    assert_eq!(
+        HarnessEnv::resolve_local_appdata(Some("D:\\Local".into()), Path::new("C:\\Users\\u")),
+        PathBuf::from(r"D:\Local")
+    );
+}
+
+#[test]
+fn assets_embed_expected_skills_and_bridge_runtime_files() {
+    let mut skill_names: Vec<String> = EmbeddedSkills::iter()
+        .map(|name| name.into_owned())
+        .collect();
+    skill_names.sort();
+    assert_eq!(skill_names.len(), 2);
+    assert_eq!(
+        skill_names,
+        vec!["hub-architect/SKILL.md", "hub-tech-lead/SKILL.md"]
+    );
+
+    let bridge_names: Vec<String> = EmbeddedBridge::iter()
+        .map(|name| name.into_owned())
+        .collect();
+    assert_eq!(bridge_names.len(), BRIDGE_RUNTIME_FILE_COUNT);
+    assert_eq!(bridge_names.len(), 16);
+    for name in &bridge_names {
+        assert!(!name.starts_with("test/"), "unexpected test asset {name}");
+        assert!(
+            !name.starts_with("test-kit/"),
+            "unexpected test-kit asset {name}"
+        );
+    }
+
+    let files = bridge_files().expect("bridge files");
+    assert_eq!(files.len(), 16);
+    let paths: Vec<&str> = files.iter().map(|(path, _)| path.as_str()).collect();
+    let mut sorted = paths.clone();
+    sorted.sort_unstable();
+    assert_eq!(paths, sorted);
+    assert!(paths.contains(&"cordis.patch.yml"));
+    assert!(paths.contains(&"lib/bridge.js"));
+    assert!(paths.contains(&"lib/define-tool.js"));
+    assert!(paths.contains(&"package.json"));
+    assert!(paths.contains(&"client.js"));
+    assert!(paths.contains(&"lib/settings-api.js"));
+    assert!(paths.iter().all(|path| !path.starts_with("test/")));
+    assert!(paths.iter().all(|path| !path.starts_with("test-kit/")));
+
+    let embedded_patch = EmbeddedBridge::get("cordis.patch.yml").expect("embedded patch");
+    let embedded_text = std::str::from_utf8(&embedded_patch.data).expect("patch is UTF-8");
+    let rendered = render_bridge_patch("http://127.0.0.1:7999").expect("render patch");
+    let original_lines: Vec<&str> = embedded_text.lines().collect();
+    let rendered_lines: Vec<&str> = rendered.lines().collect();
+    assert_eq!(original_lines.len(), rendered_lines.len());
+    let mut changed = 0;
+    for (before, after) in original_lines.iter().zip(rendered_lines.iter()) {
+        if before == after {
+            continue;
+        }
+        changed += 1;
+        assert!(before.trim_start().starts_with("baseUrl:"));
+        assert_eq!(after.trim_start(), "baseUrl: http://127.0.0.1:7999");
+    }
+    assert_eq!(changed, 1);
+    assert!(rendered.contains("http://127.0.0.1:7999"));
+    assert!(!rendered.contains("http://127.0.0.1:7788"));
+    assert_eq!(
+        rendered.matches('\n').count(),
+        embedded_text.matches('\n').count()
+    );
+
+    // Embedded assets are built from the checkout, which may use git's
+    // platform-native CRLF line endings on Windows. YAML front matter markers
+    // must be present regardless of line-ending style.
+    let tech_lead = skill_source(SeatRole::TechLead).expect("tech lead skill");
+    assert!(!tech_lead.is_empty());
+    let tech_lead = tech_lead.replace("\r\n", "\n");
+    assert!(tech_lead.starts_with("---\n"));
+    assert!(tech_lead.contains("\n---\n"));
+    let architect = skill_source(SeatRole::Architect).expect("architect skill");
+    assert!(!architect.is_empty());
+    let architect = architect.replace("\r\n", "\n");
+    assert!(architect.starts_with("---\n"));
+}
+
+#[test]
+fn mcp_harnesses_probe_plan_apply_and_idempotent_reapply() {
+    for id in MCP_HARNESSES {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let env = test_env(&temp, HUB_URL);
+        let config_path = mcp_config_path(&env, id);
+
+        let status = probe(&env, id, None).expect("probe fresh");
+        assert_eq!(status.harness, id);
+        assert_eq!(status.label, id.label());
+        assert_eq!(status.config_path.as_deref(), Some(config_path.as_path()));
+        assert!(!status.client_detected);
+        assert!(!status.config_exists);
+        assert_eq!(status.config_invalid, None);
+        let mcp = status.mcp.expect("MCP status");
+        assert!(!mcp.configured);
+        assert_eq!(mcp.configured_url, None);
+        assert!(!mcp.url_mismatch);
+        assert_eq!(mcp.configured_command, None);
+        assert_eq!(status.skills.len(), 2);
+        assert!(status.skills.iter().all(|skill| !skill.installed));
+        assert!(status.skills.iter().all(|skill| !skill.matches_embedded));
+        assert_eq!(status.bridge, None);
+
+        let plan = plan_apply(&env, id, SeatRole::Architect, None).expect("plan apply");
+        assert_eq!(plan.harness, id);
+        assert_eq!(plan.seat, Some(SeatRole::Architect));
+        assert_eq!(plan.changes.len(), 2);
+        assert!(plan.manual_steps.is_empty());
+        let planned_mcp = &plan.changes[0];
+        assert_eq!(planned_mcp.path, config_path);
+        assert_eq!(planned_mcp.action, ChangeAction::Create);
+        assert!(!planned_mcp.exists);
+        assert!(planned_mcp.changed);
+        assert_eq!(planned_mcp.backup, None);
+        assert!(
+            planned_mcp
+                .content
+                .as_deref()
+                .is_some_and(|text| !text.is_empty())
+        );
+        assert!(!planned_mcp.summary.is_empty());
+        assert_eq!(planned_mcp.files, None);
+        let planned_skill = &plan.changes[1];
+        let expected_skill = skill_file(&env, id, SeatRole::Architect);
+        assert_eq!(planned_skill.path, expected_skill);
+        assert_eq!(planned_skill.action, ChangeAction::Create);
+        assert!(planned_skill.changed);
+        assert_eq!(
+            planned_skill.content.as_deref(),
+            Some(skill_source(SeatRole::Architect).expect("embedded skill"))
+        );
+
+        assert!(
+            collect_entries(temp.path()).is_empty(),
+            "plan_apply must not touch the filesystem for {id:?}"
+        );
+        assert!(!config_path.exists());
+        assert!(!expected_skill.exists());
+
+        let outcome = apply(&env, id, SeatRole::Architect, None).expect("apply");
+        assert_eq!(outcome.applied.len(), 2);
+        assert!(outcome.applied.iter().all(|change| change.changed));
+        assert!(outcome.applied.iter().all(|change| change.backup.is_none()));
+        assert!(outcome.backups.is_empty());
+        assert!(outcome.manual_steps.is_empty());
+        assert!(config_path.is_file());
+        assert_eq!(
+            fs::read_to_string(&expected_skill).expect("skill file"),
+            skill_source(SeatRole::Architect).expect("embedded skill")
+        );
+
+        if id == HarnessId::CodexCli {
+            let config = fs::read_to_string(&config_path).expect("read TOML config");
+            assert!(config.contains("[mcp_servers.agent-hub]"));
+            assert!(config.ends_with('\n'));
+        } else {
+            let entry = mcp_entry(&env, id);
+            assert_eq!(
+                entry.get("command").and_then(Value::as_str),
+                Some(cli_path_string(&env).as_str())
+            );
+            let args: Vec<&str> = entry
+                .get("args")
+                .and_then(Value::as_array)
+                .expect("args array")
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            assert_eq!(args, vec!["mcp", "--url", HUB_URL]);
+            if id == HarnessId::ClaudeCode {
+                assert_eq!(entry.get("type").and_then(Value::as_str), Some("stdio"));
+            } else {
+                assert!(entry.get("type").is_none());
+            }
+            let text = fs::read_to_string(&config_path).expect("read JSON config");
+            assert!(text.ends_with('\n'));
+            assert!(text.ends_with("}\n"));
+        }
+
+        let status = probe(&env, id, None).expect("probe configured");
+        assert!(status.client_detected);
+        assert!(status.config_exists);
+        assert_eq!(status.config_invalid, None);
+        let mcp = status.mcp.expect("MCP status");
+        assert!(mcp.configured);
+        assert_eq!(mcp.configured_url.as_deref(), Some(HUB_URL));
+        assert!(!mcp.url_mismatch);
+        assert_eq!(
+            mcp.configured_command.as_deref(),
+            Some(cli_path_string(&env).as_str())
+        );
+        let architect = status
+            .skills
+            .iter()
+            .find(|skill| skill.seat == SeatRole::Architect)
+            .expect("architect status");
+        assert!(architect.installed);
+        assert!(architect.matches_embedded);
+        let tech_lead = status
+            .skills
+            .iter()
+            .find(|skill| skill.seat == SeatRole::TechLead)
+            .expect("tech lead status");
+        assert!(!tech_lead.installed);
+        assert!(!tech_lead.matches_embedded);
+
+        let config_before = fs::read(&config_path).expect("read config bytes");
+        let skill_before = fs::read(&expected_skill).expect("read skill bytes");
+
+        let plan_again = plan_apply(&env, id, SeatRole::Architect, None).expect("plan again");
+        assert!(
+            plan_again
+                .changes
+                .iter()
+                .all(|change| change.action == ChangeAction::Unchanged && !change.changed)
+        );
+        assert!(
+            plan_again
+                .changes
+                .iter()
+                .all(|change| change.backup.is_none())
+        );
+        let outcome_again = apply(&env, id, SeatRole::Architect, None).expect("apply again");
+        assert!(
+            outcome_again
+                .applied
+                .iter()
+                .all(|change| !change.changed && change.backup.is_none())
+        );
+        assert!(outcome_again.backups.is_empty());
+        assert_eq!(fs::read(&config_path).expect("config bytes"), config_before);
+        assert_eq!(
+            fs::read(&expected_skill).expect("skill bytes"),
+            skill_before
+        );
+        assert!(
+            config_backups(temp.path()).is_empty(),
+            "idempotent apply must not create backups for {id:?}"
+        );
+    }
+}
+
+#[test]
+fn existing_json_config_keeps_other_fields_order_and_backs_up() {
+    for id in [HarnessId::Antigravity, HarnessId::ClaudeCode] {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let env = test_env(&temp, HUB_URL);
+        let config_path = mcp_config_path(&env, id);
+        let original = concat!(
+            "{\n",
+            "  \"zeta\": 1,\n",
+            "  \"mcpServers\": {\n",
+            "    \"other\": {\n",
+            "      \"command\": \"other-bin\",\n",
+            "      \"args\": [\n",
+            "        \"x\"\n",
+            "      ]\n",
+            "    },\n",
+            "    \"second\": {\n",
+            "      \"command\": \"two\",\n",
+            "      \"args\": []\n",
+            "    }\n",
+            "  },\n",
+            "  \"alpha\": true\n",
+            "}\n",
+        );
+        write_file(&config_path, original);
+
+        let outcome = apply(&env, id, SeatRole::Architect, None).expect("apply existing config");
+        assert_eq!(outcome.backups.len(), 1);
+        let backup = outcome.backups[0].clone();
+        assert!(backup.is_file());
+        assert_eq!(
+            fs::read(&backup).expect("backup bytes"),
+            original.as_bytes()
+        );
+
+        let updated = parse_json(&config_path);
+        let object = updated.as_object().expect("top-level object");
+        let keys: Vec<&str> = object.keys().map(String::as_str).collect();
+        assert_eq!(keys, vec!["zeta", "mcpServers", "alpha"]);
+        assert_eq!(object.get("zeta").and_then(Value::as_i64), Some(1));
+        assert_eq!(object.get("alpha").and_then(Value::as_bool), Some(true));
+
+        let servers = object
+            .get("mcpServers")
+            .and_then(Value::as_object)
+            .expect("mcpServers object");
+        let server_keys: Vec<&str> = servers.keys().map(String::as_str).collect();
+        assert_eq!(server_keys, vec!["other", "second", "agent-hub"]);
+        assert_eq!(
+            servers
+                .get("other")
+                .and_then(Value::as_object)
+                .unwrap()
+                .get("command")
+                .and_then(Value::as_str),
+            Some("other-bin")
+        );
+        assert_eq!(
+            servers
+                .get("other")
+                .and_then(Value::as_object)
+                .unwrap()
+                .get("args"),
+            Some(&serde_json::json!(["x"]))
+        );
+        assert_eq!(
+            servers
+                .get("second")
+                .and_then(Value::as_object)
+                .unwrap()
+                .get("command")
+                .and_then(Value::as_str),
+            Some("two")
+        );
+
+        let entry = mcp_entry(&env, id);
+        assert_eq!(
+            entry.get("command").and_then(Value::as_str),
+            Some(cli_path_string(&env).as_str())
+        );
+        let backup_files = config_backups(temp.path());
+        assert_eq!(
+            backup_files.len(),
+            1,
+            "expected exactly one backup for {id:?}"
+        );
+    }
+}
+
+#[test]
+fn hub_url_change_reports_mismatch_and_updates_with_backup() {
+    for id in MCP_HARNESSES {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let env_a = test_env(&temp, "http://127.0.0.1:7788");
+        apply(&env_a, id, SeatRole::Architect, None).expect("initial apply");
+        let config_path = mcp_config_path(&env_a, id);
+        let old_bytes = fs::read(&config_path).expect("old config bytes");
+
+        let env_b = with_hub_url(&env_a, "http://127.0.0.1:7999");
+        let status = probe(&env_b, id, None).expect("probe changed url");
+        let mcp = status.mcp.expect("MCP status");
+        assert!(mcp.configured);
+        assert_eq!(mcp.configured_url.as_deref(), Some("http://127.0.0.1:7788"));
+        assert!(mcp.url_mismatch);
+
+        let plan = plan_apply(&env_b, id, SeatRole::Architect, None).expect("plan url change");
+        assert_eq!(plan.changes[0].action, ChangeAction::Update);
+        assert!(plan.changes[0].changed);
+        assert!(
+            plan.changes[0]
+                .backup
+                .as_deref()
+                .is_some_and(|name| name.contains(".bak-"))
+        );
+        assert_eq!(plan.changes[1].action, ChangeAction::Unchanged);
+
+        let outcome = apply(&env_b, id, SeatRole::Architect, None).expect("apply url change");
+        assert_eq!(outcome.backups.len(), 1);
+        assert_eq!(fs::read(&outcome.backups[0]).expect("backup"), old_bytes);
+
+        let status = probe(&env_b, id, None).expect("probe updated");
+        let mcp = status.mcp.expect("MCP status");
+        assert!(mcp.configured);
+        assert_eq!(mcp.configured_url.as_deref(), Some("http://127.0.0.1:7999"));
+        assert!(!mcp.url_mismatch);
+        match id {
+            HarnessId::CodexCli => {
+                let text = fs::read_to_string(&config_path).expect("TOML config");
+                assert!(text.contains("http://127.0.0.1:7999"));
+                assert!(!text.contains("http://127.0.0.1:7788"));
+            }
+            _ => {
+                let entry = mcp_entry(&env_b, id);
+                let args = entry.get("args").and_then(Value::as_array).expect("args");
+                assert_eq!(
+                    args.last().and_then(Value::as_str),
+                    Some("http://127.0.0.1:7999")
+                );
+            }
+        }
+        assert_eq!(config_backups(temp.path()).len(), 1);
+    }
+}
+
+#[test]
+fn claude_keeps_extra_fields_and_existing_entry_keys() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let env = test_env(&temp, HUB_URL);
+    let config_path = mcp_config_path(&env, HarnessId::ClaudeCode);
+    let original = r#"{
+  "numStartups": 7,
+  "projects": {
+    "/work/demo": {
+      "allowedTools": []
+    }
+  },
+  "mcpServers": {
+    "agent-hub": {
+      "type": "sse",
+      "command": "old-hub",
+      "args": [
+        "old"
+      ],
+      "env": {
+        "FOO": "bar"
+      }
+    },
+    "other": {
+      "command": "other",
+      "args": []
+    }
+  }
+}
+"#;
+    write_file(&config_path, original);
+
+    let outcome =
+        apply(&env, HarnessId::ClaudeCode, SeatRole::Architect, None).expect("apply Claude config");
+    assert_eq!(outcome.backups.len(), 1);
+    assert_eq!(
+        fs::read(&outcome.backups[0]).expect("backup"),
+        original.as_bytes()
+    );
+
+    let updated = parse_json(&config_path);
+    assert_eq!(updated.get("numStartups").and_then(Value::as_i64), Some(7));
+    assert_eq!(
+        updated
+            .get("projects")
+            .and_then(Value::as_object)
+            .unwrap()
+            .get("/work/demo"),
+        Some(&serde_json::json!({ "allowedTools": [] }))
+    );
+    let servers = updated
+        .get("mcpServers")
+        .and_then(Value::as_object)
+        .expect("servers");
+    assert_eq!(
+        servers
+            .get("other")
+            .and_then(Value::as_object)
+            .unwrap()
+            .get("command")
+            .and_then(Value::as_str),
+        Some("other")
+    );
+
+    let entry = mcp_entry(&env, HarnessId::ClaudeCode);
+    assert_eq!(entry.get("type").and_then(Value::as_str), Some("stdio"));
+    assert_eq!(
+        entry.get("command").and_then(Value::as_str),
+        Some(cli_path_string(&env).as_str())
+    );
+    assert_eq!(
+        entry.get("args"),
+        Some(&serde_json::json!(["mcp", "--url", HUB_URL]))
+    );
+    assert_eq!(entry.get("env"), Some(&serde_json::json!({ "FOO": "bar" })));
+}
+
+#[test]
+fn codex_preserves_comments_other_tables_and_uninstall_restores() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let env = test_env(&temp, HUB_URL);
+    let config_path = mcp_config_path(&env, HarnessId::CodexCli);
+    let original = concat!(
+        "# top comment\n",
+        "[model]\n",
+        "name = \"gpt-5\"\n",
+        "\n",
+        "# keep other server comment\n",
+        "[mcp_servers.other]\n",
+        "# leading comment on command\n",
+        "command = \"other-bin\" # trailing comment\n",
+        "args = [\"a\", \"b\"]\n",
+        "\n",
+        "[model_settings]\n",
+        "temperature = 0.2\n",
+    );
+    write_file(&config_path, original);
+
+    apply(&env, HarnessId::CodexCli, SeatRole::Architect, None).expect("apply Codex config");
+    let applied = fs::read_to_string(&config_path).expect("applied TOML");
+    let header = "[mcp_servers.agent-hub]";
+    let header_index = applied.find(header).expect("agent-hub table header");
+    assert_eq!(
+        &applied[..header_index],
+        original,
+        "everything before the new table must be byte-identical"
+    );
+    assert_eq!(
+        remove_toml_table_block(&applied, header),
+        original,
+        "removing the new table must leave the original bytes intact"
+    );
+    let added = &applied[header_index..];
+    assert!(added.contains("command = "));
+    assert!(added.contains(&cli_path_string(&env)));
+    assert!(added.contains("args = [\"mcp\", \"--url\""));
+    assert!(added.contains(HUB_URL));
+
+    let status = probe(&env, HarnessId::CodexCli, None).expect("probe Codex");
+    let mcp = status.mcp.expect("MCP status");
+    assert!(mcp.configured);
+    assert_eq!(mcp.configured_url.as_deref(), Some(HUB_URL));
+    assert_eq!(
+        mcp.configured_command.as_deref(),
+        Some(cli_path_string(&env).as_str())
+    );
+
+    let outcome = uninstall(&env, HarnessId::CodexCli, Some(SeatRole::Architect), None)
+        .expect("uninstall Codex");
+    let config_backup = outcome
+        .backups
+        .iter()
+        .find(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().contains("config.toml.bak-"))
+        })
+        .expect("config backup");
+    assert_eq!(fs::read_to_string(config_backup).expect("backup"), applied);
+    assert_eq!(
+        fs::read_to_string(&config_path).expect("restored TOML"),
+        original,
+        "uninstall must restore the original TOML bytes"
+    );
+
+    // Also cover a file that never had an `mcp_servers` table.
+    let temp2 = tempfile::tempdir().expect("tempdir");
+    let env2 = test_env(&temp2, HUB_URL);
+    let config2 = mcp_config_path(&env2, HarnessId::CodexCli);
+    let original2 = "# only model\n[model]\nname = \"gpt-5\"\n";
+    write_file(&config2, original2);
+    apply(&env2, HarnessId::CodexCli, SeatRole::Architect, None).expect("apply fresh Codex");
+    let applied2 = fs::read_to_string(&config2).expect("applied TOML 2");
+    let index2 = applied2.find(header).expect("agent-hub header 2");
+    assert_eq!(&applied2[..index2], original2);
+    assert_eq!(remove_toml_table_block(&applied2, header), original2);
+    assert!(!applied2.contains("[mcp_servers]\n"));
+    uninstall(&env2, HarnessId::CodexCli, Some(SeatRole::Architect), None).expect("uninstall 2");
+    assert_eq!(
+        fs::read_to_string(&config2).expect("restored TOML 2"),
+        original2
+    );
+}
+
+#[test]
+fn codex_updates_existing_entry_in_place_keeping_comments() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let env = test_env(&temp, HUB_URL);
+    let config_path = mcp_config_path(&env, HarnessId::CodexCli);
+    let original = concat!(
+        "# head comment\n",
+        "[model]\n",
+        "name = \"gpt-5\"\n",
+        "\n",
+        "# agent-hub table comment\n",
+        "[mcp_servers.agent-hub]\n",
+        "# command line comment\n",
+        "command = \"old-bin\" # trailing command comment\n",
+        "# args line comment\n",
+        "args = [\"old\", \"--url\", \"http://127.0.0.1:1\"] # trailing args comment\n",
+    );
+    write_file(&config_path, original);
+
+    let plan = plan_apply(&env, HarnessId::CodexCli, SeatRole::Architect, None)
+        .expect("plan existing Codex entry");
+    assert_eq!(plan.changes[0].action, ChangeAction::Update);
+    assert!(plan.changes[0].backup.is_some());
+
+    let outcome = apply(&env, HarnessId::CodexCli, SeatRole::Architect, None).expect("apply");
+    let backup = outcome
+        .backups
+        .iter()
+        .find(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().contains("config.toml.bak-"))
+        })
+        .expect("config backup");
+    assert_eq!(fs::read_to_string(backup).expect("backup"), original);
+
+    let updated = fs::read_to_string(&config_path).expect("updated TOML");
+    assert!(updated.contains("# head comment"));
+    assert!(updated.contains("# agent-hub table comment"));
+    assert!(updated.contains("# command line comment"));
+    assert!(updated.contains("# trailing command comment"));
+    assert!(updated.contains("# args line comment"));
+    assert!(updated.contains("# trailing args comment"));
+    assert!(updated.contains(&cli_path_string(&env)));
+    assert!(updated.contains(HUB_URL));
+    assert!(!updated.contains("old-bin"));
+    assert!(!updated.contains("http://127.0.0.1:1"));
+
+    let status = probe(&env, HarnessId::CodexCli, None).expect("probe updated");
+    let mcp = status.mcp.expect("MCP status");
+    assert!(mcp.configured);
+    assert_eq!(mcp.configured_url.as_deref(), Some(HUB_URL));
+    assert_eq!(
+        mcp.configured_command.as_deref(),
+        Some(cli_path_string(&env).as_str())
+    );
+}
+
+#[test]
+fn skills_crlf_matches_and_tech_lead_does_not_touch_architect() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let env = test_env(&temp, HUB_URL);
+    let architect_path = skill_file(&env, HarnessId::Antigravity, SeatRole::Architect);
+    let embedded = skill_source(SeatRole::Architect).expect("embedded skill");
+    let embedded_lf = embedded.replace("\r\n", "\n");
+    let crlf = embedded_lf.replace('\n', "\r\n");
+    write_file(&architect_path, &crlf);
+    let crlf_bytes = fs::read(&architect_path).expect("CRLF bytes");
+
+    let status = probe(&env, HarnessId::Antigravity, None).expect("probe CRLF skill");
+    let architect = status
+        .skills
+        .iter()
+        .find(|skill| skill.seat == SeatRole::Architect)
+        .expect("architect status");
+    assert!(architect.installed);
+    assert!(architect.matches_embedded);
+    assert_eq!(architect.path, architect_path);
+
+    let plan = plan_apply(&env, HarnessId::Antigravity, SeatRole::Architect, None)
+        .expect("plan CRLF apply");
+    let planned_skill = plan
+        .changes
+        .iter()
+        .find(|change| change.path == architect_path)
+        .expect("planned skill");
+    assert_eq!(planned_skill.action, ChangeAction::Unchanged);
+    assert!(!planned_skill.changed);
+    assert_eq!(planned_skill.backup, None);
+
+    let outcome =
+        apply(&env, HarnessId::Antigravity, SeatRole::Architect, None).expect("apply CRLF skill");
+    assert!(outcome.backups.is_empty());
+    assert_eq!(fs::read(&architect_path).expect("skill bytes"), crlf_bytes);
+
+    apply(&env, HarnessId::Antigravity, SeatRole::TechLead, None).expect("apply TechLead");
+    assert_eq!(
+        fs::read(&architect_path).expect("architect untouched"),
+        crlf_bytes
+    );
+    let tech_lead_path = skill_file(&env, HarnessId::Antigravity, SeatRole::TechLead);
+    assert_eq!(
+        fs::read_to_string(&tech_lead_path).expect("tech lead skill"),
+        skill_source(SeatRole::TechLead).expect("embedded tech lead")
+    );
+    assert!(config_backups(temp.path()).is_empty());
+
+    let status = probe(&env, HarnessId::Antigravity, None).expect("probe both skills");
+    assert!(
+        status
+            .skills
+            .iter()
+            .all(|skill| skill.installed && skill.matches_embedded)
+    );
+}
+
+#[test]
+fn dsh_releases_bridge_ignores_profile_and_manages_skill() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let env = test_env(&temp, HUB_URL);
+    let dsh_home = env.dsh_home.clone().expect("dsh home");
+    let profile_dir = dsh_home.join("profiles").join("desktop");
+    let profile_package = profile_dir.join("package.json");
+    let profile_patch = profile_dir.join("cordis.patch.yml");
+    let original_package = "{\n  \"name\": \"dsh-desktop-profile\"\n}\n";
+    let original_patch =
+        "- insert:\n    - id: dsh-hub-bridge\n      config:\n        baseUrl: http://127.0.0.1:1\n";
+    write_file(&profile_package, original_package);
+    write_file(&profile_patch, original_patch);
+    let profile_bytes = fs::read(&profile_package).expect("profile package");
+    let patch_bytes = fs::read(&profile_patch).expect("profile patch");
+
+    let status = probe(&env, HarnessId::DshDesktop, None).expect("probe DSH");
+    assert_eq!(status.harness, HarnessId::DshDesktop);
+    assert_eq!(status.config_path, None);
+    assert!(!status.config_exists);
+    assert_eq!(status.config_invalid, None);
+    assert_eq!(status.mcp, None);
+    assert_eq!(
+        status.bridge.as_ref().map(|bridge| bridge.released),
+        Some(false)
+    );
+    assert!(status.client_detected);
+
+    let plan =
+        plan_apply(&env, HarnessId::DshDesktop, SeatRole::TechLead, None).expect("plan DSH apply");
+    assert_eq!(plan.changes.len(), 2);
+    let planned_skill = &plan.changes[0];
+    assert_eq!(
+        planned_skill.path,
+        dsh_home
+            .join("skills")
+            .join("hub-tech-lead")
+            .join("SKILL.md")
+    );
+    assert_eq!(planned_skill.action, ChangeAction::Create);
+    let planned_bridge = &plan.changes[1];
+    let release_dir = bridge_dir(&env);
+    assert_eq!(planned_bridge.path, release_dir);
+    assert_eq!(planned_bridge.action, ChangeAction::Release);
+    assert!(planned_bridge.changed);
+    assert_eq!(planned_bridge.backup, None);
+    assert_eq!(
+        planned_bridge.files.as_ref().map(Vec::len),
+        Some(BRIDGE_RUNTIME_FILE_COUNT)
+    );
+    assert_eq!(
+        planned_bridge.content.as_deref(),
+        Some(
+            render_bridge_patch(HUB_URL)
+                .expect("rendered patch")
+                .as_str()
+        )
+    );
+
+    assert_eq!(plan.manual_steps.len(), 4);
+    let forward_slash_dir = release_dir.to_string_lossy().replace('\\', "/");
+    assert!(plan.manual_steps[0].contains(&release_dir.display().to_string()));
+    assert!(plan.manual_steps[1].contains("plugin_manager(action=\"install_bundle\", target=\""));
+    assert!(plan.manual_steps[1].contains(&format!("target=\"{forward_slash_dir}\"")));
+    assert!(!forward_slash_dir.contains('\\'));
+    assert!(plan.manual_steps[2].contains(HUB_URL));
+    assert!(plan.manual_steps[3].contains("未找到 DSH 官方桌面 CLI"));
+
+    let outcome = apply(&env, HarnessId::DshDesktop, SeatRole::TechLead, None).expect("apply DSH");
+    assert_eq!(outcome.applied.len(), 2);
+    assert_eq!(outcome.manual_steps, plan.manual_steps);
+    let skill_path = dsh_home
+        .join("skills")
+        .join("hub-tech-lead")
+        .join("SKILL.md");
+    assert_eq!(
+        fs::read_to_string(&skill_path).expect("DSH skill"),
+        skill_source(SeatRole::TechLead).expect("embedded tech lead")
+    );
+
+    let released_files = collect_files(&release_dir);
+    assert_eq!(released_files.len(), BRIDGE_RUNTIME_FILE_COUNT);
+    for path in &released_files {
+        let relative = path
+            .strip_prefix(&release_dir)
+            .expect("relative bridge path")
+            .to_string_lossy()
+            .replace('\\', "/");
+        assert!(!relative.starts_with("test/"));
+        assert!(!relative.starts_with("test-kit/"));
+    }
+    for (relative, embedded_bytes) in bridge_files().expect("bridge files") {
+        let actual = fs::read(release_dir.join(&relative)).expect("released bridge file");
+        if relative == "cordis.patch.yml" {
+            assert_eq!(
+                actual,
+                render_bridge_patch(HUB_URL).expect("patch").as_bytes()
+            );
+            let text = String::from_utf8(actual).expect("UTF-8 patch");
+            assert!(text.contains(&format!("baseUrl: {HUB_URL}")));
+        } else {
+            assert_eq!(actual, embedded_bytes.as_ref(), "mismatch for {relative}");
+        }
+    }
+
+    assert_eq!(
+        fs::read(&profile_package).expect("profile package"),
+        profile_bytes
+    );
+    assert_eq!(
+        fs::read(&profile_patch).expect("profile patch"),
+        patch_bytes
+    );
+    assert_eq!(collect_files(&profile_dir).len(), 2);
+
+    let status = probe(&env, HarnessId::DshDesktop, None).expect("probe DSH released");
+    assert_eq!(
+        status.bridge.as_ref().map(|bridge| bridge.released),
+        Some(true)
+    );
+    assert_eq!(status.skills.len(), 2);
+    assert!(
+        status
+            .skills
+            .iter()
+            .find(|skill| skill.seat == SeatRole::TechLead)
+            .is_some_and(|skill| skill.installed && skill.matches_embedded)
+    );
+
+    // Fresh DSH home: applying the Architect seat only writes the skill.
+    let temp_arch = tempfile::tempdir().expect("tempdir arch");
+    let env_arch = test_env(&temp_arch, HUB_URL);
+    let dsh_home_arch = env_arch.dsh_home.clone().expect("dsh home arch");
+    let plan_arch = plan_apply(&env_arch, HarnessId::DshDesktop, SeatRole::Architect, None)
+        .expect("plan DSH architect");
+    assert_eq!(plan_arch.changes.len(), 1);
+    assert_eq!(
+        plan_arch.changes[0].path,
+        dsh_home_arch
+            .join("skills")
+            .join("hub-architect")
+            .join("SKILL.md")
+    );
+    assert!(plan_arch.manual_steps.is_empty());
+    let outcome_arch =
+        apply(&env_arch, HarnessId::DshDesktop, SeatRole::Architect, None).expect("apply DSH arch");
+    assert_eq!(outcome_arch.manual_steps.len(), 0);
+    assert!(!bridge_dir(&env_arch).exists());
+    assert!(
+        dsh_home_arch
+            .join("skills")
+            .join("hub-architect")
+            .join("SKILL.md")
+            .is_file()
+    );
+
+    // Unknown dsh_home: probe still works, mutations are validation errors.
+    let temp_none = tempfile::tempdir().expect("tempdir none");
+    let env_none = test_env_with_dsh(&temp_none, HUB_URL, None);
+    let status_none =
+        probe(&env_none, HarnessId::DshDesktop, None).expect("probe DSH without home");
+    assert!(!status_none.client_detected);
+    assert!(status_none.skills.is_empty());
+    assert!(status_none.bridge.is_some());
+    assert_eq!(status_none.mcp, None);
+    assert!(matches!(
+        plan_apply(&env_none, HarnessId::DshDesktop, SeatRole::TechLead, None),
+        Err(HarnessError::Validation(_))
+    ));
+    assert!(matches!(
+        apply(&env_none, HarnessId::DshDesktop, SeatRole::TechLead, None),
+        Err(HarnessError::Validation(_))
+    ));
+    assert!(matches!(
+        plan_uninstall(&env_none, HarnessId::DshDesktop, None, None),
+        Err(HarnessError::Validation(_))
+    ));
+    assert!(matches!(
+        uninstall(&env_none, HarnessId::DshDesktop, None, None),
+        Err(HarnessError::Validation(_))
+    ));
+
+    // Uninstall: skill is backed up outside the skill root; bridge and profile stay.
+    let pre_uninstall_plan =
+        plan_uninstall(&env, HarnessId::DshDesktop, Some(SeatRole::TechLead), None)
+            .expect("plan DSH uninstall");
+    assert_eq!(pre_uninstall_plan.changes.len(), 1);
+    assert_eq!(pre_uninstall_plan.changes[0].action, ChangeAction::Delete);
+    assert_eq!(pre_uninstall_plan.manual_steps.len(), 1);
+    assert_eq!(
+        pre_uninstall_plan.manual_steps[0],
+        "在 DSH Desktop 的 Plugins 页面卸载 dsh-hub-bridge 插件（Agent Hub 不修改 DSH profile）"
+    );
+
+    let uninstall_outcome =
+        uninstall(&env, HarnessId::DshDesktop, None, None).expect("uninstall DSH");
+    assert_eq!(uninstall_outcome.removed.len(), 1);
+    assert_eq!(uninstall_outcome.removed[0].action, ChangeAction::Delete);
+    assert_eq!(
+        uninstall_outcome.removed[0].path,
+        dsh_home.join("skills").join("hub-tech-lead")
+    );
+    assert_eq!(uninstall_outcome.manual_steps.len(), 1);
+    assert!(!dsh_home.join("skills").join("hub-tech-lead").exists());
+    let skill_backup = uninstall_outcome.removed[0]
+        .backup
+        .clone()
+        .expect("skill backup path");
+    assert!(skill_backup.is_dir());
+    assert!(
+        skill_backup.starts_with(
+            env.local_appdata
+                .join("agent-hub")
+                .join("backups")
+                .join("skills")
+                .join("dsh_desktop")
+        )
+    );
+    assert_eq!(
+        fs::read_to_string(skill_backup.join("SKILL.md")).expect("backed up skill"),
+        skill_source(SeatRole::TechLead).expect("embedded tech lead")
+    );
+    assert!(uninstall_outcome.backups.contains(&skill_backup));
+    assert_eq!(collect_files(&release_dir).len(), BRIDGE_RUNTIME_FILE_COUNT);
+    assert_eq!(
+        fs::read(&profile_package).expect("profile package"),
+        profile_bytes
+    );
+    assert_eq!(
+        fs::read(&profile_patch).expect("profile patch"),
+        patch_bytes
+    );
+}
+
+#[test]
+fn backup_name_collision_uses_numeric_suffix() {
+    let mut verified = false;
+    for _ in 0..5 {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let env = test_env(&temp, HUB_URL);
+        let config_path = mcp_config_path(&env, HarnessId::Antigravity);
+        let original = "{\n  \"old\": true\n}\n";
+        write_file(&config_path, original);
+
+        let timestamp = local_timestamp();
+        let sentinel = config_path
+            .parent()
+            .expect("config parent")
+            .join(format!("mcp_config.json.bak-{timestamp}"));
+        fs::write(&sentinel, b"sentinel").expect("write sentinel");
+
+        let outcome = apply(&env, HarnessId::Antigravity, SeatRole::Architect, None)
+            .expect("apply with colliding backup");
+        let Some(backup) = outcome
+            .backups
+            .iter()
+            .find(|path| path.to_string_lossy().contains("mcp_config.json.bak-"))
+            .cloned()
+        else {
+            panic!("expected config backup");
+        };
+        let name = backup
+            .file_name()
+            .expect("backup file name")
+            .to_string_lossy()
+            .into_owned();
+        if !name.ends_with("-1") {
+            // The wall clock advanced; retry in a fresh directory.
+            continue;
+        }
+        assert_eq!(fs::read(&sentinel).expect("sentinel bytes"), b"sentinel");
+        assert_eq!(
+            fs::read(&backup).expect("backup bytes"),
+            original.as_bytes()
+        );
+        assert_eq!(outcome.backups.len(), 1);
+        assert!(backup.is_file());
+        verified = true;
+        break;
+    }
+    assert!(verified, "could not observe a same-second backup collision");
+}
+
+#[test]
+fn invalid_configs_block_apply_and_uninstall() {
+    let cases = [
+        (HarnessId::Antigravity, "{ definitely not json"),
+        (HarnessId::ClaudeCode, "[]"),
+        (HarnessId::ClaudeCode, "{\"mcpServers\": []}"),
+        (HarnessId::CodexCli, "= not toml ="),
+        (HarnessId::CodexCli, "mcp_servers = \"wrong\"\n"),
+    ];
+    for (id, bad_content) in cases {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let env = test_env(&temp, HUB_URL);
+        let config_path = mcp_config_path(&env, id);
+        write_file(&config_path, bad_content);
+
+        let status = probe(&env, id, None).expect("probe invalid");
+        assert!(status.config_exists);
+        assert!(status.config_invalid.is_some());
+        assert!(status.mcp.as_ref().is_some_and(|mcp| !mcp.configured));
+
+        let entries_before = collect_entries(temp.path());
+        assert!(matches!(
+            plan_apply(&env, id, SeatRole::Architect, None),
+            Err(HarnessError::InvalidConfig { .. })
+        ));
+        assert!(matches!(
+            apply(&env, id, SeatRole::Architect, None),
+            Err(HarnessError::InvalidConfig { .. })
+        ));
+        assert!(matches!(
+            plan_uninstall(&env, id, Some(SeatRole::Architect), None),
+            Err(HarnessError::InvalidConfig { .. })
+        ));
+        assert!(matches!(
+            uninstall(&env, id, Some(SeatRole::Architect), None),
+            Err(HarnessError::InvalidConfig { .. })
+        ));
+        assert_eq!(
+            fs::read_to_string(&config_path).expect("invalid config"),
+            bad_content
+        );
+        assert_eq!(collect_entries(temp.path()), entries_before);
+        assert!(config_backups(temp.path()).is_empty());
+    }
+}
+
+#[test]
+fn empty_or_whitespace_json_configs_behave_like_empty_objects() {
+    for (id, content) in [
+        (HarnessId::Antigravity, ""),
+        (HarnessId::Antigravity, " \r\n\t "),
+        (HarnessId::ClaudeCode, ""),
+        (HarnessId::ClaudeCode, "\n\t  \n"),
+    ] {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let env = test_env(&temp, HUB_URL);
+        let config_path = mcp_config_path(&env, id);
+        write_file(&config_path, content);
+
+        let status = probe(&env, id, None).expect("probe blank JSON config");
+        assert_eq!(status.harness, id);
+        assert!(status.config_exists);
+        assert_eq!(
+            status.config_invalid, None,
+            "blank JSON config must not be reported as config_invalid: {id:?} {content:?}"
+        );
+        let mcp = status.mcp.expect("MCP status");
+        assert!(!mcp.configured);
+        assert_eq!(mcp.configured_url, None);
+        assert!(!mcp.url_mismatch);
+
+        let uninstall_plan =
+            plan_uninstall(&env, id, None, None).expect("plan uninstall blank JSON config");
+        assert!(
+            uninstall_plan.changes.is_empty(),
+            "nothing to remove from a blank config: {id:?}"
+        );
+        let no_op =
+            uninstall(&env, id, None, None).expect("uninstall blank JSON config returns Ok(None)");
+        assert!(no_op.removed.is_empty());
+        assert_eq!(
+            fs::read_to_string(&config_path).expect("blank config must stay untouched"),
+            content
+        );
+
+        let plan = plan_apply(&env, id, SeatRole::Architect, None).expect("plan apply blank JSON");
+        let planned_mcp = plan
+            .changes
+            .iter()
+            .find(|change| change.path == config_path)
+            .expect("config change");
+        assert_eq!(planned_mcp.action, ChangeAction::Update);
+        assert!(planned_mcp.exists);
+        assert!(planned_mcp.changed);
+        assert!(
+            planned_mcp.backup.is_some(),
+            "replacing a blank file must keep a backup"
+        );
+
+        let outcome = apply(&env, id, SeatRole::Architect, None).expect("apply blank JSON config");
+        let applied_mcp = outcome
+            .applied
+            .iter()
+            .find(|change| change.path == config_path)
+            .expect("applied config");
+        assert!(applied_mcp.changed);
+        let backup = applied_mcp.backup.clone().expect("config backup");
+        assert_eq!(
+            fs::read(&backup).expect("read config backup"),
+            content.as_bytes()
+        );
+        let root = parse_json(&config_path);
+        assert!(
+            root.get("mcpServers").and_then(Value::as_object).is_some(),
+            "apply must materialize mcpServers: {root}"
+        );
+        let entry = mcp_entry(&env, id);
+        assert_eq!(
+            entry.get("command").and_then(Value::as_str),
+            Some(cli_path_string(&env).as_str())
+        );
+        assert_eq!(entry.get("args"), Some(&json!(["mcp", "--url", HUB_URL])));
+        if id == HarnessId::ClaudeCode {
+            assert_eq!(entry.get("type").and_then(Value::as_str), Some("stdio"));
+        }
+
+        let after = probe(&env, id, None).expect("probe after apply");
+        assert_eq!(after.config_invalid, None);
+        assert!(after.mcp.expect("MCP status after apply").configured);
+
+        let removed =
+            uninstall(&env, id, Some(SeatRole::Architect), None).expect("uninstall after apply");
+        assert!(
+            removed
+                .removed
+                .iter()
+                .any(|change| change.path == config_path),
+            "the MCP entry written over a blank file must be removable"
+        );
+        let root_after = parse_json(&config_path);
+        assert!(root_after["mcpServers"].get("agent-hub").is_none());
+    }
+}
+
+#[test]
+fn prefs_round_trip_corrupt_fallback_and_dsh_home_validation() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let path = temp.path().join("harness-prefs.json");
+    let prefs = SeatPrefs {
+        architect: HarnessId::ClaudeCode,
+        tech_lead: HarnessId::CodexCli,
+        dsh_home: Some(PathBuf::from(r"D:\dsh-home")),
+    };
+    save_prefs(&path, &prefs).expect("save prefs");
+    let text = fs::read_to_string(&path).expect("prefs text");
+    assert!(text.ends_with('\n'));
+    assert!(text.contains("\n  \"architect\": \"claude_code\","));
+    assert!(text.contains("\n  \"tech_lead\": \"codex_cli\","));
+    assert!(text.contains("\n  \"dsh_home\": "));
+    assert_eq!(load_prefs(&path), prefs);
+
+    let defaults = SeatPrefs::default();
+    save_prefs(&path, &defaults).expect("save default prefs");
+    let text = fs::read_to_string(&path).expect("default prefs text");
+    assert!(!text.contains("dsh_home"));
+    assert_eq!(load_prefs(&path), defaults);
+
+    fs::write(&path, "not json at all").expect("write corrupt prefs");
+    assert_eq!(load_prefs(&path), defaults);
+
+    fs::write(
+        &path,
+        "{\"architect\":\"nope\",\"tech_lead\":\"codex_cli\"}",
+    )
+    .expect("write invalid enum prefs");
+    assert_eq!(load_prefs(&path), defaults);
+
+    assert_eq!(load_prefs(&temp.path().join("missing.json")), defaults);
+
+    assert_eq!(validate_dsh_home(None).expect("none"), None);
+    assert_eq!(validate_dsh_home(Some("")).expect("empty"), None);
+    assert_eq!(validate_dsh_home(Some("   ")).expect("blank"), None);
+    assert!(matches!(
+        validate_dsh_home(Some("relative/dsh")),
+        Err(HarnessError::Validation(_))
+    ));
+    let absolute = temp.path().join("absolute-dsh");
+    let absolute_text = absolute.to_string_lossy().into_owned();
+    assert_eq!(
+        validate_dsh_home(Some(&absolute_text)).expect("absolute path"),
+        Some(absolute)
+    );
+}
+
+#[test]
+fn probe_all_order_and_local_timestamp_shape() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let env = test_env(&temp, HUB_URL);
+    let statuses = probe_all(&env, None).expect("probe all");
+    assert_eq!(statuses.len(), HarnessId::ALL.len());
+    for (status, id) in statuses.iter().zip(HarnessId::ALL) {
+        assert_eq!(status.harness, id);
+        assert_eq!(status.label, id.label());
+    }
+
+    let timestamp = local_timestamp();
+    assert_eq!(timestamp.len(), 15, "unexpected timestamp {timestamp}");
+    let bytes = timestamp.as_bytes();
+    assert_eq!(bytes[8], b'-');
+    for (index, byte) in bytes.iter().enumerate() {
+        if index == 8 {
+            continue;
+        }
+        assert!(byte.is_ascii_digit(), "non-digit in timestamp {timestamp}");
+    }
+}
+
+#[test]
+fn end_to_end_apply_probe_uninstall_all_harnesses() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let env = test_env(&temp, HUB_URL);
+
+    for id in HarnessId::ALL {
+        let outcome = apply(&env, id, SeatRole::TechLead, None).expect("apply all");
+        assert!(!outcome.applied.is_empty());
+        assert!(outcome.applied.iter().all(|change| change.changed));
+    }
+
+    let statuses = probe_all(&env, None).expect("probe all after apply");
+    for status in &statuses {
+        assert!(
+            status.client_detected,
+            "client not detected for {:?}",
+            status.harness
+        );
+        let tech_lead = status
+            .skills
+            .iter()
+            .find(|skill| skill.seat == SeatRole::TechLead)
+            .expect("tech lead status");
+        assert!(tech_lead.installed);
+        assert!(tech_lead.matches_embedded);
+        if status.harness == HarnessId::DshDesktop {
+            assert!(status.mcp.is_none());
+            assert_eq!(
+                status.bridge.as_ref().map(|bridge| bridge.released),
+                Some(true)
+            );
+        } else {
+            let mcp = status.mcp.as_ref().expect("MCP status");
+            assert!(mcp.configured);
+            assert_eq!(mcp.configured_url.as_deref(), Some(HUB_URL));
+            assert!(!mcp.url_mismatch);
+            assert_eq!(status.bridge, None);
+        }
+    }
+
+    for id in HarnessId::ALL {
+        let outcome = uninstall(&env, id, None, None).expect("uninstall all");
+        assert!(!outcome.removed.is_empty());
+        assert!(!outcome.backups.is_empty());
+        if id == HarnessId::DshDesktop {
+            assert_eq!(outcome.manual_steps.len(), 1);
+        } else {
+            assert!(outcome.manual_steps.is_empty());
+            assert!(
+                outcome
+                    .removed
+                    .iter()
+                    .any(|change| change.action == ChangeAction::Update)
+            );
+        }
+        assert!(
+            outcome
+                .removed
+                .iter()
+                .any(|change| change.action == ChangeAction::Delete)
+        );
+        let backup_root = env
+            .local_appdata
+            .join("agent-hub")
+            .join("backups")
+            .join("skills")
+            .join(id.as_str());
+        let backed_up_skills: Vec<PathBuf> = collect_files(&backup_root)
+            .into_iter()
+            .filter(|path| path.file_name().is_some_and(|name| name == "SKILL.md"))
+            .collect();
+        assert_eq!(backed_up_skills.len(), 1, "skill backup missing for {id:?}");
+    }
+
+    let statuses = probe_all(&env, None).expect("probe all after uninstall");
+    for status in &statuses {
+        if status.harness != HarnessId::DshDesktop {
+            let mcp = status.mcp.as_ref().expect("MCP status");
+            assert!(!mcp.configured);
+            assert_eq!(mcp.configured_url, None);
+            let config_path = mcp_config_path(&env, status.harness);
+            match status.harness {
+                HarnessId::CodexCli => {
+                    let text = fs::read_to_string(&config_path).expect("TOML after uninstall");
+                    assert!(!text.contains("agent-hub"));
+                    assert!(!text.contains("mcp_servers"));
+                }
+                _ => {
+                    let json = parse_json(&config_path);
+                    let servers = json
+                        .get("mcpServers")
+                        .and_then(Value::as_object)
+                        .expect("mcpServers object remains");
+                    assert!(!servers.contains_key("agent-hub"));
+                }
+            }
+        } else {
+            assert_eq!(
+                status.bridge.as_ref().map(|bridge| bridge.released),
+                Some(true)
+            );
+        }
+        assert!(
+            status
+                .skills
+                .iter()
+                .all(|skill| !skill.installed && !skill.matches_embedded),
+            "skills remain for {:?}",
+            status.harness
+        );
+    }
+
+    let tmp_residue: Vec<PathBuf> = collect_entries(temp.path())
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().contains(".tmp"))
+                .unwrap_or(false)
+        })
+        .collect();
+    assert!(
+        tmp_residue.is_empty(),
+        "temporary files remain: {tmp_residue:?}"
+    );
+}
+
+fn profile_package_json(plugin_spec: Option<&str>, bundles: &[&str]) -> String {
+    let mut dependencies = serde_json::Map::new();
+    dependencies.insert("other".to_owned(), json!("1.0.0"));
+    if let Some(spec) = plugin_spec {
+        dependencies.insert("dsh-hub-bridge".to_owned(), json!(spec));
+    }
+    let root = json!({
+        "name": "dsh-profile-desktop",
+        "private": true,
+        "dependencies": Value::Object(dependencies),
+        "dsh": { "profile": { "bundles": bundles } },
+    });
+    serde_json::to_string_pretty(&root).expect("serialize profile package") + "\n"
+}
+
+fn write_mock_dsh_cli(
+    root: &Path,
+    tag: &str,
+    profile_package: &Path,
+    add_fixture: Option<&Path>,
+    remove_fixture: Option<&Path>,
+    fail: bool,
+) -> (PathBuf, PathBuf) {
+    let cli = root.join(format!(
+        "{tag}-dsh{}",
+        if cfg!(windows) { ".cmd" } else { ".sh" }
+    ));
+    let log = root.join(format!("{tag}-dsh.log"));
+    let copy_command = |source: &Path| -> String {
+        if cfg!(windows) {
+            format!(
+                "copy /Y \"{}\" \"{}\" >nul",
+                source.display(),
+                profile_package.display()
+            )
+        } else {
+            format!(
+                "cp \"{}\" \"{}\"",
+                source.display(),
+                profile_package.display()
+            )
+        }
+    };
+    let add_copy = add_fixture.map(copy_command);
+    let remove_copy = remove_fixture.map(copy_command);
+    write_mock_dsh_script(
+        &cli,
+        &log.to_string_lossy(),
+        add_copy.as_deref(),
+        remove_copy.as_deref(),
+        fail,
+    );
+    (cli, log)
+}
+
+#[cfg(windows)]
+fn write_mock_dsh_script(
+    cli: &Path,
+    log: &str,
+    add_copy: Option<&str>,
+    remove_copy: Option<&str>,
+    fail: bool,
+) {
+    let mut lines = vec![
+        "@echo off".to_owned(),
+        format!(">>\"{log}\" echo ARGS %*"),
+        format!(">>\"{log}\" echo DSH_HOME %DSH_HOME%"),
+    ];
+    if fail {
+        lines.push("echo mock cli failure 1>&2".to_owned());
+        lines.push("exit /b 7".to_owned());
+    } else {
+        if let Some(add_copy) = add_copy {
+            lines.push(format!("if \"%4\"==\"add\" {add_copy}"));
+        }
+        if let Some(remove_copy) = remove_copy {
+            lines.push(format!("if \"%4\"==\"remove\" {remove_copy}"));
+        }
+        lines.push("exit /b 0".to_owned());
+    }
+    write_file(cli, &(lines.join("\r\n") + "\r\n"));
+}
+
+#[cfg(not(windows))]
+fn write_mock_dsh_script(
+    cli: &Path,
+    log: &str,
+    add_copy: Option<&str>,
+    remove_copy: Option<&str>,
+    fail: bool,
+) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut lines = vec![
+        "#!/bin/sh".to_owned(),
+        format!("printf 'ARGS %s\\n' \"$*\" >> \"{log}\""),
+        format!("printf 'DSH_HOME %s\\n' \"$DSH_HOME\" >> \"{log}\""),
+    ];
+    if fail {
+        lines.push("echo mock cli failure >&2".to_owned());
+        lines.push("exit 7".to_owned());
+    } else {
+        if let Some(add_copy) = add_copy {
+            lines.push(format!("if [ \"$4\" = \"add\" ]; then {add_copy}; fi"));
+        }
+        if let Some(remove_copy) = remove_copy {
+            lines.push(format!(
+                "if [ \"$4\" = \"remove\" ]; then {remove_copy}; fi"
+            ));
+        }
+        lines.push("exit 0".to_owned());
+    }
+    write_file(cli, &(lines.join("\n") + "\n"));
+    let mut permissions = fs::metadata(cli).expect("mock cli metadata").permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(cli, permissions).expect("make mock cli executable");
+}
+
+#[test]
+fn dsh_registry_output_parser_matches_exact_display_name() {
+    let output = concat!(
+        "\r\n",
+        "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\other\r\n",
+        "    DisplayName    REG_SZ    Antigravity 2.43.1\r\n",
+        "    InstallLocation    REG_SZ    C:\\Other\\App\r\n",
+        "\r\n",
+        "HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{guid}\r\n",
+        "    DisplayName    REG_SZ    DeepSeek Harness\r\n",
+        "    InstallLocation    REG_SZ    \"D:\\software\\dsh\"\r\n",
+        "    Publisher    REG_SZ    Example\r\n",
+        "\r\n",
+        "HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\beta\r\n",
+        "    DisplayName    REG_SZ    DeepSeek Harness Beta\r\n",
+        "    InstallLocation    REG_SZ    D:\\software\\beta\r\n",
+        "\r\n",
+        "End of search: 1 match(es) found.\r\n",
+    );
+    assert_eq!(
+        parse_dsh_install_location(output).as_deref(),
+        Some(r"D:\software\dsh")
+    );
+
+    let reordered = concat!(
+        "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\dsh\r\n",
+        "    InstallLocation    REG_SZ    D:\\reordered\\app\r\n",
+        "    DisplayName    REG_SZ    DeepSeek Harness\r\n",
+    );
+    assert_eq!(
+        parse_dsh_install_location(reordered).as_deref(),
+        Some(r"D:\reordered\app")
+    );
+    assert_eq!(parse_dsh_install_location("no matches here"), None);
+}
+
+#[test]
+fn dsh_probe_reads_profile_plugin_status_without_writing() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+    let cli = root.join("official-cli").join("dsh.cmd");
+    write_file(&cli, "mock placeholder");
+    let base_env = test_env(&temp, HUB_URL);
+    assert_eq!(base_env.dsh_cli_path, None);
+    let env = base_env.with_dsh_cli_path(Some(cli.clone()));
+    let dsh_home = env.dsh_home.clone().expect("dsh home");
+    let profile = dsh_home
+        .join("profiles")
+        .join("desktop")
+        .join("package.json");
+    let dev_spec = "link:D:/work/agent-hub/dsh-hub-bridge";
+    let content =
+        profile_package_json(Some(dev_spec), &["@deepseek-ai/dsh-base", "dsh-hub-bridge"]);
+    write_file(&profile, &content);
+
+    let status = probe(&env, HarnessId::DshDesktop, None).expect("probe DSH");
+    let bridge = status.bridge.as_ref().expect("DSH bridge status");
+    assert!(bridge.plugin_installed);
+    assert_eq!(bridge.plugin_spec.as_deref(), Some(dev_spec));
+    assert!(bridge.plugin_enabled);
+    assert!(bridge.is_dev_link);
+    assert_eq!(bridge.dsh_cli_path.as_deref(), Some(cli.as_path()));
+    assert!(!bridge.released);
+    assert_eq!(fs::read_to_string(&profile).expect("profile"), content);
+    assert_eq!(collect_files(&dsh_home), vec![profile.clone()]);
+
+    let not_enabled = profile_package_json(Some(dev_spec), &["@deepseek-ai/dsh-base"]);
+    write_file(&profile, &not_enabled);
+    let bridge = probe(&env, HarnessId::DshDesktop, None)
+        .expect("probe not enabled")
+        .bridge
+        .expect("bridge");
+    assert!(bridge.plugin_installed);
+    assert!(!bridge.plugin_enabled);
+    assert!(bridge.is_dev_link);
+
+    let managed_spec = format!(
+        "link:{}",
+        bridge_dir(&env).to_string_lossy().replace('\\', "/")
+    );
+    write_file(
+        &profile,
+        &profile_package_json(Some(&managed_spec), &["dsh-hub-bridge"]),
+    );
+    let bridge = probe(&env, HarnessId::DshDesktop, None)
+        .expect("probe managed link")
+        .bridge
+        .expect("bridge");
+    assert!(bridge.plugin_installed);
+    assert!(bridge.plugin_enabled);
+    assert!(
+        !bridge.is_dev_link,
+        "released bridge link is not a dev link"
+    );
+
+    write_file(
+        &profile,
+        &profile_package_json(Some("0.1.0"), &["dsh-hub-bridge"]),
+    );
+    let bridge = probe(&env, HarnessId::DshDesktop, None)
+        .expect("probe registry version")
+        .bridge
+        .expect("bridge");
+    assert!(bridge.plugin_installed);
+    assert!(bridge.plugin_enabled);
+    assert!(!bridge.is_dev_link);
+
+    write_file(&profile, "{ not valid json");
+    let bridge = probe(&env, HarnessId::DshDesktop, None)
+        .expect("probe malformed profile")
+        .bridge
+        .expect("bridge");
+    assert!(!bridge.plugin_installed);
+    assert!(bridge.plugin_spec.is_none());
+    assert!(!bridge.plugin_enabled);
+    assert!(!bridge.is_dev_link);
+    assert_eq!(fs::read_to_string(&profile).unwrap(), "{ not valid json");
+
+    fs::remove_file(&profile).expect("remove profile");
+    let bridge = probe(&env, HarnessId::DshDesktop, None)
+        .expect("probe missing profile")
+        .bridge
+        .expect("bridge");
+    assert!(!bridge.plugin_installed);
+    assert!(bridge.plugin_spec.is_none());
+    assert!(!bridge.plugin_enabled);
+    assert!(!bridge.is_dev_link);
+
+    let missing_env =
+        test_env(&temp, HUB_URL).with_dsh_cli_path(Some(root.join("missing").join("dsh.cmd")));
+    let bridge = probe(&missing_env, HarnessId::DshDesktop, None)
+        .expect("probe missing CLI")
+        .bridge
+        .expect("bridge");
+    assert_eq!(bridge.dsh_cli_path, None);
+}
+
+#[test]
+fn dsh_dev_link_is_protected_on_apply_and_uninstall() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+    let dsh_home = root.join("dsh-home");
+    let profile = dsh_home
+        .join("profiles")
+        .join("desktop")
+        .join("package.json");
+    let dev_spec = "link:D:/work/agent-hub/dsh-hub-bridge";
+    let profile_content =
+        profile_package_json(Some(dev_spec), &["@deepseek-ai/dsh-base", "dsh-hub-bridge"]);
+    write_file(&profile, &profile_content);
+    let added = root.join("fixtures").join("added.json");
+    write_file(
+        &added,
+        &profile_package_json(Some("0.1.0"), &["dsh-hub-bridge"]),
+    );
+    let (cli, log) = write_mock_dsh_cli(root, "dev-protect", &profile, Some(&added), None, false);
+    let env = test_env(&temp, HUB_URL).with_dsh_cli_path(Some(cli));
+
+    let plan = plan_apply(&env, HarnessId::DshDesktop, SeatRole::TechLead, None)
+        .expect("plan dev-link apply");
+    assert_eq!(plan.changes.len(), 2);
+    let plan_steps = plan.manual_steps.join("\n");
+    assert!(plan_steps.contains("已保留开发态源码链接"), "{plan_steps}");
+    assert!(plan_steps.contains("不执行覆盖安装"), "{plan_steps}");
+    assert!(
+        !plan_steps.contains("将通过 DSH 官方桌面 CLI"),
+        "{plan_steps}"
+    );
+
+    let outcome =
+        apply(&env, HarnessId::DshDesktop, SeatRole::TechLead, None).expect("apply dev-link");
+    assert_eq!(outcome.applied.len(), 2);
+    let outcome_steps = outcome.manual_steps.join("\n");
+    assert!(
+        outcome_steps.contains("已保留开发态源码链接"),
+        "{outcome_steps}"
+    );
+    assert!(outcome_steps.contains("不执行覆盖安装"), "{outcome_steps}");
+    assert_eq!(outcome.manual_steps, plan.manual_steps);
+    assert_eq!(
+        fs::read_to_string(&profile).expect("profile after apply"),
+        profile_content
+    );
+    assert!(!log.exists(), "CLI must not run for a dev link");
+    assert_eq!(
+        collect_files(&bridge_dir(&env)).len(),
+        BRIDGE_RUNTIME_FILE_COUNT
+    );
+    assert!(
+        dsh_home
+            .join("skills")
+            .join("hub-tech-lead")
+            .join("SKILL.md")
+            .is_file()
+    );
+
+    let uninstall_plan =
+        plan_uninstall(&env, HarnessId::DshDesktop, Some(SeatRole::TechLead), None)
+            .expect("plan dev-link uninstall");
+    assert!(
+        uninstall_plan
+            .manual_steps
+            .join("\n")
+            .contains("已保留开发态源码链接")
+    );
+    let uninstall_outcome = uninstall(&env, HarnessId::DshDesktop, Some(SeatRole::TechLead), None)
+        .expect("uninstall dev-link");
+    let uninstall_steps = uninstall_outcome.manual_steps.join("\n");
+    assert!(
+        uninstall_steps.contains("已保留开发态源码链接"),
+        "{uninstall_steps}"
+    );
+    assert!(
+        uninstall_steps.contains("不调用官方 CLI 卸载"),
+        "{uninstall_steps}"
+    );
+    assert_eq!(uninstall_outcome.manual_steps, uninstall_plan.manual_steps);
+    assert_eq!(
+        fs::read_to_string(&profile).expect("profile after uninstall"),
+        profile_content
+    );
+    assert!(
+        !log.exists(),
+        "CLI must not run on uninstall for a dev link"
+    );
+    assert!(!dsh_home.join("skills").join("hub-tech-lead").exists());
+}
+
+#[test]
+fn dsh_mock_cli_success_installs_and_uninstalls_plugin() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+    let env_base = test_env(&temp, HUB_URL);
+    let dsh_home = env_base.dsh_home.clone().expect("dsh home");
+    let profile = dsh_home
+        .join("profiles")
+        .join("desktop")
+        .join("package.json");
+    let initial = profile_package_json(None, &["@deepseek-ai/dsh-base"]);
+    write_file(&profile, &initial);
+    let managed_spec = format!(
+        "link:{}",
+        bridge_dir(&env_base).to_string_lossy().replace('\\', "/")
+    );
+    let installed_content = profile_package_json(
+        Some(&managed_spec),
+        &["@deepseek-ai/dsh-base", "dsh-hub-bridge"],
+    );
+    let installed_fixture = root.join("fixtures").join("installed.json");
+    write_file(&installed_fixture, &installed_content);
+    let removed_content = profile_package_json(None, &["@deepseek-ai/dsh-base"]);
+    let removed_fixture = root.join("fixtures").join("removed.json");
+    write_file(&removed_fixture, &removed_content);
+    let (cli, log) = write_mock_dsh_cli(
+        root,
+        "success",
+        &profile,
+        Some(&installed_fixture),
+        Some(&removed_fixture),
+        false,
+    );
+    let env = env_base.with_dsh_cli_path(Some(cli.clone()));
+
+    let bridge = probe(&env, HarnessId::DshDesktop, None)
+        .expect("probe initial")
+        .bridge
+        .expect("bridge");
+    assert!(!bridge.plugin_installed);
+    assert!(bridge.plugin_spec.is_none());
+    assert!(!bridge.plugin_enabled);
+    assert!(!bridge.is_dev_link);
+    assert_eq!(bridge.dsh_cli_path.as_deref(), Some(cli.as_path()));
+
+    let plan =
+        plan_apply(&env, HarnessId::DshDesktop, SeatRole::TechLead, None).expect("plan CLI apply");
+    assert!(
+        plan.manual_steps
+            .join("\n")
+            .contains("将通过 DSH 官方桌面 CLI 安装 dsh-hub-bridge 插件")
+    );
+    let outcome = apply(&env, HarnessId::DshDesktop, SeatRole::TechLead, None).expect("apply CLI");
+    assert_eq!(outcome.applied.len(), 2);
+    let steps = outcome.manual_steps.join("\n");
+    assert!(
+        steps.contains("已通过 DSH 官方桌面 CLI 安装 dsh-hub-bridge 插件"),
+        "{steps}"
+    );
+    assert!(
+        steps.contains("已回读 profiles/desktop/package.json"),
+        "{steps}"
+    );
+    assert!(steps.contains("重启 DSH Desktop"), "{steps}");
+    assert!(steps.contains("已启用"), "{steps}");
+    assert!(steps.contains(HUB_URL), "{steps}");
+    let log_text = fs::read_to_string(&log).expect("CLI log");
+    let bridge_path = bridge_dir(&env);
+    assert!(
+        log_text.contains(&format!(
+            "plugin --profile desktop add link:{}",
+            bridge_path.display()
+        )),
+        "{log_text}"
+    );
+    assert!(
+        log_text.contains(&format!("DSH_HOME {}", dsh_home.display())),
+        "{log_text}"
+    );
+    assert_eq!(
+        fs::read_to_string(&profile).expect("profile after CLI add"),
+        installed_content
+    );
+    assert_eq!(collect_files(&bridge_path).len(), BRIDGE_RUNTIME_FILE_COUNT);
+    assert!(
+        dsh_home
+            .join("skills")
+            .join("hub-tech-lead")
+            .join("SKILL.md")
+            .is_file()
+    );
+
+    let after = probe(&env, HarnessId::DshDesktop, None)
+        .expect("probe installed")
+        .bridge
+        .expect("bridge installed");
+    assert!(after.plugin_installed);
+    assert!(after.plugin_enabled);
+    assert!(
+        !after.is_dev_link,
+        "managed link to the released bridge must not count as a dev link"
+    );
+    assert_eq!(after.plugin_spec.as_deref(), Some(managed_spec.as_str()));
+
+    let uninstall_plan =
+        plan_uninstall(&env, HarnessId::DshDesktop, Some(SeatRole::TechLead), None)
+            .expect("plan CLI uninstall");
+    assert!(
+        uninstall_plan
+            .manual_steps
+            .join("\n")
+            .contains("将通过 DSH 官方桌面 CLI 卸载 dsh-hub-bridge 插件")
+    );
+    let uninstall_outcome = uninstall(&env, HarnessId::DshDesktop, Some(SeatRole::TechLead), None)
+        .expect("uninstall CLI");
+    let uninstall_steps = uninstall_outcome.manual_steps.join("\n");
+    assert!(
+        uninstall_steps.contains("已通过 DSH 官方桌面 CLI 卸载 dsh-hub-bridge 插件"),
+        "{uninstall_steps}"
+    );
+    assert!(
+        uninstall_steps.contains("请重启 DSH Desktop"),
+        "{uninstall_steps}"
+    );
+    let log_text = fs::read_to_string(&log).expect("CLI log after uninstall");
+    assert!(
+        log_text.contains("plugin --profile desktop remove dsh-hub-bridge"),
+        "{log_text}"
+    );
+    assert!(
+        log_text.contains(&format!("DSH_HOME {}", dsh_home.display())),
+        "{log_text}"
+    );
+    assert_eq!(
+        fs::read_to_string(&profile).expect("profile after CLI remove"),
+        removed_content
+    );
+    let after_uninstall = probe(&env, HarnessId::DshDesktop, None)
+        .expect("probe removed")
+        .bridge
+        .expect("bridge removed");
+    assert!(!after_uninstall.plugin_installed);
+    assert!(after_uninstall.plugin_spec.is_none());
+    assert!(!after_uninstall.plugin_enabled);
+    assert!(!after_uninstall.is_dev_link);
+    assert!(after_uninstall.released);
+    assert!(!dsh_home.join("skills").join("hub-tech-lead").exists());
+}
+
+#[test]
+fn dsh_mock_cli_failure_degrades_and_keeps_released_files() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+    let env_base = test_env(&temp, HUB_URL);
+    let dsh_home = env_base.dsh_home.clone().expect("dsh home");
+    let profile = dsh_home
+        .join("profiles")
+        .join("desktop")
+        .join("package.json");
+    let initial = profile_package_json(None, &["@deepseek-ai/dsh-base"]);
+    write_file(&profile, &initial);
+    let (cli, log) = write_mock_dsh_cli(root, "fail", &profile, None, None, true);
+    let env = env_base.with_dsh_cli_path(Some(cli));
+
+    let outcome = apply(&env, HarnessId::DshDesktop, SeatRole::TechLead, None)
+        .expect("apply should degrade instead of failing");
+    assert_eq!(outcome.applied.len(), 2);
+    let steps = outcome.manual_steps.join("\n");
+    assert!(
+        steps.contains("DSH 官方桌面 CLI 安装 dsh-hub-bridge 插件失败"),
+        "{steps}"
+    );
+    assert!(steps.contains("退出码 7"), "{steps}");
+    assert!(steps.contains("mock cli failure"), "{steps}");
+    assert!(steps.contains("已保留已释放的桥接文件与 Skill"), "{steps}");
+    assert!(
+        steps.contains("plugin_manager(action=\"install_bundle\""),
+        "{steps}"
+    );
+    assert!(log.exists(), "CLI should have been attempted");
+    assert_eq!(
+        fs::read_to_string(&profile).expect("profile unchanged"),
+        initial
+    );
+    assert_eq!(
+        collect_files(&bridge_dir(&env)).len(),
+        BRIDGE_RUNTIME_FILE_COUNT
+    );
+    assert!(
+        dsh_home
+            .join("skills")
+            .join("hub-tech-lead")
+            .join("SKILL.md")
+            .is_file()
+    );
+    let status = probe(&env, HarnessId::DshDesktop, None).expect("probe after failure");
+    assert_eq!(status.bridge.map(|bridge| bridge.released), Some(true));
+
+    let uninstall_outcome = uninstall(&env, HarnessId::DshDesktop, Some(SeatRole::TechLead), None)
+        .expect("uninstall should degrade instead of failing");
+    let steps = uninstall_outcome.manual_steps.join("\n");
+    assert!(
+        steps.contains("DSH 官方桌面 CLI 卸载 dsh-hub-bridge 插件失败"),
+        "{steps}"
+    );
+    assert!(steps.contains("退出码 7"), "{steps}");
+    assert!(
+        steps.contains("在 DSH Desktop 的 Plugins 页面卸载 dsh-hub-bridge 插件"),
+        "{steps}"
+    );
+    assert_eq!(
+        fs::read_to_string(&profile).expect("profile still unchanged"),
+        initial
+    );
+    assert_eq!(
+        collect_files(&bridge_dir(&env)).len(),
+        BRIDGE_RUNTIME_FILE_COUNT
+    );
+    assert!(!dsh_home.join("skills").join("hub-tech-lead").exists());
+}
+
+#[test]
+fn dsh_missing_cli_degrades_to_manual_steps() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+    let env_base = test_env(&temp, HUB_URL);
+    let dsh_home = env_base.dsh_home.clone().expect("dsh home");
+    let env = env_base.with_dsh_cli_path(Some(root.join("no-such-dir").join("dsh.cmd")));
+
+    let plan = plan_apply(&env, HarnessId::DshDesktop, SeatRole::TechLead, None)
+        .expect("plan missing CLI");
+    let steps = plan.manual_steps.join("\n");
+    assert!(steps.contains("未找到 DSH 官方桌面 CLI"), "{steps}");
+    assert!(steps.contains("已保留已释放的桥接文件与 Skill"), "{steps}");
+    assert!(steps.contains("Plugins → Add plugin"), "{steps}");
+    assert!(
+        steps.contains("plugin_manager(action=\"install_bundle\""),
+        "{steps}"
+    );
+
+    let outcome =
+        apply(&env, HarnessId::DshDesktop, SeatRole::TechLead, None).expect("apply missing CLI");
+    assert_eq!(outcome.manual_steps, plan.manual_steps);
+    assert_eq!(outcome.applied.len(), 2);
+    assert_eq!(
+        collect_files(&bridge_dir(&env)).len(),
+        BRIDGE_RUNTIME_FILE_COUNT
+    );
+    assert!(
+        dsh_home
+            .join("skills")
+            .join("hub-tech-lead")
+            .join("SKILL.md")
+            .is_file()
+    );
+    let status = probe(&env, HarnessId::DshDesktop, None).expect("probe missing CLI");
+    let bridge = status.bridge.expect("bridge");
+    assert!(bridge.released);
+    assert_eq!(bridge.dsh_cli_path, None);
+
+    let uninstall_outcome = uninstall(&env, HarnessId::DshDesktop, Some(SeatRole::TechLead), None)
+        .expect("uninstall missing CLI");
+    assert_eq!(
+        uninstall_outcome.manual_steps,
+        vec![
+            "在 DSH Desktop 的 Plugins 页面卸载 dsh-hub-bridge 插件（Agent Hub 不修改 DSH profile）"
+                .to_owned()
+        ]
+    );
+    assert_eq!(
+        collect_files(&bridge_dir(&env)).len(),
+        BRIDGE_RUNTIME_FILE_COUNT
+    );
+}

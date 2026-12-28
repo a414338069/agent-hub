@@ -1,0 +1,1026 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>使用说明 · Agent Hub（多执行端研发协同中台）</title>
+<meta name="color-scheme" content="light dark">
+<link rel="stylesheet" href="../web/assets/tokens.css">
+<style>
+  /* 三端共享的设计令牌来自 ../web/assets/tokens.css；这里只保留旧变量名的别名。 */
+  :root {
+    --bg-soft: var(--surface);
+    --card: var(--surface);
+    --card2: var(--surface-2);
+    --txt: var(--text);
+    --txt-sub: var(--text-soft);
+    --dim: var(--muted);
+    --acc: var(--accent);
+    --acc-bg: var(--accent-soft);
+    --acc-line: var(--accent-line);
+    --ok-bg: var(--ok-soft);
+    --ok-line: var(--ok-line);
+    --warn-bg: var(--warn-soft);
+    --warn-line: var(--warn-line);
+    --bad: var(--danger);
+    --bad-bg: var(--danger-soft);
+    --bad-line: var(--danger-line);
+    --purple: var(--violet);
+    --purple-bg: var(--violet-soft);
+    --purple-line: var(--violet-line);
+    --code-txt: var(--accent-strong);
+    --mono: var(--font-mono);
+    --shadow: var(--shadow-sm);
+  }
+
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    background: var(--bg);
+    color: var(--txt);
+    font-family: -apple-system, 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif;
+    line-height: 1.7;
+    padding-bottom: 84px;
+    transition: background .2s ease, color .2s ease;
+  }
+
+  /* Sticky Top Nav */
+  .topnav {
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    background: color-mix(in srgb, var(--bg-soft) 88%, transparent);
+    backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--line);
+  }
+  .topnav-in {
+    max-width: 1080px;
+    margin: 0 auto;
+    padding: 10px 20px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    font-weight: 700;
+    font-size: var(--fs-14);
+    color: var(--txt);
+    text-decoration: none;
+  }
+  .brand-logo { flex: none; width: 26px; height: 26px; }
+  .nav-links {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .nav-links a {
+    color: var(--dim);
+    text-decoration: none;
+    font-size: var(--fs-13);
+    padding: 4px 9px;
+    border-radius: var(--radius-xs);
+    transition: all .15s ease;
+  }
+  .nav-links a:hover { color: var(--txt); background: var(--card2); }
+  .theme-btn {
+    border: 1px solid var(--line);
+    background: var(--card);
+    color: var(--txt);
+    font-size: var(--fs-12);
+    padding: 4px 10px;
+    border-radius: var(--radius-pill);
+    cursor: pointer;
+    transition: all .15s ease;
+  }
+  .theme-btn:hover { border-color: var(--acc); color: var(--acc); }
+
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 0 20px; }
+
+  header.hero {
+    padding: 40px 0 28px;
+    border-bottom: 1px solid var(--line);
+    margin-bottom: 28px;
+  }
+  .tag {
+    display: inline-block;
+    font-size: var(--fs-12);
+    color: var(--acc);
+    background: var(--acc-bg);
+    border: 1px solid var(--acc-line);
+    border-radius: var(--radius-pill);
+    padding: 2px 12px;
+    margin-bottom: 14px;
+    letter-spacing: 0.8px;
+    font-weight: 600;
+  }
+  h1 { font-size: var(--fs-28); font-weight: 750; letter-spacing: -0.2px; margin-bottom: 10px; }
+  .hero-lead { color: var(--txt-sub); font-size: var(--fs-16); max-width: 820px; margin-bottom: 16px; }
+  .meta-bar { display: flex; gap: 10px; flex-wrap: wrap; color: var(--dim); font-size: var(--fs-13); }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 10px;
+    border-radius: var(--radius-pill);
+    border: 1px solid var(--line);
+    background: var(--card);
+    font-size: var(--fs-12);
+    color: var(--txt-sub);
+  }
+  .pill.ok { color: var(--ok); background: var(--ok-bg); border-color: var(--ok-line); }
+  .pill.acc { color: var(--acc); background: var(--acc-bg); border-color: var(--acc-line); }
+  .pill.warn { color: var(--warn); background: var(--warn-bg); border-color: var(--warn-line); }
+  .pill.bad { color: var(--bad); background: var(--bad-bg); border-color: var(--bad-line); }
+
+  h2.sec {
+    font-size: var(--fs-22);
+    margin: 44px 0 16px;
+    padding-left: 12px;
+    border-left: 4px solid var(--acc);
+    scroll-margin-top: 66px;
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  h2.sec small { font-size: var(--fs-13); color: var(--dim); font-weight: 500; }
+
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-md);
+    padding: 20px 22px;
+    margin-bottom: 16px;
+    box-shadow: var(--shadow);
+  }
+  .card h3 { font-size: var(--fs-16); margin-bottom: 8px; display: flex; align-items: center; gap: 8px; }
+  .card p { font-size: var(--fs-14); color: var(--txt-sub); }
+  .card p + p { margin-top: 8px; }
+
+  code {
+    font-family: var(--mono);
+    font-size: var(--fs-12);
+    background: var(--card2);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-xs);
+    padding: 1px 6px;
+    color: var(--code-txt);
+    word-break: break-all;
+  }
+
+  .pre-wrap { position: relative; margin: 12px 0; }
+  pre {
+    background: var(--code-bg);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-md);
+    padding: 14px 66px 14px 16px;
+    font-size: var(--fs-13);
+    font-family: var(--mono);
+    overflow-x: auto;
+    color: var(--text-soft);
+    line-height: 1.72;
+    white-space: pre;
+  }
+  pre .c { color: var(--muted); }
+  pre .k { color: var(--accent-strong); }
+  pre .h { color: var(--warn); }
+  .copy-btn {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    border: 1px solid var(--line-strong);
+    background: var(--surface-2);
+    color: var(--text-soft);
+    font-size: var(--fs-12);
+    padding: 3px 9px;
+    border-radius: var(--radius-xs);
+    cursor: pointer;
+    transition: all .15s ease;
+    font-family: inherit;
+  }
+  .copy-btn:hover { border-color: var(--accent); color: var(--accent); }
+  .copy-btn.done { border-color: var(--ok); color: var(--ok); background: var(--ok-soft); }
+
+  .prompt-label {
+    display: inline-block;
+    font-size: var(--fs-11);
+    font-weight: 600;
+    color: var(--purple);
+    background: var(--purple-bg);
+    border: 1px solid var(--purple-line);
+    border-radius: var(--radius-xs);
+    padding: 1px 8px;
+    margin-top: 8px;
+  }
+
+  .step { display: flex; gap: 15px; margin-bottom: 18px; }
+  .step:last-child { margin-bottom: 0; }
+  .step-n {
+    flex-shrink: 0;
+    width: 30px;
+    height: 30px;
+    border-radius: var(--radius-pill);
+    background: var(--acc-bg);
+    color: var(--acc);
+    font-weight: 800;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: var(--fs-14);
+    border: 1px solid var(--acc-line);
+    margin-top: 2px;
+  }
+  .step-n.ok { background: var(--ok-bg); color: var(--ok); border-color: var(--ok-line); }
+  .step-n.warn { background: var(--warn-bg); color: var(--warn); border-color: var(--warn-line); }
+  .step-b { flex: 1; min-width: 0; }
+  .step-b > b { font-size: var(--fs-16); display: block; margin-bottom: 4px; }
+  .step-b p { font-size: var(--fs-13); color: var(--txt-sub); margin-top: 4px; }
+  .step-b ul { margin: 6px 0 6px 18px; font-size: var(--fs-13); color: var(--txt-sub); }
+  .step-b li { margin-bottom: 3px; }
+
+  .grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+  .grid3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+  .grid4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+  @media (max-width: 860px) {
+    .grid4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .grid3 { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 680px) {
+    .grid2, .grid4 { grid-template-columns: 1fr; }
+  }
+
+  .mini {
+    background: var(--card2);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-md);
+    padding: 14px 15px;
+  }
+  .mini .k { font-size: var(--fs-12); color: var(--dim); margin-bottom: 4px; font-weight: 600; letter-spacing: 0.3px; }
+  .mini .v { font-size: var(--fs-16); font-weight: 700; color: var(--txt); margin-bottom: 3px; font-family: var(--mono); }
+  .mini .v.zh { font-family: inherit; font-size: var(--fs-14); }
+  .mini .d { font-size: var(--fs-12); color: var(--txt-sub); line-height: 1.5; }
+
+  .callout {
+    border-radius: var(--radius-md);
+    padding: 13px 16px;
+    font-size: var(--fs-13);
+    margin: 12px 0;
+    line-height: 1.65;
+  }
+  .callout.warn { background: var(--warn-bg); border: 1px solid var(--warn-line); color: var(--txt); }
+  .callout.warn b { color: var(--warn); }
+  .callout.ok { background: var(--ok-bg); border: 1px solid var(--ok-line); color: var(--txt); }
+  .callout.ok b { color: var(--ok); }
+  .callout.bad { background: var(--bad-bg); border: 1px solid var(--bad-line); color: var(--txt); }
+  .callout.bad b { color: var(--bad); }
+  .callout.info { background: var(--acc-bg); border: 1px solid var(--acc-line); color: var(--txt); }
+  .callout.info b { color: var(--acc); }
+
+  table { width: 100%; border-collapse: collapse; font-size: var(--fs-13); margin-top: 6px; }
+  th {
+    text-align: left;
+    color: var(--dim);
+    font-weight: 600;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--line);
+    font-size: var(--fs-12);
+  }
+  td {
+    padding: 9px 10px;
+    border-bottom: 1px solid var(--line-soft);
+    vertical-align: top;
+    color: var(--txt-sub);
+  }
+  tr:last-child td { border-bottom: none; }
+  .table-scroll { overflow-x: auto; }
+
+  .addr {
+    display: inline-block;
+    background: var(--acc-bg);
+    border: 1px solid var(--acc-line);
+    border-radius: var(--radius-sm);
+    padding: 6px 14px;
+    font-family: var(--mono);
+    font-size: var(--fs-14);
+    color: var(--acc);
+    font-weight: 700;
+    margin: 6px 0;
+  }
+
+  /* Diagram box */
+  .diagram-box {
+    background: var(--bg-soft);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-md);
+    padding: 16px;
+    margin: 14px 0;
+    overflow-x: auto;
+  }
+  .diagram-box svg { display: block; width: 100%; min-width: 720px; height: auto; }
+
+  details {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-md);
+    padding: 13px 17px;
+    margin-bottom: 10px;
+  }
+  summary {
+    cursor: pointer;
+    font-weight: 650;
+    font-size: var(--fs-14);
+    color: var(--txt);
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  summary::-webkit-details-marker { display: none; }
+  summary::after { content: "＋"; color: var(--acc); font-weight: 700; font-size: var(--fs-16); }
+  details[open] summary::after { content: "－"; }
+  details .d-body { font-size: var(--fs-13); color: var(--txt-sub); margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line-soft); }
+
+  .foot {
+    margin-top: 48px;
+    padding-top: 18px;
+    border-top: 1px solid var(--line);
+    color: var(--dim);
+    font-size: var(--fs-12);
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+</style>
+</head>
+<body>
+
+<nav class="topnav">
+  <div class="topnav-in">
+    <a class="brand" href="#top"><svg class="brand-logo" viewBox="0 0 36 36" aria-hidden="true">
+      <defs><linearGradient id="ah-guide-origami-bg" x1="1" y1="1" x2="35" y2="35" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#0A6B57"/><stop offset="1" stop-color="#0E8F74"/></linearGradient></defs>
+      <rect x="1" y="1" width="34" height="34" rx="10" fill="url(#ah-guide-origami-bg)"/>
+      <path d="M18 6.85 23.196 9.85 23.196 15.85 18 18.85 12.804 15.85 12.804 9.85Z" fill="#F4B942"/>
+      <path d="M18 6.85 12.804 9.85 12.804 15.85 18 18.85Z" fill="#FFD36A"/>
+      <path d="M12.05 17.15 17.246 20.15 17.246 26.15 12.05 29.15 6.854 26.15 6.854 20.15Z" fill="#F7FCF8"/>
+      <path d="M12.05 17.15 17.246 20.15 17.246 26.15 12.05 29.15Z" fill="#E3EFE9"/>
+      <path d="M23.95 17.15 29.146 20.15 29.146 26.15 23.95 29.15 18.754 26.15 18.754 20.15Z" fill="#F7FCF8"/>
+      <path d="M23.95 17.15 29.146 20.15 29.146 26.15 23.95 29.15Z" fill="#E3EFE9"/>
+    </svg>Agent Hub 使用指南</a>
+    <div class="nav-links">
+      <a href="#s1">一图看懂</a>
+      <a href="#s2">首次装配</a>
+      <a href="#s3">日常 5 步</a>
+      <a href="#s4">10 分钟试飞</a>
+      <a href="#s5">速查手册</a>
+      <a href="#s6">排障 FAQ</a>
+      <button type="button" class="theme-btn" id="themeBtn">☀ 亮色</button>
+    </div>
+  </div>
+</nav>
+
+<div class="wrap" id="top">
+
+  <header class="hero">
+    <div class="tag">USER GUIDE · 零外部依赖 · 共享 tokens.css · 离线可读</div>
+    <h1>Agent Hub 多执行端研发协同中台 · 使用指南</h1>
+    <p class="hero-lead">
+      把你从“高阶与中低阶之间的人肉消息总线”里彻底解放出来：你只在<b>起点定蓝图</b>、<b>红线点拍板</b>、<b>终点做验收</b>；
+      中间由高阶<b>审阅席</b>（<code>agent-hub wait</code> 零 Token 休眠）与中阶<b>交付席</b>（DSH 原生桌面会话 + 独立 worktree + 机械门禁）全自动闭环推进。
+    </p>
+    <div class="meta-bar">
+      <span class="pill acc">默认看板：http://127.0.0.1:7788</span>
+      <span class="pill ok">桌面托盘端 + 单二进制 CLI · 0.2 文档与体验收口</span>
+      <span class="pill">Rust 核心 + DSH 桥接插件 · 全量回归见仓库 README</span>
+      <span class="pill warn">本地范围：仅本机 127.0.0.1 · 永不自动 git push</span>
+    </div>
+  </header>
+
+  <!-- ═══════ 1 一图看懂 ═══════ -->
+  <h2 class="sec" id="s1">1 · 一图看懂：Agent Hub 怎么替你干活 <small>核心心智模型</small></h2>
+
+  <div class="diagram-box" aria-label="四方闭环协作图">
+    <svg viewBox="0 0 920 315" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <marker id="arr-acc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent)"/>
+        </marker>
+        <marker id="arr-ok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--ok)"/>
+        </marker>
+        <marker id="arr-warn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--warn)"/>
+        </marker>
+      </defs>
+
+      <!-- 主人 -->
+      <rect x="20" y="96" width="166" height="122" rx="12" fill="var(--warn-bg)" stroke="var(--warn)" stroke-width="1.6"/>
+      <text x="103" y="128" text-anchor="middle" fill="var(--warn)" font-size="14" font-weight="700">主人（你）</text>
+      <text x="103" y="152" text-anchor="middle" fill="var(--txt)" font-size="12">① 起点：确认蓝图</text>
+      <text x="103" y="172" text-anchor="middle" fill="var(--txt)" font-size="12">② 红线：批复裁决单</text>
+      <text x="103" y="192" text-anchor="middle" fill="var(--txt)" font-size="12">③ 终点：验收合主干</text>
+
+      <!-- Antigravity 审阅席 -->
+      <rect x="242" y="20" width="218" height="106" rx="12" fill="var(--purple-bg)" stroke="var(--purple)" stroke-width="1.6"/>
+      <text x="351" y="48" text-anchor="middle" fill="var(--purple)" font-size="14" font-weight="700">审阅席（如 Antigravity）</text>
+      <text x="351" y="70" text-anchor="middle" fill="var(--txt-sub)" font-size="12">hub-architect Skill · 11 个 MCP 工具</text>
+      <text x="351" y="90" text-anchor="middle" fill="var(--txt)" font-size="12">拆 WBS · 锁蓝图 · 精简审阅</text>
+      <text x="351" y="110" text-anchor="middle" fill="var(--ok)" font-size="12" font-weight="600">后台 wait 阻塞：等待期 0 Token</text>
+
+      <!-- Agent Hub 中台 -->
+      <rect x="242" y="168" width="420" height="126" rx="12" fill="var(--acc-bg)" stroke="var(--acc)" stroke-width="1.8"/>
+      <text x="452" y="196" text-anchor="middle" fill="var(--acc)" font-size="14" font-weight="750">Agent Hub 中台（桌面托盘端 / CLI · 127.0.0.1:7788）</text>
+      <text x="452" y="218" text-anchor="middle" fill="var(--txt-sub)" font-size="12">SQLite WAL · 悬浮小窗(/panel) · 5 列主看板(/) · SSE 事件流 · MCP 代理</text>
+      <rect x="260" y="232" width="120" height="44" rx="7" fill="var(--card)" stroke="var(--line)"/>
+      <text x="320" y="251" text-anchor="middle" fill="var(--txt)" font-size="12" font-weight="600">WBS DAG 调度</text>
+      <text x="320" y="267" text-anchor="middle" fill="var(--dim)" font-size="11">依赖解锁 · 并发≤3</text>
+      <rect x="392" y="232" width="120" height="44" rx="7" fill="var(--card)" stroke="var(--line)"/>
+      <text x="452" y="251" text-anchor="middle" fill="var(--txt)" font-size="12" font-weight="600">机械门禁</text>
+      <text x="452" y="267" text-anchor="middle" fill="var(--dim)" font-size="11">干净提交 · verify_cmd</text>
+      <rect x="524" y="232" width="120" height="44" rx="7" fill="var(--card)" stroke="var(--line)"/>
+      <text x="584" y="251" text-anchor="middle" fill="var(--txt)" font-size="12" font-weight="600">Git 隔离清理</text>
+      <text x="584" y="267" text-anchor="middle" fill="var(--dim)" font-size="11">合入即清 · 收口清零</text>
+
+      <!-- DSH 交付席 -->
+      <rect x="518" y="20" width="218" height="106" rx="12" fill="var(--ok-bg)" stroke="var(--ok)" stroke-width="1.6"/>
+      <text x="627" y="48" text-anchor="middle" fill="var(--ok)" font-size="14" font-weight="700">交付席（DSH Desktop）</text>
+      <text x="627" y="70" text-anchor="middle" fill="var(--txt-sub)" font-size="12">dsh-hub-bridge 插件 · 4 个原生工具</text>
+      <text x="627" y="90" text-anchor="middle" fill="var(--txt)" font-size="12">原生桌面会话（MCP/Skill/sub-agent）</text>
+      <text x="627" y="110" text-anchor="middle" fill="var(--warn)" font-size="12" font-weight="600">400K / 3 轮 自动接力单轮转</text>
+
+      <!-- Worktrees -->
+      <rect x="768" y="72" width="134" height="168" rx="12" fill="var(--card)" stroke="var(--line)" stroke-width="1.5"/>
+      <text x="835" y="100" text-anchor="middle" fill="var(--txt)" font-size="13" font-weight="700">独立 Worktree</text>
+      <rect x="782" y="114" width="106" height="34" rx="6" fill="var(--card2)" stroke="var(--acc-line)"/>
+      <text x="835" y="135" text-anchor="middle" fill="var(--acc)" font-size="11" font-family="Consolas,monospace">hub-wp/REQ/WP1</text>
+      <rect x="782" y="156" width="106" height="34" rx="6" fill="var(--card2)" stroke="var(--acc-line)"/>
+      <text x="835" y="177" text-anchor="middle" fill="var(--acc)" font-size="11" font-family="Consolas,monospace">hub-wp/REQ/WP2</text>
+      <rect x="782" y="198" width="106" height="28" rx="6" fill="var(--ok-bg)" stroke="var(--ok-line)"/>
+      <text x="835" y="216" text-anchor="middle" fill="var(--ok)" font-size="11" font-family="Consolas,monospace">集成分支 hub/REQ</text>
+
+      <!-- Arrows -->
+      <!-- 主人 <-> 审阅席 -->
+      <path d="M 103 96 L 103 58 L 240 58" fill="none" stroke="var(--warn)" stroke-width="1.6" marker-end="url(#arr-warn)"/>
+      <text x="170" y="49" text-anchor="middle" fill="var(--warn)" font-size="11">聊需求定蓝图</text>
+
+      <!-- 主人 <-> 中台看板 -->
+      <path d="M 186 196 L 240 196" fill="none" stroke="var(--warn)" stroke-width="1.6" marker-end="url(#arr-warn)"/>
+      <path d="M 240 214 L 186 214" fill="none" stroke="var(--warn)" stroke-width="1.6" marker-end="url(#arr-warn)"/>
+      <text x="213" y="187" text-anchor="middle" fill="var(--dim)" font-size="11">批复/急停</text>
+
+      <!-- 审阅席 <-> 中台 -->
+      <path d="M 326 126 L 326 166" fill="none" stroke="var(--acc)" stroke-width="1.7" marker-end="url(#arr-acc)"/>
+      <text x="289" y="150" text-anchor="middle" fill="var(--dim)" font-size="11">MCP 派/审</text>
+      <path d="M 378 166 L 378 126" fill="none" stroke="var(--ok)" stroke-width="1.7" marker-end="url(#arr-ok)"/>
+      <text x="419" y="150" text-anchor="middle" fill="var(--ok)" font-size="11">wait 唤醒</text>
+
+      <!-- 中台 <-> DSH -->
+      <path d="M 594 166 L 594 126" fill="none" stroke="var(--acc)" stroke-width="1.7" marker-end="url(#arr-acc)"/>
+      <text x="556" y="150" text-anchor="middle" fill="var(--acc)" font-size="11">SSE 派单</text>
+      <path d="M 652 126 L 652 166" fill="none" stroke="var(--ok)" stroke-width="1.7" marker-end="url(#arr-ok)"/>
+      <text x="695" y="150" text-anchor="middle" fill="var(--dim)" font-size="11">原生Tool交工</text>
+
+      <!-- DSH -> Worktree -->
+      <path d="M 736 74 L 835 74 L 835 70" fill="none" stroke="var(--ok)" stroke-width="1.5"/>
+      <path d="M 736 74 L 766 118" fill="none" stroke="var(--ok)" stroke-width="1.6" marker-end="url(#arr-ok)"/>
+
+      <!-- 中台 -> Worktree (merge & clean) -->
+      <path d="M 662 232 L 766 212" fill="none" stroke="var(--acc)" stroke-width="1.6" marker-end="url(#arr-acc)"/>
+      <text x="716" y="242" text-anchor="middle" fill="var(--dim)" font-size="11">门禁/合入/清理</text>
+    </svg>
+  </div>
+
+  <div class="grid4">
+    <div class="mini">
+      <div class="k">角色 1</div>
+      <div class="v zh">主人（你）</div>
+      <div class="d">聊透目标、锁蓝图、处理 5 类红线裁决单、最终人工验收合并主干。</div>
+    </div>
+    <div class="mini">
+      <div class="k">角色 2</div>
+      <div class="v zh">审阅席（Architect）</div>
+      <div class="d">拆解 WBS 依赖图、<code>wait</code> 休眠、只看精简交工单裁定 approve / reject。</div>
+    </div>
+    <div class="mini">
+      <div class="k">角色 3</div>
+      <div class="v zh">交付席（Lead）</div>
+      <div class="d">DSH 原生桌面会话，保留全部 MCP/Skills/sub-agent，可随时点开审阅。</div>
+    </div>
+    <div class="mini">
+      <div class="k">角色 4</div>
+      <div class="v zh">Agent Hub 中台</div>
+      <div class="d">席位与工具完全解耦；以后换任何更强执行端只需换 Skill 或桥接插件。</div>
+    </div>
+  </div>
+
+  <details style="margin-top:14px">
+    <summary>展开查看：11 个统一领域术语速查（对齐 GLOSSARY.md）</summary>
+    <div class="d-body table-scroll">
+      <table>
+        <thead><tr><th style="width:170px">标准术语</th><th>含义</th><th style="width:180px">避免混淆的旧词</th></tr></thead>
+        <tbody>
+          <tr><td><b>需求单</b>（Initiative）</td><td>一次完整研发目标的顶层容器（仓库、基准分支、蓝图、WBS）。</td><td>项目、大需求、Task</td></tr>
+          <tr><td><b>蓝图</b>（Blueprint）</td><td>主人与审阅席锁定的目标、架构约束与验收准则；交付席只读。</td><td>契约、方案文档</td></tr>
+          <tr><td><b>工作包</b>（WorkPackage）</td><td>按 WBS 拆出的最小可派发、可独立验收、带依赖的交付单元。</td><td>任务、子任务、Ticket</td></tr>
+          <tr><td><b>集成分支</b>（Integration Branch）</td><td>需求单专属汇总分支（<code>hub/&lt;REQ&gt;</code>），过审工作包合入此处。</td><td>开发分支、feature 分支</td></tr>
+          <tr><td><b>席位</b>（Seat）</td><td>职责身份：审阅席 / 交付席，与具体工具解耦。</td><td>高阶/低阶、Agent</td></tr>
+          <tr><td><b>执行端</b>（Harness）</td><td>入驻某个席位实际干活的客户端或框架（Antigravity、DSH 等）。</td><td>客户端、机器人</td></tr>
+          <tr><td><b>会话链</b>（Session Chain）</td><td>单个工作包从开工到结项绑定的全部执行端会话序列（归档 + 活跃）。</td><td>会话列表、历史记录</td></tr>
+          <tr><td><b>推进轮</b>（Round）</td><td>同一工作包经历一次「提交交工单 → 审阅裁定」的完整周期。</td><td>Turn、迭代</td></tr>
+          <tr><td><b>交工单</b>（Submission）</td><td>过机械门禁后交给审阅席的精简证据包（摘要、<code>diff_stat</code>、验证输出）。</td><td>接力单、报告、PR</td></tr>
+          <tr><td><b>接力单</b>（Handoff）</td><td>上下文达到轮转水位时，前任会话归档前留给后任的结构化交接文档。</td><td>交工报告、快照</td></tr>
+          <tr><td><b>裁决单</b>（Decision）</td><td>触发人工红线时呈交主人的待批事项（背景、备选方案、建议）。</td><td>告警、审批通知</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </details>
+
+  <!-- ═══════ 2 首次三端装配 ═══════ -->
+  <h2 class="sec" id="s2">2 · 首次三端装配 <small>桌面端一键装配，约 1 分钟</small></h2>
+
+  <div class="callout info">
+    <b>安装目录、打包与分发脚本：</b>运行 <code>.\scripts\package-desktop.ps1</code> 会构建带折纸蜂巢图标的 release 双二进制，并自动打包到稳定目录
+    <code>%LOCALAPPDATA%\Programs\agent-hub\</code>，内含三件套（<code>agent-hub-desktop.exe</code>、<code>WebView2Loader.dll</code>、<code>agent-hub.exe</code>）以及随带的 <code>skills\</code> 与纯净 <code>dsh-hub-bridge\</code>（16 个运行期文件，不含 <code>test\</code>，脱离仓库即可分享）。
+    再跑 <code>.\scripts\build-installer.ps1</code>：检测到 Inno Setup 6 的 <code>ISCC.exe</code> 时编译免管理员单文件安装包 <code>%LOCALAPPDATA%\agent-hub-dist\AgentHub-Setup-win-x64.exe</code>（0.3.0；本机可先执行 <code>winget install JRSoftware.InnoSetup</code>）；未检测到时回退输出带 <code>SHA256SUMS.txt</code> 的便携包 <code>%LOCALAPPDATA%\agent-hub-dist\AgentHub-portable-win-x64.zip</code>。
+    <b>重要提醒：</b>切勿把桌面端放在带 <code>Low Mandatory Level</code> 标签的低完整性目录中运行，否则 Windows UIPI 会拦截对 Explorer 的托盘注册，导致右下角看不到托盘图标；请安装或解压到 <code>%LOCALAPPDATA%\Programs\agent-hub</code> 这类普通 Medium 完整性目录。
+  </div>
+
+  <div class="card">
+    <div class="step">
+      <div class="step-n">1</div>
+      <div class="step-b">
+        <b>双击 <code>agent-hub-desktop.exe</code> 常驻托盘启动（推荐）</b>
+        <p>直接双击 <code>%LOCALAPPDATA%\Programs\agent-hub\agent-hub-desktop.exe</code>（可顺手建桌面快捷方式）：<b>无黑窗启动</b>，自动托管 <code>http://127.0.0.1:7788</code>，数据默认持久保存在 <code>%LOCALAPPDATA%\agent-hub\</code>（含 <code>agent-hub.db</code>、<code>worktrees\</code>、<code>webview2\</code>、<code>desktop.log</code>）。</p>
+        <ul>
+          <li><b>双窗与托盘交互</b>：首次双击弹出完整 <b>主工作台</b>（<code>1280×840</code>）：左侧是常驻可折叠的<b>需求单侧边栏</b>（<code>+ 新建需求单</code>、按编号/标题/仓库即时搜索、<code>进行中 | 已结束 | 全部</code> 分段、分组汇总与带进度条的需求单列表），右侧是<b>看板 / 列表双视图</b>工作区（5 列看板固定在视口内、每列独立滚动；列表视图按需求单折叠分组）。点右上角 <code>×</code> 只隐藏到系统托盘不杀服务；<b>左键点击托盘图标</b>呼出 <code>420×600</code> <b>悬浮小窗</b>（<code>/panel</code>，含「概览 / 待裁决直批 / 运行中 Token 水位」三个 Tab；概览用「需要关注」汇总待裁决与 Token ≥75% 临近轮转工作包，底栏提供「执行端装配 / 打开主窗口 / 退出」，点窗外自动收起；与主看板共用同一主题记忆）。</li>
+          <li><b>托盘右键菜单</b>：打开悬浮小窗、打开主窗口、在浏览器中打开、一键「全局急停 / 恢复运行」、「开机自启动」（默认关，勾选写 <code>HKCU\...\Run</code>）、打开数据目录、退出 Agent Hub。</li>
+          <li><b>防双开与自动附着</b>：单实例保护——重复双击会唤醒已运行实例的主窗口；若 <code>127.0.0.1:7788</code> 已被外部 <code>agent-hub.exe serve</code> 占用，桌面端自动进入<b>附着模式</b>复用现有服务。</li>
+        </ul>
+        <div class="addr">http://127.0.0.1:7788</div>
+        <p>主看板与悬浮窗顶部的<b>实时桥接徽标</b>直接显示 <code>● DSH 桥接在线</code> / <code>● DSH 桥接离线</code>（服务端未返回按端统计时为「未知」）。徽标由 <code>/api/status</code> 的 <code>sse_subscribers_by_client.dsh_bridge</code> 推导，桥接连接或断开后实时切换、无需刷新页面；桌面端内置监控计入 <code>desktop</code> 分类，不冒充桥接连接。需要终端排查时可用：</p>
+        <div class="pre-wrap"><pre>Invoke-RestMethod 'http://127.0.0.1:7788/api/health'
+Invoke-RestMethod 'http://127.0.0.1:7788/api/status'</pre></div>
+        <details style="margin-top:10px">
+          <summary>备选：命令行独立启动 <code>agent-hub.exe serve</code>（用于隔离联调或自定义目录/端口）</summary>
+          <div class="d-body">
+            <p>需要隔离临时数据库、自定义端口或纯命令行托管时，可改用稳定目录下的 <code>agent-hub.exe</code>：</p>
+            <div class="pre-wrap"><pre><span class="c"># 隔离联调或自定义目录启动（不要放在系统 $env:TEMP 或目标代码仓库里面）</span>
+$data = Join-Path $env:LOCALAPPDATA 'agent-hub-data'
+$exe  = Join-Path $env:LOCALAPPDATA 'Programs\agent-hub\agent-hub.exe'
+New-Item -ItemType Directory -Force -Path $data | Out-Null
+&amp; $exe serve --db "$data\hub.db" --worktree-root "$data\worktrees"</pre></div>
+            <p>启动成功会打印一行包含 <code>"event":"listening"</code> 的 JSON；此时再双击 <code>agent-hub-desktop.exe</code> 会自动附着到该 <code>7788</code> 服务。</p>
+          </div>
+        </details>
+      </div>
+    </div>
+
+    <div class="step">
+      <div class="step-n">2</div>
+      <div class="step-b">
+        <b>在主窗口点右上角「执行端装配」一键完成配置（推荐 · 4 大执行端）</b>
+        <p>打开桌面端主窗口顶栏的<b>「执行端装配」</b>按钮，无需手动改 JSON / TOML 或找 Skill 文件：</p>
+        <ul>
+          <li><b>自由指派席位</b>：在顶部选择<b>审阅席（架构与审阅）</b>（默认 <code>Antigravity</code>）与<b>交付席（编码与交付）</b>（默认 <code>DSH Desktop</code>），首批全覆盖 <b>Antigravity</b> / <b>DSH Desktop</b> / <b>Claude Code</b> / <b>Codex CLI</b> 四个执行端。</li>
+          <li><b>预览 → 备份 → 安全写入</b>：4 张执行端卡片会按需只读探测客户端、MCP、Skill 与端口是否匹配。点击<b>「预览改动」</b>核对精确文件路径、配置片段与 DSH 插件安装动作，再点<b>「确认写入配置」</b>（写入前自动创建 <code>.bak-&lt;时间戳&gt;</code> 备份；需要清理时也可点<b>「卸载配置」</b>精准移除 <code>agent-hub</code> 项，DSH 开发态链接会保留）。</li>
+          <li><b>各执行端自动处理范围</b>：
+            <ul>
+              <li><b>Antigravity / Claude Code</b>：保序合并 JSON MCP 配置 + 写入对应角色 <code>SKILL.md</code>，保留其他 MCP 与原有字段；</li>
+              <li><b>Codex CLI</b>：用 <code>toml_edit</code> 无损合并 <code>[mcp_servers.agent-hub]</code>，100% 保留原有注释与其他表 + 写入角色 <code>SKILL.md</code>；</li>
+              <li><b>DSH Desktop</b>：写入 <code>&lt;DSH_HOME&gt;\skills\</code> 并把 16 个内嵌运行期 <code>dsh-hub-bridge</code> 文件释放到 <code>%LOCALAPPDATA%\agent-hub\dsh-hub-bridge\</code>（按当前端口刷新 <code>baseUrl</code>），随后通过 <b>DSH 官方桌面 CLI</b>（<code>&lt;InstallLocation&gt;\resources\runtime\cli\bin\dsh.cmd</code>，由注册表只读探测，绝不使用全局 npm <code>dsh.cmd</code>）静默执行 <code>dsh.cmd plugin --profile desktop add link:&lt;bridge_dir&gt;</code> 自动安装插件，并回读 <code>profiles/desktop/package.json</code> 校验安装/启用状态。卡片补齐<b>「插件已安装」「桥接在线」</b>徽标、官方 CLI 探测路径、当前插件来源与<b>「开发态已保护」</b>提示。</li>
+            </ul>
+          </li>
+          <li><b>DSH 插件安装的三种结果</b>：① 检测到 <code>is_dev_link</code> 时<b>开发态已保护</b>，保留本机开发源码链接、不执行覆盖安装，并提示重启 DSH Desktop 确认插件已启用；② 通过官方 CLI 安装成功但未自动启用或 DSH 正在运行时，提示<b>重启 DSH Desktop</b> 并在 Plugins 页面启用 <code>dsh-hub-bridge</code>；③ 找不到官方 CLI 或命令失败时<b>优雅降级</b>，保留已释放的桥接目录与 Skill，并在结果中给出可复制目录与手动安装指引（<code>Plugins → Add plugin</code> 或 <code>plugin_manager(action="install_bundle", target="...")</code>）。</li>
+          <li><b>安全门禁</b>：写本机配置仅在桌面端主窗口内嵌模式下放行（防跨站 CSRF）；在普通浏览器或附着模式下仍可只读探测、预览并一键复制配置。</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="step">
+      <div class="step-n">3</div>
+      <div class="step-b">
+        <b>激活插件与重连 MCP（确认上线）</b>
+        <ul>
+          <li><b>DSH Desktop（交付席）</b>：一键装配会自动通过 DSH 官方桌面 CLI 安装 <code>dsh-hub-bridge</code> 插件；装配完成后确认卡片显示<b>「插件已安装」「桥接在线」</b>徽标，并按结果提示<b>重启 DSH Desktop</b> 后在 <b>Plugins</b> 页面确认插件已启用。若提示「开发态已保护」，说明已保留本机开发源码链接、未执行覆盖安装；若提示降级，则按结果中的手动步骤（<code>Plugins → Add plugin</code> 选择 <code>%LOCALAPPDATA%\agent-hub\dsh-hub-bridge</code>，或复制 <code>plugin_manager(action="install_bundle", target="...")</code> 指令）安装启用。新开会话确认 <b>4 个原生 Host Tool</b>（<code>hub_get_context</code>、<code>hub_submit</code>、<code>hub_save_handoff</code>、<code>hub_escalate</code>）已出现；再看主看板或悬浮窗顶部徽标：已连接时显示 <b>● DSH 桥接在线</b>，断开时实时切换为 <b>● DSH 桥接离线</b>，无需刷新页面。</li>
+          <li><b>Antigravity（或所选审阅席）</b>：在 MCP Servers 页执行 <b>Restart / 重连</b>，确认 <code>agent-hub</code> 已连接并暴露 <b>11 个 <code>hub_*</code> 工具</b>；新开会话确认 <code>hub-architect</code> Skill 可见。</li>
+        </ul>
+        <details style="margin-top:10px">
+          <summary>备选：命令行手工装配 Antigravity / DSH</summary>
+          <div class="d-body">
+            <p>若你在普通浏览器或纯命令行模式下使用，可按下面步骤手工装配（与「执行端装配」预览内容等价）：</p>
+            <p><b>Antigravity MCP</b>：编辑 <code>%USERPROFILE%\.gemini\config\mcp_config.json</code>（如已有其他 MCP server，<b>只合并</b> <code>mcpServers.agent-hub</code>，不要覆盖已有项）。JSON 不会展开环境变量，粘贴时请把下例中的 <code>%LOCALAPPDATA%</code> 换成实际绝对路径（即 <code>%USERPROFILE%\AppData\Local</code>）：</p>
+            <div class="pre-wrap"><pre>{
+  "mcpServers": {
+    "agent-hub": {
+      "command": "%LOCALAPPDATA%\\Programs\\agent-hub\\agent-hub.exe",
+      "args": ["mcp", "--url", "http://127.0.0.1:7788"]
+    }
+  }
+}</pre></div>
+            <p><b>Antigravity 个人全局 Skills</b>：</p>
+            <div class="pre-wrap"><pre>$src = '&lt;仓库根&gt;\skills'
+$dst = Join-Path $env:USERPROFILE '.gemini\config\skills'
+foreach ($name in @('hub-architect', 'hub-tech-lead')) {
+  $dir = Join-Path $dst $name
+  New-Item -ItemType Directory -Force -Path $dir | Out-Null
+  Copy-Item -LiteralPath (Join-Path $src "$name\SKILL.md") -Destination (Join-Path $dir 'SKILL.md') -Force
+}</pre></div>
+            <p><b>DSH 交付席 Skill</b>：</p>
+            <div class="pre-wrap"><pre>$dshHome = $env:DSH_HOME  <span class="c"># 或填你的 DSH 数据目录</span>
+New-Item -ItemType Directory -Force -Path (Join-Path $dshHome 'skills\hub-tech-lead') | Out-Null
+Copy-Item -LiteralPath '&lt;仓库根&gt;\skills\hub-tech-lead\SKILL.md' `
+  -Destination (Join-Path $dshHome 'skills\hub-tech-lead\SKILL.md') -Force</pre></div>
+            <p>DSH 插件目录可直接选择已打包目录 <code>%LOCALAPPDATA%\Programs\agent-hub\dsh-hub-bridge</code> 或仓库目录 <code>&lt;仓库根&gt;\dsh-hub-bridge</code>。</p>
+          </div>
+        </details>
+      </div>
+    </div>
+  </div>
+
+  <div class="callout ok">
+    <b>0.3 新特性 · 主工作台与 DSH 一键装插件：</b>主看板改为<b>左侧常驻需求单侧边栏</b>（可折叠、即时搜索、<code>进行中 | 已结束 | 全部</code> 分段、分组汇总与进度条，窄屏 <code>&lt; 960px</code> 退化为抽屉遮罩）+ 右侧<b>看板 / 列表双视图</b>：切到「已结束」或点选 <code>COMPLETED</code> / <code>CANCELLED</code> 需求单自动切到列表视图，切回「进行中」或 <code>ACTIVE</code> / <code>PAUSED</code> 需求单自动切回看板视图，也可随时手动覆盖。看板 5 列固定在视口高度内、每列独立滚动；「已完成」列改为紧凑单行卡片，默认只展示最新 5 条并可展开其余，也可一键折叠为右侧窄条。列表视图按需求单折叠分组，组内工作包一行一个，点击任意行滑出右侧详情抽屉。DSH Desktop 装配卡片新增<b>「插件已安装」「桥接在线」</b>徽标、官方 CLI 探测路径、当前插件来源与<b>「开发态已保护」</b>提示，预览与装配结果清晰展示插件自动安装动作及重启/降级提示。
+  </div>
+
+  <div class="callout ok">
+    <b>0.2 新特性 · DSH 设置 → Agent Hub 桥接：</b>打开 DSH 的「设置 → Agent Hub 桥接」，可让交付席<b>独立选择执行模型</b>（首项为「跟随 DSH 全局默认」；模型目录按 Provider 分组，可选择 <code>provider / model / reasoningEffort</code>，目录不可用时手填）。也可填写 <code>baseUrl</code> 后点<b>「测试连接」</b>查看 <code>/api/status</code> 的 HTTP 状态码与耗时，并查看桥接自身的「已连接 / 连接中 / 已断开」状态；还可调整接力轮转阈值。保存后热生效免重启 DSH（无法持久化时会提示仅内存生效）；模型变更只影响后续认领/恢复的会话，已运行会话保持不变。
+  </div>
+
+  <div class="callout warn">
+    <b>装配安全红线：</b>不要手改 DSH profile 的 <code>package.json</code> / <code>cordis.patch.yml</code>，不要把插件直接拷进 <code>node_modules</code>，不要改 <code>app.asar</code>。安装/卸载通过 DSH 官方桌面 CLI（<code>dsh.cmd plugin --profile desktop add/remove ...</code>）或 DSH 官方插件管理器完成；Agent Hub 对 profile 只做只读 JSON 探查。
+  </div>
+
+  <!-- ═══════ 3 日常研发 5 步 ═══════ -->
+  <h2 class="sec" id="s3">3 · 日常研发 5 步标准用法 <small>提示词复制即用</small></h2>
+
+  <div class="card">
+    <div class="step">
+      <div class="step-n">1</div>
+      <div class="step-b">
+        <b>起点聊透需求与蓝图（你 + 审阅席）</b>
+        <p>在 Antigravity <b>新开会话</b>（确保加载了新的 MCP 与 Skill），直接粘贴这段开场白：</p>
+        <span class="prompt-label">复制发给 Antigravity 审阅席</span>
+        <div class="pre-wrap"><pre>请加载 hub-architect Skill，作为 Agent Hub 审阅席和我一起梳理一个新需求。
+目标仓库：D:\你的项目绝对路径
+基准分支：main
+需求背景：&lt;用 2~3 句话描述你要做什么&gt;
+
+请先和我澄清关键边界、架构约束与可检查的验收准则，然后起草一份蓝图与 WBS 拆分建议。
+在我明确确认之前，不要创建需求单、不要建工作包、不要锁定蓝图。</pre></div>
+      </div>
+    </div>
+
+    <div class="step">
+      <div class="step-n">2</div>
+      <div class="step-b">
+        <b>拍板蓝图，放行全自动推进（一句放行）</b>
+        <p>确认审阅席给出的蓝图和 WBS（特别是每个工作包的 <code>scope</code>、<code>non_goals</code>、<code>verify_cmd</code> 和依赖）没问题后，回复：</p>
+        <span class="prompt-label">复制发给 Antigravity 审阅席</span>
+        <div class="pre-wrap"><pre>蓝图和 WBS 确认通过。请按 hub-architect Skill 依次执行：
+1. 调用 hub_create_initiative 创建需求单；
+2. 调用 hub_upsert_work_packages 一次原子创建全部工作包；
+3. 调用 hub_lock_blueprint 锁定蓝图进入调度；
+4. 在后台启动 agent-hub wait --initiative &lt;需求单整数ID&gt; --until IN_REVIEW,BLOCKED_ON_HUMAN --format markdown 进入 0 Token 休眠。
+
+此后每当 wait 唤醒时：
+- 用 hub_get_work_package + hub_get_work_package_timeline 只读精简交工证据；
+- 符合蓝图则 approve（自动合入集成分支并解锁下游），有偏差则给结构化修改意见 reject；
+- 触红线则升级裁决单并通知我，不要擅改蓝图；
+- 全部工作包 DONE 后做全局复核并调 hub_complete_initiative，再向我汇报。</pre></div>
+        <p>说完这一句，你就可以切去做别的事了——<b>等待期间高阶与低阶都不烧 Token。</b></p>
+      </div>
+    </div>
+
+    <div class="step">
+      <div class="step-n">3</div>
+      <div class="step-b">
+        <b>过程透明围观（随时可看，不必打断）</b>
+        <ul>
+          <li><b>看全局进度</b>：日常直接<b>左键点击右下角系统托盘图标</b>打开 Magpie 风格悬浮小窗（<code>/panel</code>），一眼查看并发槽位、Token 水位并直接批复待裁决单；点底栏<b>「打开主窗口」</b>或浏览器打开 <code>http://127.0.0.1:7788</code> 查看完整主工作台：左侧<b>需求单侧边栏</b>常驻可折叠，支持即时搜索与 <code>进行中 | 已结束 | 全部</code> 分段；右侧<b>看板 / 列表双视图</b>展示 5 列 WBS 看板（待开发 / 开发中 / 待审阅 / 待裁决 / 已完成）、SSE 实时状态与并发槽占用。主看板与悬浮窗顶部的<b>实时徽标</b>显示 <code>● DSH 桥接在线</code> / <code>● DSH 桥接离线</code>，桥接连接变化后无需刷新自动切换。主看板默认筛选<b>「进行中」</b>（ACTIVE + PAUSED），不把历史单灌满右列；切到「已结束」或点选 <code>COMPLETED</code> / <code>CANCELLED</code> 需求单自动切到列表视图，切回「进行中」或 <code>ACTIVE</code> / <code>PAUSED</code> 需求单自动切回看板视图，也可随时手动覆盖。看板 5 列固定在视口高度内、每列独立滚动；「已完成」列改为紧凑单行卡片，默认只展示最新 5 条并可展开其余，也可一键折叠为右侧窄条。列表视图按需求单折叠分组，组内工作包一行一个，点击任意行滑出右侧详情抽屉。主看板顶栏的 KPI 概览可折叠，待裁决收件箱默认收敛为 42px 摘要条；按 <code>?</code> 打开术语与快捷键速查，<code>J</code> / <code>K</code> 切换待裁决单，<code>Enter</code> 聚焦推荐操作，<code>Esc</code> 关闭弹窗或抽屉。</li>
+          <li><b>看交工证据与会话链</b>：点击任意工作包卡片展开详情抽屉，抽屉分「概况 / 蓝图 / 时间轴 / 会话链 / 接力单」5 个 Tab；可查只读蓝图、完整时间轴（<code>diff_stat</code> / <code>verify_output</code>）、每一任会话 ID（一键复制）、Token 相对 <code>400,000</code> 的三段水位（75% 琥珀 / 95% 橙红 / 100% 轮转徽标）与历史接力单。悬浮小窗的裁决卡与运行中卡片都可点击跳到主窗口深链（<code>/?decision=&lt;id&gt;</code>、<code>/?wp=&lt;id&gt;&amp;tab=sessions</code>、<code>/?view=harness</code>）。</li>
+          <li><b>看编码主管全过程</b>：切到 DSH Desktop，直接点开标题为 <code>[WP-001] ...</code> 的原生会话，完整工具调用与 sub-agent 过程都在那里躺着。</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="step">
+      <div class="step-n warn">4</div>
+      <div class="step-b">
+        <b>红线拍板 &amp; 一键急停（只在真正需要你时介入）</b>
+        <p>看板顶部有<b>「全局急停 PAUSE / 恢复」</b>按钮，每张工作包卡片也有单包暂停/恢复。当触发以下 5 条红线之一时，工作包会自动进入置顶的<b>「待裁决收件箱」</b>：</p>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th style="width:170px">红线类型</th><th style="width:280px">触发条件</th><th>你在看板可选的批复动作</th></tr></thead>
+            <tbody>
+              <tr><td><code>REWORK_BREAKER</code></td><td>门禁连续失败 3 次，或审阅打回满 3 轮</td><td>采纳建议 / 指令批示 / <b>重置计数继续</b> / 取消工作包</td></tr>
+              <tr><td><code>BLUEPRINT_BOUNDARY</code></td><td>发现蓝图未覆盖的分叉或必须改蓝图</td><td>采纳建议 / 指令批示 / <b>在线编辑新蓝图</b> / 取消工作包</td></tr>
+              <tr><td><code>MERGE_CONFLICT</code></td><td>合入冲突经交付席 1 轮自解仍失败</td><td>采纳建议 / 指令批示 / <b>重置计数继续</b> / 取消工作包</td></tr>
+              <tr><td><code>EXECUTION_ANOMALY</code></td><td>DSH 报错、卡在审批/提问，或超 25 分钟无心跳</td><td>采纳建议 / 指令批示 / <b>重置计数继续</b> / 取消工作包</td></tr>
+              <tr><td><code>HIGH_RISK</code></td><td>工作包被标记为高风险变更</td><td><b>放行高风险</b> / 取消工作包</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div class="step">
+      <div class="step-n ok">5</div>
+      <div class="step-b">
+        <b>最终验收与合入主干（永远掌握在你手里）</b>
+        <p>全部工作包 <code>DONE</code> 后，审阅席调 <code>hub_complete_initiative</code> 把需求单置为 <code>COMPLETED</code> 并自动清理全部残留临时 worktree 与 <code>hub-wp/</code> 临时分支，但<b>绝不自动 <code>git push</code> 或修改你的 <code>main</code> 分支</b>。你自行核对并合入：</p>
+        <div class="pre-wrap"><pre><span class="c"># 在你的目标仓库检查最终成果与残留</span>
+git worktree list
+git diff --stat main..hub/REQ-001
+git log --oneline main..hub/REQ-001
+<span class="c"># 满意后再由你自己合并/推送</span></pre></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ═══════ 4 第一次 10 分钟真机试飞 ═══════ -->
+  <h2 class="sec" id="s4">4 · 第一次 10 分钟真机试飞 <small>安全隔离，不碰真实项目</small></h2>
+
+  <div class="card">
+    <p>正式派发真实业务仓库之前，强烈建议先按 <code>agent-hub/docs/E2E-RUNBOOK.md</code> 在临时测试仓库上跑一次微型闭环（<code>REQ-E2E</code>），10 分钟验证全部 9 项验收点（A1–A9）：</p>
+    <div class="grid2" style="margin-top:12px">
+      <div class="mini">
+        <div class="k">第 1 阶段 · 建夹具与发单</div>
+        <div class="v zh">REQ-E2E · WP-001 → WP-002</div>
+        <div class="d">用 Runbook §3–§4 脚本在 <code>%USERPROFILE%\agent-hub-e2e\wp06a</code> 生成零依赖 Node 24 测试仓与 <code>architect-payload.json</code>，由 Antigravity 经 MCP 建单并锁定蓝图。</div>
+      </div>
+      <div class="mini">
+        <div class="k">第 2 阶段 · 验证失败自修与唤醒</div>
+        <div class="v zh">gate_failed → 自修 → wait 退出 0</div>
+        <div class="d"><code>WP-001</code> 按剧本故意首交未实现版触发真实机械门禁失败，DSH 在原会话自修提交后通过，唤醒正在休眠的 <code>agent-hub wait</code>。</div>
+      </div>
+      <div class="mini">
+        <div class="k">第 3 阶段 · 验证合入解锁</div>
+        <div class="v zh">approve → 合入 → 解锁 WP-002</div>
+        <div class="d">审阅席调用 <code>hub_get_work_package_timeline</code> 核验真实 <code>diff_stat</code> 与 <code>verify_output</code> 后 <code>approve</code>；<code>WP-001</code> 临时分支立即被删，<code>WP-002</code> 自动解锁并拉起新会话。</div>
+      </div>
+      <div class="mini">
+        <div class="k">第 4 阶段 · 验证收口清零</div>
+        <div class="v zh">COMPLETED · 0 残留 worktree</div>
+        <div class="d"><code>WP-002</code> 过审收口后确认：<code>git worktree list</code> 仅剩主工作区，<code>hub-wp/*</code> 引用为空，集成分支 <code>hub/REQ-E2E</code> 保留且同时包含两包成果。</div>
+      </div>
+    </div>
+    <div class="callout ok" style="margin-top:14px">
+      <b>提示：</b>完整可复制的 PowerShell 夹具脚本、逐步观察命令和 A1–A9 验收底稿都在 <code>&lt;仓库根&gt;\docs\E2E-RUNBOOK.md</code> 里。
+    </div>
+  </div>
+
+  <!-- ═══════ 5 速查手册 ═══════ -->
+  <h2 class="sec" id="s5">5 · 命令、工具与默认阈值速查</h2>
+
+  <div class="grid2">
+    <div class="card">
+      <h3>审阅席：11 个 MCP 工具 <span class="pill acc">Antigravity</span></h3>
+      <div class="table-scroll">
+        <table>
+          <thead><tr><th>工具名</th><th>作用</th></tr></thead>
+          <tbody>
+            <tr><td><code>hub_create_initiative</code></td><td>创建需求单（含确认过的蓝图）</td></tr>
+            <tr><td><code>hub_upsert_work_packages</code></td><td>原子批量创建工作包（仅新建，重复 code 409）</td></tr>
+            <tr><td><code>hub_get_initiative</code></td><td>读取需求单详情与蓝图状态</td></tr>
+            <tr><td><code>hub_lock_blueprint</code></td><td>锁定蓝图并进入调度</td></tr>
+            <tr><td><code>hub_list_work_packages</code></td><td>按需求单或全量列出工作包</td></tr>
+            <tr><td><code>hub_get_work_package</code></td><td>读取单个工作包元数据</td></tr>
+            <tr><td><code>hub_get_work_package_timeline</code></td><td>取 <code>latest_submission</code> 证据 + 最近 N 条事件</td></tr>
+            <tr><td><code>hub_review_work_package</code></td><td><code>approve</code>（自动合入）或 <code>reject</code></td></tr>
+            <tr><td><code>hub_create_decision</code></td><td>发起蓝图越界 / 异常 / 高风险裁决单</td></tr>
+            <tr><td><code>hub_list_decisions</code></td><td>查询裁决单（可按 <code>status=OPEN</code> 过滤）</td></tr>
+            <tr><td><code>hub_complete_initiative</code></td><td>全局复核后收口并兜底清理</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>交付席：4 个 DSH 原生工具 <span class="pill ok">DSH Host</span></h3>
+      <div class="table-scroll">
+        <table>
+          <thead><tr><th>工具名</th><th>作用（自动绑定 <code>exec.agent.id</code>）</th></tr></thead>
+          <tbody>
+            <tr><td><code>hub_get_context</code></td><td>读当前工作包、只读蓝图、最新接力单、最近反馈</td></tr>
+            <tr><td><code>hub_submit</code></td><td>提交当前 worktree 接受机械门禁核验</td></tr>
+            <tr><td><code>hub_save_handoff</code></td><td>保存接力单并在同事务将本会话归档为 <code>ROTATED</code></td></tr>
+            <tr><td><code>hub_escalate</code></td><td>遇蓝图缺口 / 外部阻塞 / 高风险主动升级裁决单</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="callout info" style="margin-top:12px">
+        <b>防混用：</b>这 4 个工具不接收 <code>work_package_id</code>，由 DSH 插件自动反查当前会话绑定；审阅席的 11 个 MCP 工具只给审阅席调用。
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>桌面端、打包脚本与 CLI 子命令</h3>
+    <div class="table-scroll">
+      <table>
+        <thead><tr><th style="width:260px">命令</th><th>用途</th></tr></thead>
+        <tbody>
+          <tr><td><code>agent-hub-desktop.exe [--port 7788] [--start-hidden]</code></td><td>双击无黑窗常驻系统托盘，托管 <code>127.0.0.1:7788</code>（已有服务时自动附着），提供悬浮小窗 <code>/panel</code> 与主窗口 <code>/</code></td></tr>
+          <tr><td><code>.\scripts\package-desktop.ps1 [-OutDir ...]</code></td><td>构建 release 双二进制并打包三件套及运行期资源到 <code>%LOCALAPPDATA%\Programs\agent-hub</code>，自动执行 <code>icacls</code> 低完整性检查</td></tr>
+          <tr><td><code>.\scripts\build-installer.ps1 [-OutDir ...]</code></td><td>编译标准 Windows 单文件安装包 <code>AgentHub-Setup-win-x64.exe</code>（未安装 Inno Setup 6 时自动输出带 <code>SHA256SUMS.txt</code> 的便携包 <code>AgentHub-portable-win-x64.zip</code>）</td></tr>
+          <tr><td><code>agent-hub.exe serve --db &lt;DB&gt; --worktree-root &lt;DIR&gt;</code></td><td>启动本地服务与 Web 看板（仅绑定 <code>127.0.0.1</code>，默认端口 <code>7788</code>）</td></tr>
+          <tr><td><code>agent-hub.exe wait --initiative &lt;ID&gt; --until IN_REVIEW,BLOCKED_ON_HUMAN --format markdown</code></td><td>阻塞等待 SSE（0 Token）；退出码：<code>0</code> 命中唤醒 · <code>124</code> 超时 · <code>125</code> 全局急停 · <code>1</code> 错误</td></tr>
+          <tr><td><code>agent-hub.exe status [--url ...]</code></td><td>查看全局状态与实时 <code>sse_subscribers</code> 计数</td></tr>
+          <tr><td><code>agent-hub.exe pause / resume [--url ...]</code></td><td>命令行一键全局急停 / 恢复</td></tr>
+          <tr><td><code>agent-hub.exe cleanup [--initiative &lt;ID&gt;]</code></td><td>兜底清理残留临时 worktree 与 <code>hub-wp/</code> 临时分支（绝不删集成分支）</td></tr>
+          <tr><td><code>agent-hub.exe mcp --url http://127.0.0.1:7788</code></td><td>stdio MCP 代理（由 Antigravity 自动拉起，无需手动常驻）</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>8 项默认运行阈值（全部配置化，避让 DSH 550,464 自动压缩线）</h3>
+    <div class="grid4" style="margin-top:10px">
+      <div class="mini"><div class="k">并行工作包上限</div><div class="v">3</div><div class="d"><code>max_concurrency</code></div></div>
+      <div class="mini"><div class="k">审阅打回熔断</div><div class="v">3 轮</div><div class="d"><code>max_review_rounds</code></div></div>
+      <div class="mini"><div class="k">机械门禁连败熔断</div><div class="v">3 次</div><div class="d"><code>max_gate_retries</code></div></div>
+      <div class="mini"><div class="k">合入冲突自解上限</div><div class="v">1 轮</div><div class="d"><code>max_conflict_retries</code></div></div>
+      <div class="mini"><div class="k">轮转 Token 水位</div><div class="v">400,000</div><div class="d">早于 DSH 550,464 自动压缩</div></div>
+      <div class="mini"><div class="k">轮转轮数上限</div><div class="v">3 轮</div><div class="d"><code>handoff_round_threshold</code></div></div>
+      <div class="mini"><div class="k">心跳失联超时</div><div class="v">25 分钟</div><div class="d"><code>stall_timeout_minutes</code></div></div>
+      <div class="mini"><div class="k">审阅席换班提醒</div><div class="v">10 轮</div><div class="d">当前由 Skill 自计数提示</div></div>
+    </div>
+  </div>
+
+  <!-- ═══════ 6 排障 FAQ ═══════ -->
+  <h2 class="sec" id="s6">6 · 常见排障 FAQ <small>点击展开</small></h2>
+
+  <details>
+    <summary>7788 端口被占用，或者想改用别的端口怎么办？</summary>
+    <div class="d-body">
+      <p>先查出占用进程（确认 PID 再停，别盲杀）：</p>
+      <div class="pre-wrap"><pre>Get-NetTCPConnection -LocalPort 7788 -State Listen | Select-Object LocalAddress, LocalPort, OwningProcess</pre></div>
+      <p>如果占用者是已运行的 <code>agent-hub serve</code>，直接双击 <code>agent-hub-desktop.exe</code> 会自动进入<b>附着模式</b>复用它，无需停进程。如果决定换端口，必须<b>同步修改 URL</b>：① <code>serve --port &lt;新端口&gt;</code>（桌面端同步传 <code>--port &lt;新端口&gt;</code>）；② DSH 插件配置里的 <code>baseUrl</code>；③ Antigravity <code>mcp_config.json</code> 里 <code>args</code> 的 <code>--url</code>；④ 终端 <code>agent-hub wait --url &lt;新URL&gt;</code>。<code>serve</code> 只允许绑定 <code>127.0.0.1</code>。</p>
+    </div>
+  </details>
+
+  <details>
+    <summary>DSH 能看到 4 个工具，但蓝图锁定后工作包一直停在 READY_FOR_DEV？</summary>
+    <div class="d-body">
+      <p>按顺序排查：① 调 <code>Invoke-RestMethod http://127.0.0.1:7788/api/health</code> 确认服务在线；② 确认没有开启全局急停（<code>globally_paused=false</code>）；③ 看主看板或悬浮窗顶部<b>实时桥接徽标</b>（以及「执行端装配」弹窗 DSH Desktop 卡片上的<b>「桥接在线」</b>徽标）：<code>● DSH 桥接在线</code> 表示已连接，<code>● DSH 桥接离线</code> 表示插件未连上 SSE，<code>DSH 桥接未知</code> 表示服务端未返回按端统计。需要细查时再读 <code>(Invoke-RestMethod http://127.0.0.1:7788/api/status).sse_subscribers_by_client.dsh_bridge</code>——大于 <code>0</code> 为在线；桌面端内置监控计入 <code>desktop</code> 分类，不要与桥接连接混淆；④ 若修改过本地 <code>dsh-hub-bridge</code> 源码，注意 <code>link:</code> 包不会自动热重载，需在 DSH 对插件做重新启用/recomposition，必要时重启 DSH Desktop（<b>重复 install 同一 bundle 不会 reload</b>）。</p>
+    </div>
+  </details>
+
+  <details>
+    <summary>Antigravity 或 DSH 里看不到对应的 Skill 怎么办？</summary>
+    <div class="d-body">
+      <p>确认目录层级<b>不要多套一层</b>：</p>
+      <ul>
+        <li>DSH（用户级，避免切到临时 worktree 后丢失）：<code>&lt;DSH_HOME&gt;\skills\hub-tech-lead\SKILL.md</code></li>
+        <li>Antigravity（个人全局）：<code>%USERPROFILE%\.gemini\config\skills\hub-architect\SKILL.md</code> 和 <code>hub-tech-lead\SKILL.md</code></li>
+      </ul>
+      <p>新开一个会话刷新列表；向 Antigravity 发指令时明确说出“按 hub-architect Skill 作为审阅席”。</p>
+    </div>
+  </details>
+
+  <details>
+    <summary>agent-hub wait 立刻返回退出码 0、或者返回 124 / 125？</summary>
+    <div class="d-body">
+      <ul>
+        <li><b>立刻返回 0（<code>命中方式：snapshot</code>）</b>：当前需求单里已经有处于 <code>IN_REVIEW</code> 或 <code>BLOCKED_ON_HUMAN</code> 的工作包。先把它们审阅/裁决处理完再重新挂起 <code>wait</code>，避免死循环。</li>
+        <li><b>返回 124</b>：在 <code>--timeout-secs</code>（默认 3600 秒）内没有命中，不是成功。查一下状态后再决定是否重新 <code>wait</code>。</li>
+        <li><b>返回 125</b>：全局急停生效中。立即停手问主人；等主人恢复（<code>agent-hub resume</code>）后再重挂。</li>
+        <li>首轮出现 <code>gate_failed</code> 时 <code>wait</code> 不唤醒是<b>完全正确的</b>——只有修复后通过机械门禁进入 <code>IN_REVIEW</code> 才唤醒审阅席。</li>
+      </ul>
+    </div>
+  </details>
+
+  <details>
+    <summary>有临时 worktree 或 hub-wp/ 分支残留怎么清理？</summary>
+    <div class="d-body">
+      <p>先确认没有活跃的 DSH 会话还在那个 worktree 里写文件，然后执行兜底清理（不会删除你的集成分支 <code>hub/&lt;REQ&gt;</code> 或 <code>main</code>）：</p>
+      <div class="pre-wrap"><pre>$exe = Join-Path $env:LOCALAPPDATA 'Programs\agent-hub\agent-hub.exe'
+&amp; $exe cleanup --initiative &lt;需求单整数ID&gt; --url http://127.0.0.1:7788</pre></div>
+      <p>随后在目标仓库核对 <code>git worktree list</code> 与 <code>git for-each-ref --format='%(refname:short)' 'refs/heads/hub-wp/*'</code>（应为空）。</p>
+    </div>
+  </details>
+
+  <details>
+    <summary>双击 agent-hub-desktop.exe 后右下角看不到系统托盘图标怎么办？</summary>
+    <div class="d-body">
+      <p>最常见原因是把 exe 放在带 <code>Low Mandatory Level</code> 标签的低完整性目录中运行，Windows UIPI 会拦截对 Medium 级别 <code>explorer.exe</code> 的托盘注册。按顺序排查：</p>
+      <div class="pre-wrap"><pre>icacls "$env:LOCALAPPDATA\Programs\agent-hub\agent-hub-desktop.exe"
+Get-Content "$env:LOCALAPPDATA\agent-hub\desktop.log" -Tail 40</pre></div>
+      <ul>
+        <li>若 <code>icacls</code> 输出包含 <code>Low Mandatory Level</code>，请重跑 <code>.\scripts\package-desktop.ps1</code> 打包到正常的 Medium 完整性目录 <code>%LOCALAPPDATA%\Programs\agent-hub</code> 后重新启动（同时确认同目录存在 <code>WebView2Loader.dll</code>）。</li>
+        <li>若日志 <code>%LOCALAPPDATA%\agent-hub\desktop.log</code> 出现 <code>smoke_tray_unavailable</code> 或 <code>tray_rect_available: false</code>，先确认 Windows 任务栏 <code>explorer.exe</code> 正常运行，并检查是否被收进了任务栏「隐藏图标」折叠箭头 <code>^</code> 内。</li>
+      </ul>
+    </div>
+  </details>
+
+  <details>
+    <summary>「执行端装配」后 DSH Desktop 卡片显示插件未安装、未启用或桥接离线怎么办？</summary>
+    <div class="d-body">
+      <ul>
+        <li><b>先看卡片徽标与提示</b>：卡片会显示「插件已安装」「插件未启用」「开发态已保护」「桥接在线 / 离线 / 未知」徽标，以及官方 CLI 探测路径与当前插件来源（<code>plugin_spec</code>）。点「重新探测」可刷新状态。</li>
+        <li><b>插件已安装但未启用</b>：重启 DSH Desktop，在 <b>Plugins</b> 页面启用 <code>dsh-hub-bridge</code>；启用后主看板与装配弹窗的桥接徽标会实时变为在线。</li>
+        <li><b>未探测到官方 CLI 或安装失败（降级）</b>：装配结果会保留已释放的桥接目录与 Skill，并给出手动安装步骤；在 <b>Plugins → Add plugin</b> 选择 <code>%LOCALAPPDATA%\agent-hub\dsh-hub-bridge</code>，或复制 <code>plugin_manager(action="install_bundle", target="...")</code> 指令安装启用。</li>
+        <li><b>开发态已保护</b>：检测到 <code>is_dev_link</code> 时不会覆盖本机开发源码链接；请重启 DSH Desktop 并在 Plugins 页面确认插件已启用，或按开发态流程手动重新启用/recomposition。</li>
+        <li><b>官方 CLI 路径</b>：由注册表只读探测 DSH Desktop 安装目录下的 <code>resources\runtime\cli\bin\dsh.cmd</code>；不要用全局 npm 的 <code>dsh.cmd</code> 替代（它会拒绝 <code>--profile desktop</code>）。</li>
+      </ul>
+    </div>
+  </details>
+
+  <details>
+    <summary>在浏览器或附着模式下打开「执行端装配」，为什么一键写入按钮是禁用的？</summary>
+    <div class="d-body">
+      <p>这是为了防止任意网页跨站篡改本机配置文件（CSRF）而设置的双门禁保护：写入接口要求同时校验<b>随机桌面端令牌</b>（仅在 <code>agent-hub-desktop.exe</code> <b>内嵌模式</b>下注入主窗口）与严格的同源 <code>Origin</code> 请求头。</p>
+      <ul>
+        <li>在普通浏览器或桌面附着模式下，你仍然可以完整使用<b>只读探测</b>、<b>预览改动</b>与<b>一键复制配置</b>功能；</li>
+        <li>如需直接点击「确认写入配置」或「卸载配置」，请先退出占着 <code>7788</code> 端口的外部 <code>serve</code>，再直接双击 <code>agent-hub-desktop.exe</code> 以内嵌模式启动主窗口。</li>
+      </ul>
+    </div>
+  </details>
+
+  <div class="foot">
+    <span>Agent Hub 使用指南 · 权威源：<code>agent-hub/GLOSSARY.md</code> · <code>docs/SPEC.md</code> · <code>docs/E2E-RUNBOOK.md</code></span>
+    <span>分支约定：集成分支 <code>hub/&lt;REQ&gt;</code> · 临时分支 <code>hub-wp/&lt;REQ&gt;/&lt;WP&gt;</code></span>
+  </div>
+
+</div>
+
+<script>
+(() => {
+  'use strict';
+
+  // 主题切换：与主看板、/panel 共用 localStorage['agent-hub-theme']，默认跟随系统。
+  const root = document.documentElement;
+  const btn = document.getElementById('themeBtn');
+  const themeKey = 'agent-hub-theme';
+  function currentTheme() {
+    const explicit = root.getAttribute('data-theme');
+    if (explicit === 'light' || explicit === 'dark') return explicit;
+    return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  }
+  try {
+    const saved = localStorage.getItem(themeKey);
+    if (saved === 'light' || saved === 'dark') root.setAttribute('data-theme', saved);
+  } catch { /* ignore */ }
+  function syncThemeBtn() {
+    const dark = currentTheme() === 'dark';
+    btn.textContent = dark ? '☀ 亮色' : '🌙 深色';
+  }
+  syncThemeBtn();
+  btn.addEventListener('click', () => {
+    const next = currentTheme() === 'dark' ? 'light' : 'dark';
+    root.setAttribute('data-theme', next);
+    try { localStorage.setItem(themeKey, next); } catch { /* ignore */ }
+    syncThemeBtn();
+  });
+  window.addEventListener('storage', (event) => {
+    if (event.key === themeKey && (event.newValue === 'light' || event.newValue === 'dark')) {
+      root.setAttribute('data-theme', event.newValue);
+      syncThemeBtn();
+    }
+  });
+
+  // 给每个代码块挂载一键复制按钮
+  document.querySelectorAll('.pre-wrap > pre').forEach((pre) => {
+    const copy = document.createElement('button');
+    copy.type = 'button';
+    copy.className = 'copy-btn';
+    copy.textContent = '复制';
+    copy.addEventListener('click', async () => {
+      const text = pre.innerText;
+      let ok = false;
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(text);
+          ok = true;
+        }
+      } catch { ok = false; }
+      if (!ok) {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        try { ok = document.execCommand('copy'); } catch { ok = false; }
+        ta.remove();
+      }
+      copy.textContent = ok ? '已复制' : '请手动复制';
+      copy.classList.toggle('done', ok);
+      setTimeout(() => {
+        copy.textContent = '复制';
+        copy.classList.remove('done');
+      }, 1500);
+    });
+    pre.parentElement.appendChild(copy);
+  });
+})();
+</script>
+</body>
+</html>

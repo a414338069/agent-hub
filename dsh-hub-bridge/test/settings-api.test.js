@@ -1,0 +1,666 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+
+import { apply } from '../index.js'
+import { createBridge } from '../lib/bridge.js'
+import { registerSettingsApi, SETTINGS_API } from '../lib/settings-api.js'
+import {
+  createFakeCordis,
+  silentLogger,
+  TEST_DEFINE_TOOL,
+} from '../test-kit/fake-cordis.js'
+import { startMockHub } from '../test-kit/mock-hub.js'
+import { installConnectionSupport } from './support/fake-connection.js'
+
+// Every ctx in this file exposes the optional inject/connection contracts the
+// settings API registers through.
+function createCtx() {
+  return installConnectionSupport(createFakeCordis())
+}
+
+async function send(ctx, path, { method = 'GET', body, rawBody } = {}) {
+  const route = ctx.connection.routes.get(path)
+  assert.ok(route, `route ${path} must be registered`)
+  const init = { method, headers: {} }
+  if (rawBody !== undefined) {
+    init.body = rawBody
+    init.headers['content-type'] = 'application/json'
+  } else if (body !== undefined) {
+    init.body = JSON.stringify(body)
+    init.headers['content-type'] = 'application/json'
+  }
+  return route.fetch(new Request(`http://dsh.internal${path}`, init))
+}
+
+function makeBridge(ctx, config = {}) {
+  return createBridge({
+    ctx,
+    config: { baseUrl: 'http://127.0.0.1:7788', ...config },
+    runtime: { logger: silentLogger() },
+  })
+}
+
+test('GET state returns effective config, status, default model, normalized catalog, and persistable', async () => {
+  const ctx = createCtx()
+  ctx.enableConnection()
+  ctx.agentDefaultModel = {
+    currentSelection: () => ({
+      provider: 'magpie',
+      model: 'group/deepseek-flash',
+      reasoningEffort: 'high',
+    }),
+  }
+  ctx.modelController = {
+    async catalog() {
+      return {
+        default: { provider: 'magpie', model: 'group/deepseek-flash' },
+        groups: [
+          {
+            id: 'magpie',
+            name: 'Magpie',
+            models: [
+              {
+                id: 'group/deepseek-flash',
+                name: 'DeepSeek Flash',
+                reasoning: {
+                  efforts: [
+                    { id: 'low', name: 'Low' },
+                    { id: 'high' },
+                  ],
+                  defaultEffort: 'high',
+                },
+              },
+              { id: 'group/plain' },
+            ],
+          },
+        ],
+        failures: [],
+      }
+    },
+  }
+  ctx.configEditor = {
+    configuration: async () => [
+      { entry: { options: { id: 'other-plugin' } }, inherited: {}, override: {}, inserted: false },
+      { entry: { options: { id: 'dsh-hub-bridge' } }, inherited: {}, override: {}, inserted: false },
+    ],
+    async edit() {},
+  }
+  const bridge = makeBridge(ctx, {
+    handoffTokenThreshold: 1000,
+    handoffRoundThreshold: 2,
+  })
+  const dispose = registerSettingsApi({ ctx, bridge, runtime: { logger: silentLogger() } })
+  try {
+    const response = await send(ctx, SETTINGS_API.state)
+    assert.equal(response.status, 200)
+    assert.equal(response.headers.get('content-type'), 'application/json; charset=utf-8')
+    assert.equal(response.headers.get('cache-control'), 'no-store')
+    const payload = await response.json()
+    assert.deepEqual(payload.config, { ...bridge.config })
+    assert.equal(payload.config.model, null)
+    assert.equal(payload.config.handoffTokenThreshold, 1000)
+    assert.equal(payload.config.handoffRoundThreshold, 2)
+    assert.deepEqual(payload.status, bridge.getStatus())
+    assert.equal(payload.status.baseUrl, 'http://127.0.0.1:7788')
+    assert.deepEqual(payload.defaultModel, {
+      provider: 'magpie',
+      model: 'group/deepseek-flash',
+      reasoningEffort: 'high',
+    })
+    assert.deepEqual(payload.catalog, [
+      {
+        id: 'magpie',
+        name: 'Magpie',
+        models: [
+          {
+            id: 'group/deepseek-flash',
+            name: 'DeepSeek Flash',
+            reasoning: {
+              efforts: [
+                { id: 'low', name: 'Low' },
+                { id: 'high', name: 'high' },
+              ],
+              defaultEffort: 'high',
+            },
+          },
+          { id: 'group/plain', name: 'group/plain', reasoning: null },
+        ],
+      },
+    ])
+    assert.equal(payload.catalogNotice, null)
+    assert.equal(payload.persistable, true)
+
+    // configEditor without our row is not persistable.
+    ctx.configEditor = {
+      configuration: () => [{ entry: { options: { id: 'another-plugin' } } }],
+      edit: async () => {},
+    }
+    let withoutRow = await (await send(ctx, SETTINGS_API.state)).json()
+    assert.equal(withoutRow.persistable, false)
+
+    // No configEditor service at all is not persistable either.
+    delete ctx.configEditor
+    withoutRow = await (await send(ctx, SETTINGS_API.state)).json()
+    assert.equal(withoutRow.persistable, false)
+  } finally {
+    await dispose()
+    await bridge.stop()
+    await ctx.dispose()
+  }
+})
+
+test('sessionController.modelCatalog takes precedence over modelController.catalog', async () => {
+  const ctx = createCtx()
+  ctx.enableConnection()
+  let modelControllerCalls = 0
+  ctx.sessionController.modelCatalog = async () => ({
+    groups: [{ id: 'g1', models: [{ id: 'm1', name: 'M1' }] }],
+    failures: [],
+  })
+  ctx.modelController = {
+    async catalog() {
+      modelControllerCalls += 1
+      return { groups: [{ id: 'should-not-be-used' }] }
+    },
+  }
+  const bridge = makeBridge(ctx)
+  const dispose = registerSettingsApi({ ctx, bridge, runtime: { logger: silentLogger() } })
+  try {
+    const response = await send(ctx, SETTINGS_API.state)
+    assert.equal(response.status, 200)
+    const payload = await response.json()
+    assert.equal(modelControllerCalls, 0)
+    assert.deepEqual(payload.catalog, [
+      { id: 'g1', name: 'g1', models: [{ id: 'm1', name: 'M1', reasoning: null }] },
+    ])
+    assert.equal(payload.catalogNotice, null)
+    assert.equal(payload.defaultModel, null)
+  } finally {
+    await dispose()
+    await bridge.stop()
+    await ctx.dispose()
+  }
+})
+
+test('catalog failures and missing catalog services degrade to HTTP 200 with a notice', async () => {
+  const ctx = createCtx()
+  ctx.enableConnection()
+  const bridge = makeBridge(ctx)
+  const dispose = registerSettingsApi({ ctx, bridge, runtime: { logger: silentLogger() } })
+  try {
+    // Neither sessionController.modelCatalog nor modelController.catalog exists.
+    let response = await send(ctx, SETTINGS_API.state)
+    assert.equal(response.status, 200)
+    let payload = await response.json()
+    assert.deepEqual(payload.catalog, [])
+    assert.ok(payload.catalogNotice.includes('未提供模型目录接口'))
+
+    // A throwing modelController.catalog is reported in the notice.
+    ctx.modelController = {
+      async catalog() {
+        throw new Error('catalog backend down')
+      },
+    }
+    response = await send(ctx, SETTINGS_API.state)
+    assert.equal(response.status, 200)
+    payload = await response.json()
+    assert.deepEqual(payload.catalog, [])
+    assert.ok(payload.catalogNotice.includes('catalog backend down'))
+
+    // sessionController.modelCatalog wins and its failure is reported too.
+    ctx.sessionController.modelCatalog = async () => {
+      throw new Error('session catalog exploded')
+    }
+    response = await send(ctx, SETTINGS_API.state)
+    payload = await response.json()
+    assert.equal(response.status, 200)
+    assert.deepEqual(payload.catalog, [])
+    assert.ok(payload.catalogNotice.includes('session catalog exploded'))
+
+    // Empty catalog with provider failures appends the failure messages.
+    ctx.sessionController.modelCatalog = async () => ({
+      groups: [],
+      failures: [{ id: 'magpie', name: 'Magpie', message: '401 unauthorized' }],
+    })
+    response = await send(ctx, SETTINGS_API.state)
+    payload = await response.json()
+    assert.deepEqual(payload.catalog, [])
+    assert.ok(payload.catalogNotice.includes('模型目录为空'))
+    assert.ok(payload.catalogNotice.includes('Magpie'))
+    assert.ok(payload.catalogNotice.includes('401 unauthorized'))
+
+    // Empty catalog without failures uses the plain empty notice.
+    ctx.sessionController.modelCatalog = async () => ({ groups: [], failures: [] })
+    response = await send(ctx, SETTINGS_API.state)
+    payload = await response.json()
+    assert.equal(payload.catalogNotice, '模型目录为空；可在下方手动填写 Provider 与 Model。')
+
+    // A broken agentDefaultModel never fails the request.
+    ctx.agentDefaultModel = {
+      currentSelection: () => {
+        throw new Error('no profile selection')
+      },
+    }
+    response = await send(ctx, SETTINGS_API.state)
+    assert.equal(response.status, 200)
+    payload = await response.json()
+    assert.equal(payload.defaultModel, null)
+  } finally {
+    await dispose()
+    await bridge.stop()
+    await ctx.dispose()
+  }
+})
+
+test('an unexpected handler failure becomes a logged 500 JSON response', async () => {
+  const ctx = createCtx()
+  ctx.enableConnection()
+  const logger = silentLogger()
+  const bridge = makeBridge(ctx)
+  bridge.getStatus = () => {
+    throw new Error('status exploded')
+  }
+  const dispose = registerSettingsApi({ ctx, bridge, runtime: { logger } })
+  try {
+    const response = await send(ctx, SETTINGS_API.state)
+    assert.equal(response.status, 500)
+    const payload = await response.json()
+    assert.equal(payload.error.message, 'status exploded')
+    assert.ok(
+      logger.entries.some(
+        (entry) => entry.level === 'warn' && entry.message.includes('status exploded'),
+      ),
+    )
+  } finally {
+    await dispose()
+    await bridge.stop()
+    await ctx.dispose()
+  }
+})
+
+test('POST config applies valid patches to the bridge and persists them through configEditor.edit', async () => {
+  const ctx = createCtx()
+  ctx.enableConnection()
+  const row = {
+    entry: { options: { id: 'dsh-hub-bridge' } },
+    inherited: {},
+    override: {},
+    inserted: false,
+  }
+  const edits = []
+  ctx.configEditor = {
+    configuration: () => [row],
+    async edit(entry, updater) {
+      edits.push({ entry, updater })
+      return updater({ keep: 1, baseUrl: 'http://old' }, {})
+    },
+  }
+  const bridge = makeBridge(ctx)
+  const dispose = registerSettingsApi({ ctx, bridge, runtime: { logger: silentLogger() } })
+  try {
+    const patch = {
+      baseUrl: 'http://127.0.0.1:7999/',
+      model: { provider: 'magpie', model: 'group/deepseek-flash', reasoningEffort: 'high' },
+      handoffTokenThreshold: 1234,
+      handoffRoundThreshold: 5,
+    }
+    const response = await send(ctx, SETTINGS_API.config, { method: 'POST', body: patch })
+    assert.equal(response.status, 200)
+    const payload = await response.json()
+    assert.equal(payload.ok, true)
+    assert.equal(payload.persisted, true)
+    assert.equal(payload.notice, '已写入 DSH 配置并立即生效。')
+    assert.equal(payload.config.baseUrl, 'http://127.0.0.1:7999')
+    assert.deepEqual(payload.config.model, {
+      provider: 'magpie',
+      model: 'group/deepseek-flash',
+      reasoningEffort: 'high',
+    })
+    assert.equal(payload.config.handoffTokenThreshold, 1234)
+    assert.equal(payload.config.handoffRoundThreshold, 5)
+    assert.equal(payload.status.baseUrl, 'http://127.0.0.1:7999')
+
+    assert.equal(bridge.config.baseUrl, 'http://127.0.0.1:7999')
+    assert.equal(bridge.client.baseUrl, 'http://127.0.0.1:7999')
+    assert.equal(bridge.sessions.config, bridge.config)
+    assert.equal(bridge.rotation.config, bridge.config)
+    assert.equal(bridge.watchdog.config, bridge.config)
+
+    assert.equal(edits.length, 1)
+    assert.equal(edits[0].entry, row.entry)
+    const merged = edits[0].updater({ keep: 1, baseUrl: 'http://old' }, {})
+    assert.deepEqual(merged, {
+      keep: 1,
+      baseUrl: 'http://127.0.0.1:7999/',
+      model: { provider: 'magpie', model: 'group/deepseek-flash', reasoningEffort: 'high' },
+      handoffTokenThreshold: 1234,
+      handoffRoundThreshold: 5,
+    })
+
+    // Clearing the model override persists model: null.
+    const clearResponse = await send(ctx, SETTINGS_API.config, {
+      method: 'POST',
+      body: { model: null },
+    })
+    assert.equal(clearResponse.status, 200)
+    const cleared = await clearResponse.json()
+    assert.equal(cleared.config.model, null)
+    assert.equal(cleared.persisted, true)
+    assert.equal(edits.length, 2)
+    assert.deepEqual(edits[1].updater({ keep: 1 }, {}), { keep: 1, model: null })
+  } finally {
+    await dispose()
+    await bridge.stop()
+    await ctx.dispose()
+  }
+})
+
+test('POST config degrades gracefully when configEditor is missing, has no row, or rejects the edit', async () => {
+  const ctx = createCtx()
+  ctx.enableConnection()
+  const bridge = makeBridge(ctx)
+  const dispose = registerSettingsApi({ ctx, bridge, runtime: { logger: silentLogger() } })
+  try {
+    // No configEditor service: memory update applies, nothing persisted.
+    let response = await send(ctx, SETTINGS_API.config, {
+      method: 'POST',
+      body: { baseUrl: 'http://127.0.0.1:8001' },
+    })
+    let payload = await response.json()
+    assert.equal(response.status, 200)
+    assert.equal(payload.persisted, false)
+    assert.equal(
+      payload.notice,
+      '当前 DSH 运行环境没有 configEditor：修改已在内存中立即生效，但未写入配置文件，重启 DSH 后失效。',
+    )
+    assert.equal(payload.config.baseUrl, 'http://127.0.0.1:8001')
+    assert.equal(payload.status.baseUrl, 'http://127.0.0.1:8001')
+    assert.equal(bridge.config.baseUrl, 'http://127.0.0.1:8001')
+
+    // configEditor without a dsh-hub-bridge row.
+    ctx.configEditor = {
+      configuration: () => [{ entry: { options: { id: 'someone-else' } } }],
+      edit: async () => {
+        throw new Error('edit must not be called without our row')
+      },
+    }
+    response = await send(ctx, SETTINGS_API.config, {
+      method: 'POST',
+      body: { handoffTokenThreshold: 1234 },
+    })
+    payload = await response.json()
+    assert.equal(response.status, 200)
+    assert.equal(payload.persisted, false)
+    assert.equal(payload.notice, '未找到 dsh-hub-bridge 的配置条目：修改已立即生效，但未持久化。')
+    assert.equal(bridge.config.handoffTokenThreshold, 1234)
+    assert.equal(payload.config.handoffTokenThreshold, 1234)
+
+    // configEditor.edit rejects: still 200, memory config kept.
+    ctx.configEditor = {
+      configuration: () => [{ entry: { options: { id: 'dsh-hub-bridge' } } }],
+      edit: async () => {
+        throw new Error('disk full')
+      },
+    }
+    response = await send(ctx, SETTINGS_API.config, {
+      method: 'POST',
+      body: { handoffRoundThreshold: 4 },
+    })
+    payload = await response.json()
+    assert.equal(response.status, 200)
+    assert.equal(payload.ok, true)
+    assert.equal(payload.persisted, false)
+    assert.equal(payload.notice, '修改已立即生效，但写入 DSH 配置失败：disk full')
+    assert.equal(payload.config.handoffRoundThreshold, 4)
+    assert.equal(bridge.config.handoffRoundThreshold, 4)
+  } finally {
+    await dispose()
+    await bridge.stop()
+    await ctx.dispose()
+  }
+})
+
+test('POST config rejects invalid bodies with 400 and leaves the config untouched', async () => {
+  const ctx = createCtx()
+  ctx.enableConnection()
+  const bridge = makeBridge(ctx)
+  const dispose = registerSettingsApi({ ctx, bridge, runtime: { logger: silentLogger() } })
+  try {
+    const before = bridge.config
+    const cases = [
+      [{ baseUrl: 'ftp://example.com' }, /baseUrl must use http or https/],
+      [{ baseUrl: 'not a url' }, /baseUrl is not a valid URL/],
+      [{ model: { provider: 'p', model: '' } }, /model\.provider and model\.model must both be set/],
+      [{ model: 'magpie/group/flash' }, /model must be null or an object/],
+      [{ model: { provider: 'p', model: 'm', reasoningEffort: 9 } }, /reasoningEffort/],
+      [{ handoffTokenThreshold: 0 }, /handoffTokenThreshold must be a positive integer/],
+      [{ handoffRoundThreshold: 1.5 }, /handoffRoundThreshold must be a positive integer/],
+      [{ unknownField: 1 }, /不支持的字段：unknownField/],
+      [{ foo: 1, bar: 2 }, /不支持的字段：foo、bar/],
+      [{}, /请求体不能为空对象/],
+    ]
+    for (const [body, pattern] of cases) {
+      const response = await send(ctx, SETTINGS_API.config, { method: 'POST', body })
+      assert.equal(response.status, 400, JSON.stringify(body))
+      const payload = await response.json()
+      assert.match(payload.error.message, pattern)
+    }
+
+    const badJson = await send(ctx, SETTINGS_API.config, {
+      method: 'POST',
+      rawBody: '{not-json',
+    })
+    assert.equal(badJson.status, 400)
+    assert.equal((await badJson.json()).error.message, '请求体不是合法 JSON')
+
+    const arrayBody = await send(ctx, SETTINGS_API.config, {
+      method: 'POST',
+      rawBody: '[1,2]',
+    })
+    assert.equal(arrayBody.status, 400)
+    assert.ok((await arrayBody.json()).error.message.length > 0)
+
+    assert.equal(bridge.config, before)
+    assert.equal(bridge.client.baseUrl, before.baseUrl)
+  } finally {
+    await dispose()
+    await bridge.stop()
+    await ctx.dispose()
+  }
+})
+
+test('POST test probes /api/status with the effective or body baseUrl and always returns 200', async () => {
+  const ctx = createCtx()
+  ctx.enableConnection()
+  const calls = []
+  let nextResponse = new Response(JSON.stringify({ ok: true }), {
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+  })
+  let nextError = null
+  const fetchImpl = async (url, init) => {
+    calls.push({ url: String(url), init })
+    if (nextError) throw nextError
+    return nextResponse
+  }
+  let clock = 1000
+  const now = () => {
+    const value = clock
+    clock += 42
+    return value
+  }
+  const bridge = makeBridge(ctx)
+  const dispose = registerSettingsApi({
+    ctx,
+    bridge,
+    runtime: { fetchImpl, now, timeoutMs: 200, logger: silentLogger() },
+  })
+  try {
+    // Default target is the effective config baseUrl; ms comes from injected now().
+    let response = await send(ctx, SETTINGS_API.test, { method: 'POST' })
+    assert.equal(response.status, 200)
+    let payload = await response.json()
+    assert.deepEqual(payload, {
+      ok: true,
+      status: 200,
+      ms: 42,
+      error: null,
+      baseUrl: 'http://127.0.0.1:7788',
+    })
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].url, 'http://127.0.0.1:7788/api/status')
+    assert.deepEqual(calls[0].init.headers, { accept: 'application/json' })
+    assert.equal(calls[0].init.cache, 'no-store')
+    assert.ok(calls[0].init.signal instanceof AbortSignal)
+
+    // A body baseUrl overrides the effective one and is normalized.
+    response = await send(ctx, SETTINGS_API.test, {
+      method: 'POST',
+      body: { baseUrl: 'http://127.0.0.1:7999/' },
+    })
+    payload = await response.json()
+    assert.equal(payload.baseUrl, 'http://127.0.0.1:7999')
+    assert.equal(payload.ok, true)
+    assert.equal(calls[1].url, 'http://127.0.0.1:7999/api/status')
+
+    // A non-OK probe result stays HTTP 200 with ok=false.
+    nextResponse = new Response('boom', { status: 503 })
+    response = await send(ctx, SETTINGS_API.test, { method: 'POST', body: {} })
+    payload = await response.json()
+    assert.equal(response.status, 200)
+    assert.equal(payload.ok, false)
+    assert.equal(payload.status, 503)
+    assert.ok(typeof payload.error === 'string')
+
+    // A network failure stays HTTP 200 and reports the error message.
+    nextError = new Error('connect ECONNREFUSED 127.0.0.1:7788')
+    response = await send(ctx, SETTINGS_API.test, { method: 'POST' })
+    payload = await response.json()
+    assert.equal(response.status, 200)
+    assert.equal(payload.ok, false)
+    assert.equal(payload.status, null)
+    assert.equal(payload.error, 'connect ECONNREFUSED 127.0.0.1:7788')
+
+    // An invalid baseUrl is a 400 validation error.
+    response = await send(ctx, SETTINGS_API.test, {
+      method: 'POST',
+      body: { baseUrl: 'ftp://nope' },
+    })
+    assert.equal(response.status, 400)
+    payload = await response.json()
+    assert.match(payload.error.message, /baseUrl must use http or https/)
+
+    // A fetchImpl that ignores the signal still settles within timeoutMs.
+    const hanging = createCtx()
+    hanging.enableConnection()
+    const hangingBridge = makeBridge(hanging)
+    const disposeHanging = registerSettingsApi({
+      ctx: hanging,
+      bridge: hangingBridge,
+      runtime: {
+        fetchImpl: () => new Promise(() => {}),
+        timeoutMs: 30,
+        logger: silentLogger(),
+      },
+    })
+    try {
+      const startedAt = Date.now()
+      const hungResponse = await send(hanging, SETTINGS_API.test, { method: 'POST' })
+      const elapsed = Date.now() - startedAt
+      const hungPayload = await hungResponse.json()
+      assert.equal(hungResponse.status, 200)
+      assert.equal(hungPayload.ok, false)
+      assert.equal(hungPayload.status, null)
+      assert.ok(typeof hungPayload.error === 'string' && hungPayload.error.length > 0)
+      assert.ok(elapsed < 1000, `timeout must settle promptly, took ${elapsed}ms`)
+    } finally {
+      await disposeHanging()
+      await hangingBridge.stop()
+      await hanging.dispose()
+    }
+  } finally {
+    await dispose()
+    await bridge.stop()
+    await ctx.dispose()
+  }
+})
+
+test('registerSettingsApi is a no-op without connection, and apply wires routes that stop() removes', async () => {
+  const bare = createCtx()
+  const bareBridge = makeBridge(bare)
+  const disposeBare = registerSettingsApi({
+    ctx: bare,
+    bridge: bareBridge,
+    runtime: { logger: silentLogger() },
+  })
+  assert.equal(typeof disposeBare, 'function')
+  assert.equal(bare.injectCalls.length, 1)
+  assert.deepEqual(bare.injectCalls[0].deps, ['connection'])
+  assert.equal(bare.injectCalls[0].called, false)
+  assert.equal(bare.connection, undefined)
+  await disposeBare()
+  await disposeBare()
+  await bareBridge.stop()
+  await bare.dispose()
+
+  const ctxWithoutConnection = createCtx()
+  const firstServer = await startMockHub()
+  try {
+    const stopWithout = await apply(
+      ctxWithoutConnection,
+      { baseUrl: firstServer.url, reconnectBaseDelayMs: 5, reconnectMaxDelayMs: 20 },
+      { defineTool: TEST_DEFINE_TOOL, logger: silentLogger() },
+    )
+    assert.equal(typeof stopWithout, 'function')
+    assert.deepEqual([...ctxWithoutConnection.tools.keys()].sort(), [
+      'hub_escalate',
+      'hub_get_context',
+      'hub_save_handoff',
+      'hub_submit',
+    ])
+    assert.equal(ctxWithoutConnection.injectCalls.length, 1)
+    assert.equal(ctxWithoutConnection.injectCalls[0].called, false)
+    await stopWithout()
+    await stopWithout()
+  } finally {
+    await firstServer.close()
+    await ctxWithoutConnection.dispose()
+  }
+
+  const ctx = createCtx()
+  ctx.enableConnection()
+  const server = await startMockHub()
+  try {
+    const stop = await apply(
+      ctx,
+      { baseUrl: server.url, reconnectBaseDelayMs: 5, reconnectMaxDelayMs: 20 },
+      { defineTool: TEST_DEFINE_TOOL, logger: silentLogger() },
+    )
+    assert.equal(typeof stop, 'function')
+    assert.deepEqual([...ctx.tools.keys()].sort(), [
+      'hub_escalate',
+      'hub_get_context',
+      'hub_save_handoff',
+      'hub_submit',
+    ])
+    assert.equal(ctx.injectCalls.length, 1)
+    assert.equal(ctx.injectCalls[0].called, true)
+    assert.deepEqual(
+      [...ctx.connection.routes.keys()].sort(),
+      [SETTINGS_API.config, SETTINGS_API.state, SETTINGS_API.test].sort(),
+    )
+    const stateResponse = await ctx.connection.handle(
+      new Request(`http://dsh.internal${SETTINGS_API.state}`),
+    )
+    assert.equal(stateResponse.status, 200)
+    const state = await stateResponse.json()
+    assert.equal(state.status.baseUrl, server.url)
+
+    await stop()
+    assert.equal(ctx.connection.routes.size, 0)
+    await stop()
+  } finally {
+    await server.close()
+    await ctx.dispose()
+  }
+})

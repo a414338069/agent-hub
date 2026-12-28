@@ -1,0 +1,5 @@
+- insert:
+    - id: dsh-hub-bridge
+      name: dsh-hub-bridge
+      config:
+        baseUrl: http://127.0.0.1:7788

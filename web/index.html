@@ -1,0 +1,298 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#f2f4ef" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0b1214" media="(prefers-color-scheme: dark)">
+  <title>Agent Hub · 研发协同中台</title>
+  <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/tokens.css">
+  <link rel="stylesheet" href="/assets/app.css">
+  <script src="/assets/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到主内容</a>
+
+  <div id="boot" class="boot" role="status" aria-live="polite">
+    <div id="boot-loading" class="boot-card">
+      <!-- 折纸蜂巢标志先放进惰性 template：与 favicon.svg 的内联标记保持同源，克隆时再改成唯一渐变 id。 -->
+      <template id="boot-mark-template">
+      <svg class="boot-mark" viewBox="0 0 36 36" aria-hidden="true">
+        <defs>
+          <linearGradient id="ah-origami-bg" x1="1" y1="1" x2="35" y2="35" gradientUnits="userSpaceOnUse">
+            <stop offset="0" stop-color="#0A6B57"/>
+            <stop offset="1" stop-color="#0E8F74"/>
+          </linearGradient>
+        </defs>
+        <rect x="1" y="1" width="34" height="34" rx="10" fill="url(#ah-origami-bg)"/>
+        <path d="M18 6.85 23.196 9.85 23.196 15.85 18 18.85 12.804 15.85 12.804 9.85Z" fill="#F4B942"/>
+        <path d="M18 6.85 12.804 9.85 12.804 15.85 18 18.85Z" fill="#FFD36A"/>
+        <path d="M12.05 17.15 17.246 20.15 17.246 26.15 12.05 29.15 6.854 26.15 6.854 20.15Z" fill="#F7FCF8"/>
+        <path d="M12.05 17.15 17.246 20.15 17.246 26.15 12.05 29.15Z" fill="#E3EFE9"/>
+        <path d="M23.95 17.15 29.146 20.15 29.146 26.15 23.95 29.15 18.754 26.15 18.754 20.15Z" fill="#F7FCF8"/>
+        <path d="M23.95 17.15 29.146 20.15 29.146 26.15 23.95 29.15Z" fill="#E3EFE9"/>
+      </svg>
+      </template>
+      <div class="boot-spinner" aria-hidden="true"></div>
+      <p class="boot-title">正在连接 Agent Hub</p>
+      <p class="boot-note">读取需求单、工作包与待裁决单…</p>
+    </div>
+    <div id="boot-error" class="boot-card boot-card--error" hidden>
+      <span class="boot-error-mark" aria-hidden="true">!</span>
+      <p class="boot-title">暂时连不上 Agent Hub</p>
+      <p id="boot-error-text" class="boot-note"></p>
+      <button id="boot-retry" class="btn btn--primary" type="button">重新连接</button>
+    </div>
+  </div>
+
+  <noscript>
+    <p class="noscript">Agent Hub 看板需要启用 JavaScript 才能加载工作包、裁决单与实时事件流。</p>
+  </noscript>
+
+  <div id="app" class="app-shell" hidden>
+    <header class="topbar">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 36 36" aria-hidden="true">
+          <defs>
+            <linearGradient id="ah-origami-bg" x1="1" y1="1" x2="35" y2="35" gradientUnits="userSpaceOnUse">
+              <stop offset="0" stop-color="#0A6B57"/>
+              <stop offset="1" stop-color="#0E8F74"/>
+            </linearGradient>
+          </defs>
+          <rect x="1" y="1" width="34" height="34" rx="10" fill="url(#ah-origami-bg)"/>
+          <path d="M18 6.85 23.196 9.85 23.196 15.85 18 18.85 12.804 15.85 12.804 9.85Z" fill="#F4B942"/>
+          <path d="M18 6.85 12.804 9.85 12.804 15.85 18 18.85Z" fill="#FFD36A"/>
+          <path d="M12.05 17.15 17.246 20.15 17.246 26.15 12.05 29.15 6.854 26.15 6.854 20.15Z" fill="#F7FCF8"/>
+          <path d="M12.05 17.15 17.246 20.15 17.246 26.15 12.05 29.15Z" fill="#E3EFE9"/>
+          <path d="M23.95 17.15 29.146 20.15 29.146 26.15 23.95 29.15 18.754 26.15 18.754 20.15Z" fill="#F7FCF8"/>
+          <path d="M23.95 17.15 29.146 20.15 29.146 26.15 23.95 29.15Z" fill="#E3EFE9"/>
+        </svg>
+        <div class="brand-copy">
+          <span class="brand-name">Agent Hub</span>
+          <span class="brand-sub">多执行端研发协同中台</span>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button id="help-btn" class="icon-btn help-btn" type="button" aria-label="快捷键与术语速查" aria-haspopup="dialog" title="快捷键与术语速查（?）">?</button>
+        <button id="kpi-toggle" class="btn btn--sm btn--ghost kpi-toggle" type="button" aria-controls="kpi-strip" aria-expanded="true" title="折叠或展开 KPI 概览">
+          <span>KPI</span>
+          <svg class="kpi-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+        </button>
+        <button id="harness-btn" class="btn btn--sm btn--ghost" type="button" aria-haspopup="dialog" title="执行端装配">执行端装配</button>
+        <div id="bridge-badge" class="bridge-badge bridge-badge--unknown" role="status" aria-live="polite" title="DSH 桥接插件连接状态">
+          <span class="bridge-badge-dot" aria-hidden="true"></span>
+          <span id="bridge-badge-label">DSH 桥接未知</span>
+        </div>
+        <div id="sse-indicator" class="connection connection--connecting" role="status" aria-live="polite" title="实时事件流连接状态">
+          <span class="connection-dot" aria-hidden="true"></span>
+          <span id="sse-label">连接中</span>
+        </div>
+        <button id="refresh-btn" class="icon-btn" type="button" aria-label="立即刷新全部数据" title="立即刷新">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M20 11a8 8 0 0 0-14.48-4.58"/><path d="M4.5 4.5v4h4"/>
+            <path d="M4 13a8 8 0 0 0 14.48 4.58"/><path d="M19.5 19.5v-4h-4"/>
+          </svg>
+        </button>
+        <button id="theme-btn" class="icon-btn" type="button" aria-label="切换亮色或暗色主题" title="切换主题">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M4.6 4.6 6 6M18 18l1.4 1.4M2.5 12h2M19.5 12h2M4.6 19.4 6 18M18 6l1.4-1.4"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="workspace-shell">
+      <aside id="initiative-sidebar" class="initiative-sidebar" aria-label="需求单侧边栏">
+        <header class="sidebar-head">
+          <div class="sidebar-heading">
+            <span class="eyebrow">需求单</span>
+            <strong class="sidebar-heading-title">选择一张需求单</strong>
+          </div>
+          <button id="sidebar-collapse-btn" class="icon-btn sidebar-icon-btn" type="button" data-action="toggle-initiative-sidebar" aria-controls="initiative-sidebar" aria-expanded="true" aria-label="收起需求单侧边栏" title="收起需求单侧边栏">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg>
+          </button>
+        </header>
+        <div class="sidebar-body">
+          <button id="new-initiative-btn" class="btn btn--primary sidebar-new-btn" type="button">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+            新建需求单
+          </button>
+          <div class="sidebar-search">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/></svg>
+            <input id="initiative-search" class="input initiative-search-input" type="search" aria-label="搜索需求单（编号 / 标题 / 仓库路径）" placeholder="搜索编号、标题或仓库" autocomplete="off" spellcheck="false">
+          </div>
+          <div id="initiative-scope-seg" class="segmented segmented--sidebar" role="group" aria-label="需求单状态范围"></div>
+          <div id="sidebar-group-summary" class="sidebar-group-summary"></div>
+          <nav id="initiative-list" class="initiative-list" aria-label="需求单列表"></nav>
+        </div>
+      </aside>
+      <button id="sidebar-scrim" class="sidebar-scrim" type="button" aria-label="关闭需求单侧边栏" hidden></button>
+
+      <div class="workspace-main">
+        <main id="main" class="main-content">
+          <div id="global-banner" class="global-banner" role="status" hidden>
+            <span class="global-banner-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+                <path d="M12 4v9"/><circle cx="12" cy="18" r="1" fill="currentColor" stroke="none"/>
+              </svg>
+            </span>
+            <div class="global-banner-copy">
+              <strong>全局急停中</strong>
+              <span>所有自动流转、认领与门禁提交已冻结；查看、裁决与建单仍可用。</span>
+            </div>
+            <button class="btn btn--sm btn--primary" type="button" data-action="global-resume">恢复运行</button>
+          </div>
+
+      <section id="kpi-strip" class="status-panel" aria-label="全局状态概览">
+        <div class="stat-tile stat-tile--occupancy">
+          <div class="stat-label">全局并发占用</div>
+          <div class="stat-value"><span id="stat-occupancy-value">—</span><span class="stat-unit">/ <span id="stat-occupancy-total">—</span></span></div>
+          <div class="meter" id="stat-occupancy-meter" role="progressbar" aria-label="全局并发占用" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0"><span></span></div>
+          <div class="stat-note" id="stat-occupancy-note">未结需求单的并发槽位</div>
+        </div>
+        <div class="stat-tile">
+          <div class="stat-label">活跃需求单</div>
+          <div class="stat-value"><span id="stat-initiatives-value">—</span></div>
+          <div class="stat-note" id="stat-initiatives-note">状态为 ACTIVE 的需求单</div>
+        </div>
+        <div class="stat-tile">
+          <div class="stat-label">待裁决单</div>
+          <div class="stat-value"><span id="stat-decisions-value">—</span></div>
+          <div class="stat-note" id="stat-decisions-note">等待主人批复的 OPEN 裁决单</div>
+        </div>
+        <div class="control-tile" id="global-control-tile">
+          <div class="control-copy">
+            <span class="control-kicker">全局总控</span>
+            <strong class="control-state" id="global-state-text">运行中</strong>
+            <span class="stat-note" id="global-state-note">自动流转开启</span>
+          </div>
+          <button type="button" id="global-control-btn" class="btn btn--danger control-btn" data-action="global-pause">
+            <span id="global-control-label">全局急停</span><span class="keycap">PAUSE</span>
+          </button>
+        </div>
+      </section>
+
+      <div id="sync-banner" class="sync-banner" role="status" hidden>
+        <span id="sync-banner-text">刷新失败，正在显示上一次数据。</span>
+        <button id="sync-retry-btn" class="btn btn--sm" type="button">立即重试</button>
+      </div>
+
+          <section id="initiative-toolbar" class="initiative-toolbar" aria-label="当前需求单" hidden></section>
+
+          <section class="inbox" id="inbox" aria-labelledby="inbox-title">
+        <div class="inbox-banner">
+          <span id="inbox-banner-icon" class="inbox-banner-icon" aria-hidden="true"></span>
+          <h2 id="inbox-title" class="inbox-banner-title">待裁决收件箱</h2>
+          <span id="inbox-count" class="count-badge">0</span>
+          <span id="inbox-banner-summary" class="inbox-banner-summary" aria-live="polite">五类红线 · 人工介入事项置顶，请主人裁定</span>
+          <button id="inbox-toggle" class="btn btn--sm inbox-toggle" type="button" aria-expanded="false" aria-controls="inbox-list">
+            <span id="inbox-toggle-label">展开</span>
+            <svg class="inbox-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+        </div>
+        <div id="inbox-list" class="inbox-list" hidden></div>
+          </section>
+
+          <section id="empty-onboarding" class="onboarding" aria-labelledby="onboarding-title" hidden></section>
+
+          <section id="board-section" class="board-section" aria-labelledby="board-title">
+            <div class="section-head board-head">
+              <div class="section-title-row">
+                <button id="sidebar-reopen-btn" class="btn btn--sm btn--ghost sidebar-reopen" type="button" data-action="toggle-initiative-sidebar" aria-controls="initiative-sidebar" aria-expanded="true" title="展开需求单侧边栏">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7h14M5 12h14M5 17h14"/></svg>
+                  <span>需求单</span>
+                </button>
+                <h2 id="board-title" class="section-title">WBS 看板</h2>
+                <span id="board-filter-label" class="filter-label"></span>
+              </div>
+              <div class="board-head-actions">
+                <span id="view-auto-hint" class="view-auto-hint" role="status" aria-live="polite" hidden></span>
+                <div id="view-switch" class="segmented view-switch" role="group" aria-label="工作区视图">
+                  <button type="button" class="segmented-btn" data-action="set-workspace-view" data-view="board" aria-pressed="true" aria-controls="board-scroll">看板</button>
+                  <button type="button" class="segmented-btn" data-action="set-workspace-view" data-view="list" aria-pressed="false" aria-controls="list-view">列表</button>
+                </div>
+                <span id="board-meta" class="board-meta"></span>
+              </div>
+            </div>
+            <!-- 「进行中」为 0 但还有已结束需求单时的轻量空态：引导新建，或一键切到已结束。 -->
+            <div id="scope-empty" class="scope-empty" hidden>
+              <div class="scope-empty-copy">
+                <p class="scope-empty-title">没有进行中的需求单</p>
+                <p id="scope-empty-note" class="scope-empty-note"></p>
+              </div>
+              <div class="scope-empty-actions">
+                <button type="button" class="btn btn--sm btn--primary" data-action="new-initiative">新建需求单</button>
+                <button id="scope-empty-closed" type="button" class="btn btn--sm" data-action="set-initiative-scope" data-scope="closed">查看已结束</button>
+              </div>
+            </div>
+            <div id="board-scroll" class="board-scroll">
+              <div id="board" class="board"></div>
+            </div>
+            <div id="list-view" class="list-view" hidden></div>
+          </section>
+        </main>
+
+        <footer class="app-footer">
+          <span>Agent Hub · 本机看板</span>
+          <span id="footer-meta">等待数据</span>
+        </footer>
+      </div>
+    </div>
+  </div>
+
+  <div id="toasts" class="toast-region" role="status" aria-live="polite" aria-atomic="false"></div>
+  <dialog id="detail-drawer" class="drawer" aria-labelledby="drawer-title"></dialog>
+  <dialog id="modal" class="modal" aria-labelledby="modal-title"></dialog>
+  <dialog id="harness-dialog" class="modal modal--harness" aria-labelledby="harness-title"></dialog>
+  <dialog id="help-dialog" class="modal help-dialog" aria-labelledby="help-title">
+    <div class="help-panel">
+      <header class="modal-head">
+        <div class="modal-head-copy">
+          <h2 id="help-title">快捷键与术语速查</h2>
+          <p class="modal-sub">按 <kbd>?</kbd> 可随时打开或关闭本页，按 <kbd>Esc</kbd> 关闭。</p>
+        </div>
+        <button type="button" class="icon-btn" data-action="close-help" aria-label="关闭速查" title="关闭（Esc）">×</button>
+      </header>
+      <div class="modal-body help-body">
+        <section class="help-section" aria-labelledby="help-keys">
+          <h3 id="help-keys">快捷键</h3>
+          <dl class="help-list">
+            <div><dt><kbd>?</kbd></dt><dd>打开或关闭术语与快捷键速查</dd></div>
+            <div><dt><kbd>J</kbd> / <kbd>K</kbd></dt><dd>切换到下一张 / 上一张待裁决单（自动展开收件箱）</dd></div>
+            <div><dt><kbd>Enter</kbd></dt><dd>聚焦当前待裁决单的推荐操作；没有推荐时聚焦第一个操作</dd></div>
+            <div><dt><kbd>Esc</kbd></dt><dd>关闭最上层的弹窗、详情抽屉或速查面板</dd></div>
+          </dl>
+        </section>
+        <section class="help-section" aria-labelledby="help-terms">
+          <h3 id="help-terms">术语</h3>
+          <dl class="help-list">
+            <div><dt>主人</dt><dd>定蓝图、批红线、做验收的人；只有主人能批复裁决单</dd></div>
+            <div><dt>审阅席</dt><dd>架构与审阅：拆 WBS、锁蓝图、审阅交工单</dd></div>
+            <div><dt>交付席</dt><dd>编码与交付：在独立 worktree 实现、自检、提交并过机械门禁</dd></div>
+            <div><dt>五类红线</dt><dd>返工熔断 REWORK_BREAKER · 蓝图越界 BLUEPRINT_BOUNDARY · 合入冲突 MERGE_CONFLICT · 执行异常 EXECUTION_ANOMALY · 高风险红线 HIGH_RISK</dd></div>
+            <div><dt>Token 水位</dt><dd>0–74% 正常（翠绿）· 75–94% 临近轮转（琥珀）· 95–99% 即将轮转（橙红）· ≥100% 显示轮转徽标</dd></div>
+          </dl>
+        </section>
+        <section class="help-section" aria-labelledby="help-statuses">
+          <h3 id="help-statuses">11 个工作包状态</h3>
+          <div class="help-statuses">
+            <span class="status-pill status-pill--draft">草稿</span>
+            <span class="status-pill status-pill--blocked_by_dep">等待依赖</span>
+            <span class="status-pill status-pill--ready_for_dev">待开发</span>
+            <span class="status-pill status-pill--in_dev">开发中</span>
+            <span class="status-pill status-pill--gate_checking">门禁检查中</span>
+            <span class="status-pill status-pill--in_review">待审阅</span>
+            <span class="status-pill status-pill--merging">合入中</span>
+            <span class="status-pill status-pill--done">已完成</span>
+            <span class="status-pill status-pill--blocked_on_human">待裁决</span>
+            <span class="status-pill status-pill--paused">已暂停</span>
+            <span class="status-pill status-pill--cancelled">已取消</span>
+          </div>
+        </section>
+      </div>
+    </div>
+  </dialog>
+</body>
+</html>

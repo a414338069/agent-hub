@@ -1,0 +1,4486 @@
+/* Agent Hub 看板 — 原生 ES2020，零构建步骤、零外部依赖。 */
+(() => {
+  'use strict';
+
+  /* ------------------------------------------------------------------ */
+  /* 常量                                                                */
+  /* ------------------------------------------------------------------ */
+
+  const TOKEN_THRESHOLD = 400000;
+  const ROUND_THRESHOLD = 3;
+
+  const STATUS = {
+    DRAFT: '草稿',
+    BLOCKED_BY_DEP: '等待依赖',
+    READY_FOR_DEV: '待开发',
+    IN_DEV: '开发中',
+    GATE_CHECKING: '门禁检查中',
+    IN_REVIEW: '待审阅',
+    MERGING: '合入中',
+    DONE: '已完成',
+    BLOCKED_ON_HUMAN: '待裁决',
+    PAUSED: '已暂停',
+    CANCELLED: '已取消',
+  };
+
+  const INITIATIVE_STATUS = {
+    ACTIVE: '进行中',
+    PAUSED: '已急停',
+    COMPLETED: '已收口',
+    CANCELLED: '已取消',
+  };
+
+  const SESSION_STATUS = {
+    ACTIVE: '活跃',
+    ROTATED: '已轮转',
+    FAILED: '失败',
+    CANCELLED: '已取消',
+  };
+
+  const SEAT_LABELS = { architect: '审阅席', lead: '交付席' };
+  const ACTOR_LABELS = { owner: '主人', architect: '审阅席', lead: '交付席', system: '系统' };
+
+  const DECISION_KINDS = {
+    REWORK_BREAKER: { label: '返工 / 门禁熔断', short: '返工熔断' },
+    BLUEPRINT_BOUNDARY: { label: '蓝图越界', short: '蓝图越界' },
+    MERGE_CONFLICT: { label: '合入冲突', short: '合入冲突' },
+    EXECUTION_ANOMALY: { label: '执行异常', short: '执行异常' },
+    HIGH_RISK: { label: '高风险红线', short: '高风险红线' },
+  };
+
+  const DECISION_ACTIONS = {
+    REWORK_BREAKER: ['ACCEPT_ADVICE', 'DIRECTIVE', 'RESET_RETRIES_AND_CONTINUE', 'CANCEL_WORK_PACKAGE'],
+    BLUEPRINT_BOUNDARY: ['ACCEPT_ADVICE', 'DIRECTIVE', 'UPDATE_BLUEPRINT', 'CANCEL_WORK_PACKAGE'],
+    MERGE_CONFLICT: ['ACCEPT_ADVICE', 'DIRECTIVE', 'RESET_RETRIES_AND_CONTINUE', 'CANCEL_WORK_PACKAGE'],
+    EXECUTION_ANOMALY: ['ACCEPT_ADVICE', 'DIRECTIVE', 'RESET_RETRIES_AND_CONTINUE', 'CANCEL_WORK_PACKAGE'],
+    HIGH_RISK: ['APPROVE_HIGH_RISK', 'CANCEL_WORK_PACKAGE'],
+  };
+
+  const ACTION_LABELS = {
+    ACCEPT_ADVICE: '采纳建议',
+    DIRECTIVE: '指令批示',
+    RESET_RETRIES_AND_CONTINUE: '重置计数继续',
+    UPDATE_BLUEPRINT: '在线编辑新蓝图',
+    APPROVE_HIGH_RISK: '放行高风险',
+    CANCEL_WORK_PACKAGE: '取消工作包',
+  };
+
+  const COLUMNS = [
+    { key: 'todo', title: '待开发', statuses: ['DRAFT', 'BLOCKED_BY_DEP', 'READY_FOR_DEV'] },
+    { key: 'dev', title: '开发中', statuses: ['IN_DEV', 'GATE_CHECKING'] },
+    { key: 'review', title: '待审阅', statuses: ['IN_REVIEW', 'MERGING'] },
+    { key: 'human', title: '待裁决', statuses: ['BLOCKED_ON_HUMAN', 'PAUSED'] },
+    { key: 'done', title: '已完成', statuses: ['DONE', 'CANCELLED'] },
+  ];
+
+  const DRAWER_TABS = [
+    { key: 'overview', label: '概况' },
+    { key: 'blueprint', label: '蓝图' },
+    { key: 'timeline', label: '时间轴' },
+    { key: 'sessions', label: '会话链' },
+    { key: 'handoffs', label: '接力单' },
+  ];
+  const DRAWER_TAB_KEYS = new Set(DRAWER_TABS.map((tab) => tab.key));
+
+  // 这些 SSE 事件只改工作包（以及关联的会话 / OPEN 裁决单），可用按 id 的增量 patch 收敛；
+  // 其余结构性事件（新建、蓝图、批量暂停）回退一次全量快照。
+  const PATCHABLE_EVENT_TYPES = new Set([
+    'work_package_state_changed',
+    'work_package_claimed',
+    'submission_received',
+    'gate_failed',
+    'gate_passed',
+    'review_rejected',
+    'review_approved',
+    'merge_conflict',
+    'merge_succeeded',
+    'handoff_saved',
+    'decision_created',
+    'decision_resolved',
+    'session_registered',
+    'session_rotated',
+    'work_package_paused',
+    'work_package_resumed',
+  ]);
+  const DECISION_EVENT_TYPES = new Set(['decision_created', 'decision_resolved']);
+  const DEEPLINK_STORAGE_KEY = 'agent-hub-deeplink';
+  const DEEPLINK_CHANNEL_NAME = 'agent-hub-deeplink';
+  const KPI_STORAGE_KEY = 'agent-hub-kpi-collapsed';
+  const ONBOARDING_PROMPT = '请以审阅席身份读取 hub-architect 技能：先向我确认目标、目标仓库、基准分支与验收标准，再创建需求单并写出蓝图（目标、架构约束、可检查的验收准则）；锁定蓝图后拆 WBS、建工作包并进入调度。每一步先给我确认清单。';
+
+  const EVENT_META = {
+    initiative_created: ['需求单已创建', 'neutral'],
+    blueprint_updated: ['蓝图已修订', 'info'],
+    blueprint_locked: ['蓝图已锁定', 'info'],
+    work_package_created: ['工作包已创建', 'neutral'],
+    work_package_state_changed: ['工作包状态变更', 'neutral'],
+    work_package_claimed: ['工作包已认领', 'info'],
+    submission_received: ['收到交工单', 'info'],
+    gate_failed: ['机械门禁失败', 'danger'],
+    gate_passed: ['机械门禁通过', 'ok'],
+    review_rejected: ['审阅打回', 'danger'],
+    review_approved: ['审阅通过', 'ok'],
+    merge_conflict: ['合入冲突', 'danger'],
+    merge_succeeded: ['合入成功', 'ok'],
+    handoff_saved: ['已保存接力单', 'warn'],
+    decision_created: ['裁决单已创建', 'warn'],
+    decision_resolved: ['人工批示', 'accent'],
+    session_registered: ['会话已登记', 'neutral'],
+    session_rotated: ['会话已轮转', 'info'],
+    work_package_paused: ['工作包已急停', 'warn'],
+    work_package_resumed: ['工作包已恢复', 'info'],
+    initiative_paused: ['需求单已急停', 'warn'],
+    initiative_resumed: ['需求单已恢复', 'info'],
+    initiative_completed: ['需求单已收口', 'ok'],
+    initiative_cancelled: ['需求单已取消', 'danger'],
+  };
+
+  const PAYLOAD_LABELS = {
+    summary: '摘要',
+    description: '描述',
+    title: '标题',
+    code: '编码',
+    kind: '红线类型',
+    status: '状态',
+    action: '批复动作',
+    decision_id: '裁决单 ID',
+    decision_code: '裁决单编码',
+    review_round: '推进轮',
+    next_round: '下一轮推进轮',
+    max_review_rounds: '审阅轮上限',
+    failures: '连续失败',
+    max_gate_retries: '门禁重试上限',
+    conflict_retries: '冲突重试',
+    max_conflict_retries: '冲突重试上限',
+    detail: '详情',
+    comment: '批示 / 意见',
+    held_for_high_risk: '高风险待放行',
+    version: '平台版本 / 版本号',
+    via_decision: '经由裁决单',
+    seq: '序号',
+    harness: '执行端',
+    seat: '席位',
+    token_used: 'Token 用量',
+    reason: '原因',
+    handoff_id: '接力单 ID',
+    handoff_version: '接力单版本',
+    source_session_id: '来源会话',
+    active_slots: '占用槽位',
+    max_concurrency: '并发上限',
+    depends_on: '前置依赖',
+    verify_cmd: '验收命令',
+    is_high_risk: '高风险',
+    blueprints: '蓝图',
+  };
+
+  const REASON_LABELS = {
+    blueprint_locked: '蓝图锁定后进入调度',
+    initiative_cancelled: '需求单已取消',
+    explicit_rotation: '手动轮转',
+    handoff_saved: '保存接力单后轮转',
+    schedule_retry: '退回重试',
+    gate_passed: '门禁通过',
+    review_approved: '审阅通过',
+    conflict_retry: '冲突后重试',
+  };
+
+  const ACTIVE_DELIVERY = new Set(['IN_DEV', 'GATE_CHECKING', 'IN_REVIEW', 'MERGING']);
+
+  // 需求单范围（WP-UX-02）：进行中 = ACTIVE + PAUSED，已结束 = COMPLETED + CANCELLED；未知状态只出现在「全部」。
+  const ACTIVE_INITIATIVE_STATUSES = new Set(['ACTIVE', 'PAUSED']);
+  const CLOSED_INITIATIVE_STATUSES = new Set(['COMPLETED', 'CANCELLED']);
+  const INITIATIVE_SCOPES = [
+    { key: 'active', label: '进行中' },
+    { key: 'closed', label: '已结束' },
+    { key: 'all', label: '全部' },
+  ];
+  const INITIATIVE_ORDER = ['ACTIVE', 'PAUSED', 'COMPLETED', 'CANCELLED'];
+  const VIEW_MODES = [
+    { key: 'board', label: '看板' },
+    { key: 'list', label: '列表' },
+  ];
+  const COMPLETED_PREVIEW_LIMIT = 5;
+  const COLLAPSED_COLUMN_WIDTH = '46px';
+  const SIDEBAR_COLLAPSED_KEY = 'agent-hub-sidebar-collapsed';
+  // 回到窗口时的兜底刷新最小间隔：SSE 漏事件或休眠后徽标可能过期，但不连刷。
+  const FOCUS_REFRESH_MIN_INTERVAL = 10000;
+
+  const ICONS = {
+    close: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>',
+    copy: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a1 1 0 0 1 1-1h9"/></svg>',
+    chevronDown: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>',
+    warning: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.8 20h18.4L12 3Z"/><path d="M12 9v5"/><circle cx="12" cy="17" r=".8" fill="currentColor" stroke="none"/></svg>',
+    check: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12 4.5 4.5L19 6.5"/></svg>',
+    play: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7L8 5Z"/></svg>',
+    pause: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 5h3.5v14H7zM13.5 5H17v14h-3.5z"/></svg>',
+    edit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h4l10.5-10.5a2.1 2.1 0 0 0-3-3L5 17v3Z"/><path d="m14 7 3 3"/></svg>',
+    lock: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>',
+    sun: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M4.6 4.6 6 6M18 18l1.4 1.4M2.5 12h2M19.5 12h2M4.6 19.4 6 18M18 6l1.4-1.4"/></svg>',
+    moon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 14.2A8.5 8.5 0 0 1 9.8 3.5a8.5 8.5 0 1 0 10.7 10.7Z"/></svg>',
+  };
+
+  const state = {
+    status: null,
+    initiatives: [],
+    packages: [],
+    decisions: [],
+    filter: null,
+    initiativeScope: 'active',
+    initiativeSearch: '',
+    sidebarCollapsed: false,
+    sidebarMobileOpen: false,
+    viewMode: 'board',
+    viewAutoHint: '',
+    groupExpanded: {},
+    completedExpanded: false,
+    collapsedColumns: new Set(),
+    selectedPackageId: null,
+    detail: null,
+    booted: false,
+    lastLoadedAt: 0,
+    inboxExpanded: false,
+    activeDecisionId: null,
+    detailTab: 'overview',
+    kpiCollapsed: false,
+    pendingDeepLink: null,
+  };
+
+  const onboarding = {
+    loading: false,
+    loaded: false,
+    error: null,
+    status: null,
+  };
+
+  let refreshSeq = 0;
+  let detailSeq = 0;
+  let modalSeq = 0;
+  let eventRefreshTimer = null;
+  let pendingSseEvents = [];
+  let pendingSseFull = false;
+  let lastPanelLink = { path: '', at: 0 };
+  let deepLinkChannel = null;
+  let lastAutoRefreshAt = 0;
+
+  const sse = {
+    initialized: false,
+    openedOnce: false,
+    cursor: 0,
+    source: null,
+    timer: null,
+    attempt: 0,
+    kind: 'connecting',
+  };
+
+  /* ------------------------------------------------------------------ */
+  /* 基础工具                                                            */
+  /* ------------------------------------------------------------------ */
+
+  const $ = (selector, root = document) => root.querySelector(selector);
+
+  function esc(value) {
+    return String(value ?? '').replace(/[&<>"']/g, (ch) => {
+      switch (ch) {
+        case '&':
+          return '&amp;';
+        case '<':
+          return '&lt;';
+        case '>':
+          return '&gt;';
+        case '"':
+          return '&quot;';
+        default:
+          return '&#39;';
+      }
+    });
+  }
+
+  function hasText(value) {
+    return typeof value === 'string' && value.trim() !== '';
+  }
+
+  const numberFormat = new Intl.NumberFormat('zh-CN');
+
+  function formatNumber(value) {
+    const number = Number(value);
+    return Number.isFinite(number) ? numberFormat.format(number) : '0';
+  }
+
+  function pad2(value) {
+    return String(value).padStart(2, '0');
+  }
+
+  function formatTime(value, compact = false) {
+    const millis = Number(value);
+    if (!Number.isFinite(millis) || millis <= 0) return '—';
+    const date = new Date(millis);
+    if (Number.isNaN(date.getTime())) return '—';
+    const datePart = `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+    const timePart = `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+    return compact ? `${datePart.slice(5)} ${timePart}` : `${datePart} ${timePart}:${pad2(date.getSeconds())}`;
+  }
+
+  function formatClock(value) {
+    const date = new Date(Number(value));
+    if (Number.isNaN(date.getTime())) return '—';
+    return `${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`;
+  }
+
+  function compactTimeParts(value) {
+    const text = formatTime(value, true);
+    if (!text || text === '—') return { date: '—', time: '' };
+    const [date, time = ''] = text.split(' ');
+    return { date, time };
+  }
+
+  function isMobileSidebar() {
+    return typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 959px)').matches;
+  }
+
+  function isoTime(value) {
+    const date = new Date(Number(value));
+    return Number.isNaN(date.getTime()) ? '' : date.toISOString();
+  }
+
+  function shortenMiddle(value, max = 28) {
+    const text = String(value ?? '');
+    if (text.length <= max) return text;
+    const left = Math.ceil((max - 1) / 2);
+    const right = Math.floor((max - 1) / 2);
+    return `${text.slice(0, left)}…${text.slice(-right)}`;
+  }
+
+  function errorMessage(error) {
+    if (!error) return '未知错误';
+    if (typeof error === 'string') return error;
+    return error.message || String(error);
+  }
+
+  function findInitiative(id) {
+    return state.initiatives.find((item) => item.id === id) || null;
+  }
+
+  function findPackage(id) {
+    return state.packages.find((item) => item.id === id) || null;
+  }
+
+  function findDecision(id) {
+    return state.decisions.find((item) => item.id === id) || null;
+  }
+
+  function initiativeCode(id) {
+    const initiative = findInitiative(id);
+    return initiative ? initiative.code : `#${id}`;
+  }
+
+  function initiativeStatusLabel(status) {
+    return INITIATIVE_STATUS[status] || status || '未知';
+  }
+
+  function seatLabel(seat) {
+    return SEAT_LABELS[seat] || seat || '席位';
+  }
+
+  function actorLabel(actor) {
+    return ACTOR_LABELS[actor] || actor || '未知来源';
+  }
+
+  function statusPill(status) {
+    return `<span class="status-pill status-pill--${esc(String(status).toLowerCase())}" title="${esc(status)}">${esc(STATUS[status] || status)}</span>`;
+  }
+
+  function tokenPill(value) {
+    const text = String(value ?? '');
+    if (Object.prototype.hasOwnProperty.call(STATUS, text)) return statusPill(text);
+    if (Object.prototype.hasOwnProperty.call(INITIATIVE_STATUS, text)) {
+      const tone = { ACTIVE: 'badge--ok', PAUSED: 'badge--warn', COMPLETED: 'badge--info', CANCELLED: '' }[text] || '';
+      return `<span class="badge ${tone}">${esc(INITIATIVE_STATUS[text])} <span class="mono">${esc(text)}</span></span>`;
+    }
+    if (Object.prototype.hasOwnProperty.call(SESSION_STATUS, text)) {
+      return `<span class="status-pill status-pill--session-${esc(text.toLowerCase())}">${esc(SESSION_STATUS[text])} <span class="mono">${esc(text)}</span></span>`;
+    }
+    if (text === 'OPEN') return '<span class="badge badge--warn">待裁决 <span class="mono">OPEN</span></span>';
+    if (text === 'RESOLVED') return '<span class="badge badge--ok">已批复 <span class="mono">RESOLVED</span></span>';
+    return `<span class="chip">${esc(text)}</span>`;
+  }
+
+  // Token 水位三段预警：75% 琥珀 / 95% 橙红 / 100% 轮转徽标。
+  function tokenLevel(used) {
+    const ratio = TOKEN_THRESHOLD > 0 ? Math.max(0, Number(used) || 0) / TOKEN_THRESHOLD : 0;
+    if (ratio >= 1) return 'rotate';
+    if (ratio >= 0.95) return 'critical';
+    if (ratio >= 0.75) return 'warn';
+    return 'normal';
+  }
+
+  const TOKEN_LEVEL_LABELS = {
+    warn: '临近轮转',
+    critical: '即将轮转',
+    rotate: '应轮转',
+  };
+
+  function activeDelivery(status) {
+    return ACTIVE_DELIVERY.has(status);
+  }
+
+  // 与后端 Hub::occupies_delivery_slot 同一口径：在途、待裁决/暂停但阻塞前仍占槽。
+  function occupiesDeliverySlot(pkg) {
+    if (activeDelivery(pkg.status)) return true;
+    if (pkg.status === 'BLOCKED_ON_HUMAN') return activeDelivery(pkg.blocked_from);
+    if (pkg.status === 'PAUSED') {
+      if (activeDelivery(pkg.paused_from)) return true;
+      if (pkg.paused_from === 'BLOCKED_ON_HUMAN') return activeDelivery(pkg.blocked_from);
+    }
+    return false;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* API 与 SSE                                                          */
+  /* ------------------------------------------------------------------ */
+
+  async function api(path, options = {}) {
+    let response;
+    try {
+      response = await fetch(path, {
+        method: options.method || 'GET',
+        headers: options.body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+        body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+        cache: 'no-store',
+      });
+    } catch (error) {
+      throw new Error('无法连接 Agent Hub，请确认服务仍在运行。');
+    }
+    let text = '';
+    try {
+      text = await response.text();
+    } catch (error) {
+      throw new Error('读取响应失败，请重试。');
+    }
+    let data = null;
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch (error) {
+        data = null;
+      }
+    }
+    if (!response.ok) {
+      const detail = data && data.error && data.error.message ? data.error.message : `请求失败（HTTP ${response.status}）`;
+      const failure = new Error(detail);
+      failure.status = response.status;
+      failure.code = data && data.error ? data.error.code : '';
+      throw failure;
+    }
+    return data;
+  }
+
+  function setConnection(kind, label) {
+    sse.kind = kind;
+    const indicator = $('#sse-indicator');
+    const text = $('#sse-label');
+    if (indicator) indicator.className = `connection connection--${kind}`;
+    if (text) text.textContent = label;
+  }
+
+  function connectSse() {
+    if (sse.source) return;
+    if (typeof EventSource === 'undefined') {
+      setConnection('offline', '不支持 SSE');
+      return;
+    }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      scheduleReconnect();
+      return;
+    }
+    setConnection(sse.attempt > 0 ? 'reconnecting' : 'connecting', sse.attempt > 0 ? '重连中' : '连接中');
+    const query = sse.cursor > 0 ? `&after_id=${encodeURIComponent(String(sse.cursor))}` : '';
+    let source;
+    try {
+      source = new EventSource(`/api/events?client=dashboard${query}`);
+    } catch (error) {
+      scheduleReconnect();
+      return;
+    }
+    sse.source = source;
+
+    source.onopen = () => {
+      if (sse.source !== source) return;
+      const wasReconnect = sse.openedOnce || sse.attempt > 0;
+      sse.openedOnce = true;
+      sse.attempt = 0;
+      setConnection('live', '实时已连接');
+      if (wasReconnect) {
+        // 断线重连后以全量快照对账，随后以事件流增量保持最新。
+        refreshAll();
+      }
+    };
+
+    source.onmessage = (message) => {
+      if (sse.source !== source) return;
+      let event;
+      try {
+        event = JSON.parse(message.data);
+      } catch (error) {
+        return;
+      }
+      const id = Number(event && event.id);
+      if (Number.isFinite(id)) {
+        if (id <= sse.cursor) return;
+        // 事件 ID 不连续 = 中间丢过事件，下一拍回退全量快照，不能带着空洞增量 patch。
+        if (sse.cursor > 0 && id > sse.cursor + 1) pendingSseFull = true;
+        sse.cursor = id;
+      }
+      pendingSseEvents.push(event);
+      renderFooter();
+      scheduleEventRefresh();
+    };
+
+    // 纯内存瞬时事件：没有 id、不进游标；只把订阅快照原地合入 state.status 并立刻刷新桥接徽标，零额外请求。
+    source.addEventListener('subscribers_changed', (message) => {
+      if (sse.source !== source) return;
+      applySubscribersSnapshot(message && message.data);
+    });
+
+    source.onerror = () => {
+      if (sse.source !== source) return;
+      try {
+        source.close();
+      } catch (error) {
+        /* ignore */
+      }
+      sse.source = null;
+      scheduleReconnect();
+    };
+  }
+
+  function applySubscribersSnapshot(raw) {
+    let payload = null;
+    try {
+      payload = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    } catch (error) {
+      return;
+    }
+    const byClient = payload && typeof payload === 'object' ? payload.sse_subscribers_by_client : null;
+    if (!byClient || typeof byClient !== 'object' || Array.isArray(byClient)) return;
+    if (!state.status || typeof state.status !== 'object') return;
+    // 原地合入：保留 state.status 的其余字段与对象引用，徽标判断只依赖这两个字段。
+    const total = Number(payload.sse_subscribers);
+    if (Number.isFinite(total)) state.status.sse_subscribers = total;
+    state.status.sse_subscribers_by_client = byClient;
+    renderBridgeBadge();
+  }
+
+  function scheduleReconnect() {
+    if (sse.source) return;
+    if (sse.timer) clearTimeout(sse.timer);
+    const bases = [1000, 2000, 4000, 8000, 15000];
+    const base = bases[Math.min(sse.attempt, bases.length - 1)];
+    sse.attempt = Math.min(sse.attempt + 1, 30);
+    const delay = base + Math.floor(Math.random() * 250);
+    const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
+    if (offline) {
+      setConnection('offline', '网络离线 · 等待恢复');
+    } else {
+      setConnection('reconnecting', `重连中 · ${Math.max(1, Math.round(delay / 1000))}s`);
+    }
+    sse.timer = setTimeout(() => {
+      sse.timer = null;
+      connectSse();
+    }, delay);
+  }
+
+  function scheduleEventRefresh() {
+    if (eventRefreshTimer !== null) clearTimeout(eventRefreshTimer);
+    eventRefreshTimer = setTimeout(() => {
+      eventRefreshTimer = null;
+      flushSseEvents();
+    }, 250);
+  }
+
+  async function flushSseEvents() {
+    const events = pendingSseEvents.splice(0);
+    const full = pendingSseFull;
+    pendingSseFull = false;
+    if (!state.booted) return;
+    if (full) {
+      await refreshAll();
+      return;
+    }
+    if (!events.length) return;
+    try {
+      await applyEventPatch(events);
+    } catch (error) {
+      await refreshAll();
+    }
+  }
+
+  async function applyEventPatch(events) {
+    const patchable = events.every((event) => event
+      && PATCHABLE_EVENT_TYPES.has(event.event_type)
+      && Number.isInteger(Number(event.work_package_id))
+      && Number(event.work_package_id) > 0);
+    if (!patchable) {
+      await refreshAll();
+      return;
+    }
+    const seq = ++refreshSeq;
+    const types = new Set(events.map((event) => event.event_type));
+    const packageIds = [...new Set(events.map((event) => Number(event.work_package_id)))];
+    const wantsDecisions = [...types].some((type) => DECISION_EVENT_TYPES.has(type));
+    const requests = [api('/api/status')];
+    for (const id of packageIds) requests.push(api(`/api/work-packages/${id}`));
+    if (wantsDecisions) requests.push(api('/api/decisions?status=OPEN'));
+    const results = await Promise.all(requests);
+    if (seq !== refreshSeq) return;
+
+    state.status = results[0];
+    for (let index = 0; index < packageIds.length; index += 1) {
+      const fresh = results[index + 1];
+      const at = state.packages.findIndex((pkg) => pkg.id === packageIds[index]);
+      if (at >= 0) state.packages[at] = fresh;
+      else state.packages.push(fresh);
+    }
+    if (wantsDecisions) {
+      const latest = results[results.length - 1];
+      state.decisions = Array.isArray(latest) ? latest : [];
+      if (state.activeDecisionId !== null && !state.decisions.some((item) => item.id === state.activeDecisionId)) {
+        state.activeDecisionId = null;
+      }
+    }
+    state.lastLoadedAt = Date.now();
+    if (state.selectedPackageId !== null && !state.packages.some((item) => item.id === state.selectedPackageId)) {
+      closeDrawer();
+    }
+
+    renderStatus();
+    renderInitiatives();
+    renderBoard();
+    if (wantsDecisions) renderInbox();
+    renderDrawer();
+    renderFooter();
+    if (state.selectedPackageId !== null && (packageIds.includes(state.selectedPackageId) || types.has('session_registered') || types.has('session_rotated'))) {
+      refreshDetail(state.selectedPackageId);
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 数据刷新                                                            */
+  /* ------------------------------------------------------------------ */
+
+  function showBootLoading() {
+    $('#boot').hidden = false;
+    $('#boot-loading').hidden = false;
+    $('#boot-error').hidden = true;
+  }
+
+  function showBootError(error) {
+    $('#boot').hidden = false;
+    $('#boot-loading').hidden = true;
+    $('#boot-error').hidden = false;
+    $('#boot-error-text').textContent = errorMessage(error);
+  }
+
+  function showSyncError(error) {
+    const banner = $('#sync-banner');
+    if (!banner) return;
+    $('#sync-banner-text').textContent = `刷新失败：${errorMessage(error)}。正在显示上一次数据。`;
+    banner.hidden = false;
+  }
+
+  function clearSyncError() {
+    const banner = $('#sync-banner');
+    if (banner) banner.hidden = true;
+  }
+
+  function closeDrawer() {
+    const dialog = $('#detail-drawer');
+    const hadSelection = state.selectedPackageId !== null;
+    state.selectedPackageId = null;
+    state.detail = null;
+    state.detailTab = 'overview';
+    detailSeq += 1;
+    if (dialog) {
+      dialog.dataset.packageId = '';
+      if (dialog.open) dialog.close();
+    }
+    if (hadSelection) renderBoard();
+  }
+
+  async function refreshAll(options = {}) {
+    const seq = ++refreshSeq;
+    try {
+      const [status, initiatives, packages, decisions] = await Promise.all([
+        api('/api/status'),
+        api('/api/initiatives'),
+        api('/api/work-packages'),
+        api('/api/decisions?status=OPEN'),
+      ]);
+      if (seq !== refreshSeq) return false;
+
+      state.status = status;
+      state.initiatives = Array.isArray(initiatives) ? initiatives : [];
+      state.packages = Array.isArray(packages) ? packages : [];
+      state.decisions = Array.isArray(decisions) ? decisions : [];
+      state.lastLoadedAt = Date.now();
+
+      reconcileInitiativeSelection();
+      if (state.selectedPackageId !== null && !state.packages.some((item) => item.id === state.selectedPackageId)) {
+        closeDrawer();
+      }
+      if (state.activeDecisionId !== null && !state.decisions.some((item) => item.id === state.activeDecisionId)) {
+        state.activeDecisionId = null;
+      }
+
+      if (!state.booted) {
+        state.booted = true;
+        // 首屏快照刚到手就记为最近一次自动刷新：页面加载期紧跟而来的 focus 不再重复拉一轮。
+        lastAutoRefreshAt = Date.now();
+        $('#boot').hidden = true;
+        $('#app').hidden = false;
+      }
+      if (options.bootstrap && !sse.initialized) {
+        sse.initialized = true;
+        const latest = Number(status && status.latest_event_id);
+        sse.cursor = Number.isFinite(latest) && latest > 0 ? latest : 0;
+        connectSse();
+      }
+      clearSyncError();
+      renderAll();
+      if (state.selectedPackageId !== null) refreshDetail(state.selectedPackageId);
+      consumePendingDeepLink();
+      return true;
+    } catch (error) {
+      if (seq !== refreshSeq) return false;
+      if (!state.booted) {
+        showBootError(error);
+      } else {
+        showSyncError(error);
+        if (options.manual) toast(`刷新失败：${errorMessage(error)}`, 'error');
+      }
+      return false;
+    } finally {
+      if (options.manual) {
+        const button = $('#refresh-btn');
+        if (button) button.removeAttribute('aria-busy');
+      }
+    }
+  }
+
+  async function refreshDetail(packageId) {
+    const seq = ++detailSeq;
+    try {
+      const [timeline, sessionsResponse, handoffs] = await Promise.all([
+        api(`/api/work-packages/${packageId}/timeline`),
+        api(`/api/work-packages/${packageId}/sessions`),
+        api(`/api/work-packages/${packageId}/handoffs`),
+      ]);
+      if (seq !== detailSeq || state.selectedPackageId !== packageId) return;
+      state.detail = {
+        packageId,
+        timeline: Array.isArray(timeline) ? timeline : [],
+        sessions: sessionsResponse && Array.isArray(sessionsResponse.sessions) ? sessionsResponse.sessions : [],
+        shouldRotate: Boolean(sessionsResponse && sessionsResponse.should_rotate),
+        handoffs: Array.isArray(handoffs) ? handoffs : [],
+        error: null,
+      };
+      renderDrawer();
+    } catch (error) {
+      if (seq !== detailSeq || state.selectedPackageId !== packageId) return;
+      if (state.detail && state.detail.packageId === packageId && Array.isArray(state.detail.timeline)) {
+        state.detail = { ...state.detail, error: errorMessage(error) };
+      } else {
+        state.detail = { packageId, error: errorMessage(error) };
+      }
+      renderDrawer();
+    }
+  }
+
+  async function retryBoot() {
+    if (!sse.initialized) {
+      await loadInitial();
+      return;
+    }
+    showBootLoading();
+    await refreshAll();
+  }
+
+  async function loadInitial() {
+    showBootLoading();
+    // 首屏只发一次 /api/status：refreshAll 的快照里已经带回 latest_event_id，SSE 随后连接。
+    await refreshAll({ bootstrap: true });
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 渲染：全局状态与需求单                                              */
+  /* ------------------------------------------------------------------ */
+
+  function renderFooter() {
+    const meta = $('#footer-meta');
+    if (!meta) return;
+    const stamp = state.lastLoadedAt ? ` · 上次刷新 ${formatClock(state.lastLoadedAt)}` : '';
+    meta.textContent = `事件游标 #${sse.cursor}${stamp}`;
+  }
+
+  function renderStatus() {
+    const summary = state.status || {};
+    const paused = Boolean(summary.globally_paused);
+
+    const banner = $('#global-banner');
+    if (banner) banner.hidden = !paused;
+
+    const tile = $('#global-control-tile');
+    if (tile) tile.classList.toggle('is-paused', paused);
+    const stateText = $('#global-state-text');
+    if (stateText) stateText.textContent = paused ? '全局已急停' : '运行中';
+    const stateNote = $('#global-state-note');
+    if (stateNote) stateNote.textContent = paused ? '自动流转冻结中' : '自动流转开启';
+    const controlButton = $('#global-control-btn');
+    if (controlButton) {
+      controlButton.dataset.action = paused ? 'global-resume' : 'global-pause';
+      controlButton.className = `btn control-btn ${paused ? 'btn--primary' : 'btn--danger'}`;
+      controlButton.innerHTML = paused
+        ? `${ICONS.play}<span>恢复运行</span><span class="keycap">RESUME</span>`
+        : `${ICONS.pause}<span>全局急停</span><span class="keycap">PAUSE</span>`;
+    }
+
+    const initiativeCounts = summary.initiatives || {};
+    $('#stat-initiatives-value').textContent = formatNumber(initiativeCounts.active || 0);
+    const countParts = [`共 ${formatNumber(initiativeCounts.total || 0)} 个`];
+    if (initiativeCounts.paused) countParts.push(`暂停 ${formatNumber(initiativeCounts.paused)}`);
+    if (initiativeCounts.completed) countParts.push(`已收口 ${formatNumber(initiativeCounts.completed)}`);
+    if (initiativeCounts.cancelled) countParts.push(`已取消 ${formatNumber(initiativeCounts.cancelled)}`);
+    $('#stat-initiatives-note').textContent = initiativeCounts.total ? countParts.join(' · ') : '暂无需求单';
+
+    const decisionCounts = summary.decisions || {};
+    $('#stat-decisions-value').textContent = formatNumber(decisionCounts.open || 0);
+    $('#stat-decisions-note').textContent = decisionCounts.resolved
+      ? `等待主人批复的 OPEN 裁决单 · 已批复 ${formatNumber(decisionCounts.resolved)}`
+      : '等待主人批复的 OPEN 裁决单';
+
+    const openInitiatives = state.initiatives.filter((item) => item.status === 'ACTIVE' || item.status === 'PAUSED');
+    const openIds = new Set(openInitiatives.map((item) => item.id));
+    const capacity = openInitiatives.reduce((sum, item) => sum + (Number(item.max_concurrency) || 0), 0);
+    const occupied = state.packages.filter((item) => openIds.has(item.initiative_id) && occupiesDeliverySlot(item)).length;
+    $('#stat-occupancy-value').textContent = formatNumber(occupied);
+    $('#stat-occupancy-total').textContent = formatNumber(capacity);
+    const meter = $('#stat-occupancy-meter');
+    if (meter) {
+      meter.setAttribute('aria-valuemax', String(Math.max(capacity, 0)));
+      meter.setAttribute('aria-valuenow', String(Math.min(occupied, Math.max(capacity, 0))));
+      meter.classList.toggle('is-saturated', capacity > 0 && occupied >= capacity);
+      const fill = meter.querySelector('span');
+      if (fill) fill.style.width = `${capacity > 0 ? Math.min(100, (occupied / capacity) * 100) : 0}%`;
+    }
+    $('#stat-occupancy-note').textContent = `未结需求单并发上限合计 ${formatNumber(capacity)}`;
+    renderBridgeBadge();
+  }
+
+  function bridgeBadgeKind(summary) {
+    if (!summary || typeof summary !== 'object') return 'unknown';
+    const byClient = summary.sse_subscribers_by_client;
+    if (!byClient || typeof byClient !== 'object'
+      || !Object.prototype.hasOwnProperty.call(byClient, 'dsh_bridge')) {
+      return 'unknown';
+    }
+    const raw = byClient.dsh_bridge;
+    if (raw === null || raw === undefined || raw === '') return 'unknown';
+    const count = Number(raw);
+    if (!Number.isFinite(count)) return 'unknown';
+    return count > 0 ? 'online' : 'offline';
+  }
+
+  function renderBridgeBadge() {
+    const badge = $('#bridge-badge');
+    if (!badge) return;
+    const kind = bridgeBadgeKind(state.status);
+    const label = $('#bridge-badge-label');
+    const text = kind === 'online' ? 'DSH 桥接在线' : kind === 'offline' ? 'DSH 桥接离线' : 'DSH 桥接未知';
+    badge.className = `bridge-badge bridge-badge--${kind}`;
+    if (label) label.textContent = text;
+    updateHarnessBridgeBadge();
+    if (kind === 'unknown') {
+      badge.title = '桥接状态未知：当前服务端未返回按客户端统计（sse_subscribers_by_client）';
+      return;
+    }
+    const count = Number(state.status.sse_subscribers_by_client.dsh_bridge);
+    badge.title = `DSH 桥接${kind === 'online' ? '在线' : '离线'} · 桥接事件流连接 ${formatNumber(count)} 个`;
+  }
+
+  /* 需求单范围：进行中 = ACTIVE + PAUSED，已结束 = COMPLETED + CANCELLED。 */
+  function scopeOfInitiative(initiative) {
+    if (ACTIVE_INITIATIVE_STATUSES.has(initiative.status)) return 'active';
+    if (CLOSED_INITIATIVE_STATUSES.has(initiative.status)) return 'closed';
+    return 'all';
+  }
+
+  function scopeLabel() {
+    const scope = INITIATIVE_SCOPES.find((item) => item.key === state.initiativeScope);
+    return scope ? scope.label : '全部';
+  }
+
+  function inScopeInitiatives() {
+    if (state.initiativeScope === 'all') return state.initiatives.slice();
+    return state.initiatives.filter((item) => scopeOfInitiative(item) === state.initiativeScope);
+  }
+
+  function initiativeScopeCounts() {
+    const counts = {};
+    for (const scope of INITIATIVE_SCOPES) {
+      counts[scope.key] = scope.key === 'all'
+        ? state.initiatives.length
+        : state.initiatives.filter((item) => scopeOfInitiative(item) === scope.key).length;
+    }
+    return counts;
+  }
+
+  // 看板 / 列表可见的工作包：选中具体需求单就只看它；否则看当前范围内的需求单（「全部」= 历史行为）。
+  function visiblePackages() {
+    if (state.filter !== null) return state.packages.filter((item) => item.initiative_id === state.filter);
+    if (state.initiativeScope === 'all') return state.packages;
+    return state.packages.filter((item) => {
+      const initiative = findInitiative(item.initiative_id);
+      return Boolean(initiative) && scopeOfInitiative(initiative) === state.initiativeScope;
+    });
+  }
+
+  // 保证选中的需求单在当前范围可见：被收口 / 取消时跟随切到「已结束」；被删除则回到本范围全部。
+  function reconcileInitiativeSelection() {
+    if (state.filter === null) return;
+    const selected = findInitiative(state.filter);
+    if (!selected) {
+      state.filter = null;
+      return;
+    }
+    if (state.initiativeScope !== 'all' && scopeOfInitiative(selected) !== state.initiativeScope) {
+      state.initiativeScope = scopeOfInitiative(selected);
+      applyAutoViewForStatus(selected.status);
+    }
+  }
+
+  function autoViewRule(status) {
+    if (CLOSED_INITIATIVE_STATUSES.has(status)) {
+      return { view: 'list', hint: '已结束需求单自动切到列表视图，可随时手动切换' };
+    }
+    if (ACTIVE_INITIATIVE_STATUSES.has(status)) {
+      return { view: 'board', hint: '进行中需求单自动切回看板视图，可随时手动切换' };
+    }
+    return null;
+  }
+
+  function applyAutoViewForStatus(status) {
+    const rule = autoViewRule(status);
+    if (!rule) return false;
+    if (state.viewMode === rule.view) return false;
+    state.viewMode = rule.view;
+    state.viewAutoHint = rule.hint;
+    state.completedExpanded = false;
+    return true;
+  }
+
+  function setInitiativeScope(scope) {
+    if (!INITIATIVE_SCOPES.some((item) => item.key === scope) || state.initiativeScope === scope) return;
+    state.initiativeScope = scope;
+    // 具体需求单不跨范围保留：切段即回到该范围的全部需求单。
+    state.filter = null;
+    state.completedExpanded = false;
+    state.viewAutoHint = '';
+    if (scope === 'closed') applyAutoViewForStatus('COMPLETED');
+    else if (scope === 'active') applyAutoViewForStatus('ACTIVE');
+    renderAll();
+  }
+
+  // 深链落到范围外、或被别的筛选挡住的需求单时，自动切到它所在分组并选中，保证工作区可见。
+  function revealInitiative(initiative, select) {
+    if (!initiative) return false;
+    const outOfScope = state.initiativeScope !== 'all' && scopeOfInitiative(initiative) !== state.initiativeScope;
+    const blockedByFilter = state.filter !== null && state.filter !== initiative.id;
+    if (!outOfScope && !blockedByFilter && !(select && state.filter !== initiative.id)) return false;
+    if (outOfScope) state.initiativeScope = scopeOfInitiative(initiative);
+    if (state.filter !== initiative.id) {
+      state.filter = initiative.id;
+      state.completedExpanded = false;
+    }
+    applyAutoViewForStatus(initiative.status);
+    renderInitiatives();
+    renderBoard();
+    return true;
+  }
+
+  function sortInitiatives(list) {
+    const rank = (item) => {
+      const index = INITIATIVE_ORDER.indexOf(item.status);
+      return index === -1 ? INITIATIVE_ORDER.length : index;
+    };
+    return list.slice().sort((a, b) => rank(a) - rank(b) || Number(b.id) - Number(a.id));
+  }
+
+  function initiativePackageStats() {
+    const totals = new Map();
+    const done = new Map();
+    for (const pkg of state.packages) {
+      countAll(totals, pkg.initiative_id);
+      if (pkg.status === 'DONE') countAll(done, pkg.initiative_id);
+    }
+    return { totals, done };
+  }
+
+  function initiativeProgress(initiative, stats = initiativePackageStats()) {
+    const total = Number(stats.totals.get(initiative.id) || 0);
+    const done = Number(stats.done.get(initiative.id) || 0);
+    return { done, total, percent: total > 0 ? Math.round((done / total) * 100) : 0 };
+  }
+
+  function initiativeMatchesQuery(initiative, query) {
+    const needle = String(query ?? '').trim().toLowerCase();
+    if (!needle) return true;
+    return [initiative.code, initiative.title, initiative.repo_path]
+      .some((value) => String(value ?? '').toLowerCase().includes(needle));
+  }
+
+  function persistSidebarCollapsed() {
+    try {
+      localStorage.setItem(SIDEBAR_COLLAPSED_KEY, state.sidebarCollapsed ? '1' : '0');
+    } catch (error) {
+      /* preference still applies for this page */
+    }
+  }
+
+  function initSidebarState() {
+    try {
+      state.sidebarCollapsed = localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === '1';
+    } catch (error) {
+      state.sidebarCollapsed = false;
+    }
+    renderSidebarState();
+  }
+
+  function renderSidebarState() {
+    const app = $('#app');
+    if (!app) return;
+    const mobile = isMobileSidebar();
+    const open = mobile ? state.sidebarMobileOpen : !state.sidebarCollapsed;
+    app.classList.toggle('is-sidebar-collapsed', state.sidebarCollapsed);
+    app.classList.toggle('is-sidebar-mobile-open', mobile && state.sidebarMobileOpen);
+    const sidebar = $('#initiative-sidebar');
+    if (sidebar) {
+      sidebar.setAttribute('aria-hidden', String(!open));
+      sidebar.inert = !open;
+    }
+    const scrim = $('#sidebar-scrim');
+    if (scrim) scrim.hidden = !(mobile && state.sidebarMobileOpen);
+    const collapse = $('#sidebar-collapse-btn');
+    if (collapse) {
+      const label = mobile
+        ? (open ? '关闭需求单侧边栏' : '打开需求单侧边栏')
+        : (open ? '收起需求单侧边栏' : '展开需求单侧边栏');
+      collapse.setAttribute('aria-expanded', String(open));
+      collapse.setAttribute('aria-label', label);
+      collapse.title = label;
+    }
+    const reopen = $('#sidebar-reopen-btn');
+    if (reopen) {
+      const label = open ? '收起需求单侧边栏' : '展开需求单侧边栏';
+      reopen.setAttribute('aria-expanded', String(open));
+      reopen.setAttribute('aria-label', label);
+      reopen.title = label;
+    }
+  }
+
+  function focusSidebarSearch() {
+    const search = $('#initiative-search');
+    if (search) search.focus({ preventScroll: true });
+  }
+
+  function setSidebarMobileOpen(open) {
+    if (!isMobileSidebar()) return;
+    state.sidebarMobileOpen = Boolean(open);
+    renderSidebarState();
+    if (state.sidebarMobileOpen) {
+      focusSidebarSearch();
+    } else {
+      const reopen = $('#sidebar-reopen-btn');
+      if (reopen) reopen.focus({ preventScroll: true });
+    }
+  }
+
+  function closeSidebarDrawer() {
+    if (!isMobileSidebar() || !state.sidebarMobileOpen) return;
+    setSidebarMobileOpen(false);
+  }
+
+  function toggleInitiativeSidebar() {
+    if (isMobileSidebar()) {
+      setSidebarMobileOpen(!state.sidebarMobileOpen);
+      return;
+    }
+    state.sidebarCollapsed = !state.sidebarCollapsed;
+    persistSidebarCollapsed();
+    renderSidebarState();
+    if (state.sidebarCollapsed) {
+      const reopen = $('#sidebar-reopen-btn');
+      if (reopen) reopen.focus({ preventScroll: true });
+    } else {
+      focusSidebarSearch();
+    }
+  }
+
+  function renderInitiatives() {
+    renderSidebarState();
+    renderInitiativeScope();
+    const stats = initiativePackageStats();
+    renderSidebarGroupSummary(stats);
+    renderInitiativeList(stats);
+    renderInitiativeToolbar();
+  }
+
+  // 分段器只建一次骨架，之后原地更新选中态与计数，避免重绘打断焦点。
+  function renderInitiativeScope() {
+    const seg = $('#initiative-scope-seg');
+    if (!seg) return;
+    if (seg.dataset.built !== '1') {
+      seg.innerHTML = INITIATIVE_SCOPES.map((scope) => `<button type="button" class="segmented-btn" data-action="set-initiative-scope" data-scope="${scope.key}" aria-pressed="false" title="只显示${scope.label}的需求单">
+          <span class="segmented-label">${scope.label}</span>
+          <span class="segmented-count" title="${scope.label}需求单数量">0</span>
+        </button>`).join('');
+      seg.dataset.built = '1';
+    }
+    const counts = initiativeScopeCounts();
+    for (const button of Array.from(seg.querySelectorAll('[data-scope]'))) {
+      const active = button.dataset.scope === state.initiativeScope;
+      button.classList.toggle('is-active', active);
+      button.setAttribute('aria-pressed', String(active));
+      const count = button.querySelector('.segmented-count');
+      if (count) count.textContent = formatNumber(counts[button.dataset.scope]);
+    }
+    const search = $('#initiative-search');
+    if (search && document.activeElement !== search && search.value !== state.initiativeSearch) {
+      search.value = state.initiativeSearch;
+    }
+  }
+
+  function renderSidebarGroupSummary(stats = initiativePackageStats()) {
+    const host = $('#sidebar-group-summary');
+    if (!host) return;
+    const scoped = inScopeInitiatives();
+    let total = 0;
+    let done = 0;
+    for (const initiative of scoped) {
+      const progress = initiativeProgress(initiative, stats);
+      total += progress.total;
+      done += progress.done;
+    }
+    const selected = state.filter === null;
+    const label = scopeLabel();
+    host.innerHTML = `<button type="button" class="sidebar-summary-btn${selected ? ' is-selected' : ''}" data-action="filter-initiative" data-initiative-id="all" aria-pressed="${selected}" title="显示「${esc(label)}」分组内全部需求单">
+      <span class="sidebar-summary-main">
+        <span class="sidebar-summary-kicker">当前分组</span>
+        <span class="sidebar-summary-label">${esc(label)} · 全部需求单</span>
+      </span>
+      <span class="sidebar-summary-meta"><span class="sidebar-summary-count"><strong>${formatNumber(scoped.length)}</strong> 个</span><span class="mono">${formatNumber(done)}/${formatNumber(total)}</span></span>
+    </button>`;
+  }
+
+  function renderInitiativeList(stats = initiativePackageStats()) {
+    const list = $('#initiative-list');
+    if (!list) return;
+    const query = state.initiativeSearch.trim().toLowerCase();
+    const label = scopeLabel();
+    const matched = sortInitiatives(inScopeInitiatives().filter((item) => initiativeMatchesQuery(item, query)));
+    if (!matched.length) {
+      list.innerHTML = `<div class="initiative-list-empty">${query ? '没有匹配的需求单' : `「${esc(label)}」暂无需求单`}</div>`;
+      return;
+    }
+    list.innerHTML = matched.map((initiative) => {
+      const selected = state.filter === initiative.id;
+      const progress = initiativeProgress(initiative, stats);
+      const statusKey = esc(String(initiative.status || '').toLowerCase());
+      const statusText = esc(initiativeStatusLabel(initiative.status));
+      const percent = Math.max(0, Math.min(100, progress.percent));
+      return `<button type="button" class="initiative-item${selected ? ' is-selected' : ''} initiative-item--${statusKey}" data-action="filter-initiative" data-initiative-id="${initiative.id}" aria-pressed="${selected}" title="${esc(initiative.title)} · ${statusText} · ${esc(initiative.repo_path || '')}">
+        <span class="initiative-item-line">
+          <span class="initiative-status-dot initiative-status-dot--${statusKey}" title="${statusText}" aria-hidden="true"></span>
+          <span class="initiative-item-code">${esc(initiative.code)}</span>
+          <span class="initiative-item-progress" title="已完成 / 全部工作包">${formatNumber(progress.done)}/${formatNumber(progress.total)}</span>
+        </span>
+        <span class="initiative-item-title">${esc(initiative.title)}</span>
+        <span class="initiative-item-meter" aria-hidden="true"><span style="width:${percent}%"></span></span>
+      </button>`;
+    }).join('');
+  }
+
+  function wireInitiativeSidebar() {
+    const search = $('#initiative-search');
+    if (search) {
+      search.value = state.initiativeSearch;
+      search.addEventListener('input', () => {
+        state.initiativeSearch = search.value;
+        renderInitiativeList();
+      });
+    }
+    const scrim = $('#sidebar-scrim');
+    if (scrim) scrim.addEventListener('click', closeSidebarDrawer);
+    window.addEventListener('resize', () => {
+      if (!isMobileSidebar() && state.sidebarMobileOpen) state.sidebarMobileOpen = false;
+      renderSidebarState();
+    });
+  }
+
+  function renderInitiativeToolbar() {
+    const toolbar = $('#initiative-toolbar');
+    if (!toolbar) return;
+    const initiative = state.filter === null ? null : findInitiative(state.filter);
+    if (!initiative) {
+      toolbar.hidden = true;
+      toolbar.innerHTML = '';
+      return;
+    }
+    toolbar.hidden = false;
+    const activeStatus = initiative.status === 'ACTIVE';
+    const canCancel = initiative.status === 'ACTIVE' || initiative.status === 'PAUSED';
+    const lockLabel = initiative.blueprint_locked ? '已锁定' : '未锁定';
+    const reasonInactive = activeStatus ? '' : '需求单不是 ACTIVE 状态';
+    toolbar.innerHTML = `
+      <div class="initiative-toolbar-main">
+        <div class="initiative-identity">
+          <span class="code-tag">${esc(initiative.code)}</span>
+          <strong class="initiative-title">${esc(initiative.title)}</strong>
+          ${tokenPill(initiative.status)}
+        </div>
+        <div class="initiative-facts">
+          <span class="initiative-fact" title="${esc(initiative.repo_path)}">仓库 <span class="mono">${esc(shortenMiddle(initiative.repo_path, 48))}</span></span>
+          <span class="initiative-fact">基准分支 <span class="mono">${esc(initiative.base_branch)}</span></span>
+          <span class="initiative-fact">集成分支 <span class="mono">${esc(initiative.integration_branch)}</span></span>
+          <span class="initiative-fact">并发上限 <strong>${formatNumber(initiative.max_concurrency)}</strong></span>
+          <span class="initiative-fact">蓝图 <strong>v${formatNumber(initiative.blueprint_version)}</strong> · ${esc(lockLabel)}</span>
+        </div>
+      </div>
+      <div class="initiative-actions">
+        <button type="button" class="btn btn--sm btn--primary" data-action="add-package" data-initiative-id="${initiative.id}" ${activeStatus ? '' : 'disabled'} title="${activeStatus ? '向该需求单添加工作包' : esc(reasonInactive)}">+ 添加工作包</button>
+        <button type="button" class="btn btn--sm" data-action="complete-initiative" data-initiative-id="${initiative.id}" ${activeStatus ? '' : 'disabled'} title="${activeStatus ? '收口需求单' : esc(reasonInactive)}">收口完成</button>
+        <button type="button" class="btn btn--sm btn--danger-ghost" data-action="cancel-initiative" data-initiative-id="${initiative.id}" ${canCancel ? '' : 'disabled'} title="${canCancel ? '取消需求单' : '需求单已到终态'}">取消需求单</button>
+        <button type="button" class="btn btn--sm" data-action="cleanup-initiative" data-initiative-id="${initiative.id}" title="兜底清理残留 worktree / 临时分支">兜底清理</button>
+      </div>`;
+  }
+
+  function countAll(map, key) {
+    map.set(key, (map.get(key) || 0) + 1);
+  }
+
+  // keyed 局部更新：仅替换标记变化的卡片，未变化的节点原样复用，避免整块 innerHTML 重绘。
+  function patchKeyedChildren(parent, entries, keyAttr) {
+    const existing = new Map();
+    for (const node of Array.from(parent.children)) {
+      const key = node.getAttribute(keyAttr);
+      if (key !== null) existing.set(key, node);
+      else node.remove();
+    }
+    const wanted = new Set();
+    const nodes = [];
+    for (const entry of entries) {
+      const key = String(entry.key);
+      wanted.add(key);
+      const html = String(entry.html).trim();
+      let node = existing.get(key) || null;
+      if (!node || node.__ahRenderHtml !== html) {
+        const template = document.createElement('template');
+        template.innerHTML = html;
+        const fresh = template.content.firstElementChild;
+        if (!fresh) continue;
+        fresh.__ahRenderHtml = html;
+        if (node && node.parentNode === parent) node.replaceWith(fresh);
+        else parent.appendChild(fresh);
+        node = fresh;
+      }
+      nodes.push(node);
+    }
+    for (const [key, node] of existing) {
+      if (!wanted.has(key) && node.parentNode === parent) node.remove();
+    }
+    const current = Array.from(parent.children).filter((node) => node.hasAttribute(keyAttr));
+    if (current.length !== nodes.length || current.some((node, index) => node !== nodes[index])) {
+      for (const node of nodes) parent.appendChild(node);
+    }
+  }
+
+  function decisionCardElement(id) {
+    if (id === null || id === undefined) return null;
+    for (const card of document.querySelectorAll('#inbox-list .decision-card')) {
+      if (Number(card.dataset.decisionId) === Number(id)) return card;
+    }
+    return null;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 渲染：待裁决收件箱                                                  */
+  /* ------------------------------------------------------------------ */
+
+  function renderInbox() {
+    const section = $('#inbox');
+    const list = $('#inbox-list');
+    const badge = $('#inbox-count');
+    const summary = $('#inbox-banner-summary');
+    const icon = $('#inbox-banner-icon');
+    const toggle = $('#inbox-toggle');
+    const toggleLabel = $('#inbox-toggle-label');
+    const decisions = state.decisions;
+    const expanded = Boolean(state.inboxExpanded);
+    if (badge) {
+      badge.textContent = String(decisions.length);
+      badge.classList.toggle('is-zero', decisions.length === 0);
+    }
+    if (section) {
+      section.classList.toggle('inbox--clear', decisions.length === 0);
+      section.classList.toggle('inbox--open', decisions.length > 0);
+      section.classList.toggle('is-expanded', expanded);
+    }
+    if (icon) icon.innerHTML = decisions.length ? ICONS.warning : ICONS.check;
+    if (summary) {
+      if (!decisions.length) {
+        summary.textContent = '五类红线均无待批事项 · 一切正常';
+      } else {
+        const first = decisions[0];
+        const kind = (DECISION_KINDS[first.kind] && DECISION_KINDS[first.kind].label) || first.kind || '红线';
+        const pkg = findPackage(first.work_package_id);
+        summary.textContent = `${decisions.length} 条待主人裁决 · 最新：${kind}${pkg ? `（${pkg.code}）` : ''}`;
+      }
+    }
+    if (toggle) toggle.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+    if (toggleLabel) toggleLabel.textContent = expanded ? '收起' : (decisions.length ? '展开裁决' : '展开');
+    if (!list) return;
+    list.hidden = !expanded;
+    // 收起的收件箱不重绘隐藏的裁决卡；展开或 J/K 切换时再按需 patch。
+    if (!expanded) return;
+    if (!decisions.length) {
+      list.innerHTML = `<div class="inbox-empty">${ICONS.check}<span>目前没有待裁决单，五类红线均无待批事项。</span></div>`;
+      return;
+    }
+    patchKeyedChildren(
+      list,
+      decisions.map((decision) => ({ key: decision.id, html: renderDecisionCard(decision) })),
+      'data-decision-id',
+    );
+  }
+
+  function setInboxExpanded(next) {
+    state.inboxExpanded = Boolean(next);
+    renderInbox();
+  }
+
+  function decisionActionClass(action) {
+    if (action === 'RESET_RETRIES_AND_CONTINUE' || action === 'UPDATE_BLUEPRINT' || action === 'APPROVE_HIGH_RISK') {
+      return 'btn btn--sm btn--primary';
+    }
+    if (action === 'CANCEL_WORK_PACKAGE') return 'btn btn--sm btn--danger-ghost';
+    return 'btn btn--sm';
+  }
+
+  function renderDecisionCard(decision) {
+    const kind = DECISION_KINDS[decision.kind] || { label: decision.kind || '未知红线' };
+    const kindClass = String(decision.kind || 'unknown').toLowerCase();
+    const pkg = findPackage(decision.work_package_id);
+    const packageTitle = pkg ? `${pkg.code} · ${pkg.title}` : `工作包 #${decision.work_package_id}`;
+    const options = Array.isArray(decision.options) ? decision.options : [];
+    const actions = DECISION_ACTIONS[decision.kind] || [];
+    const background = hasText(decision.background) ? decision.background : '未提供阻塞背景。';
+    const advice = hasText(decision.architect_advice) ? decision.architect_advice : '审阅席尚未给出建议。';
+    const optionsHtml = options.length
+      ? `<ol class="options-list">${options.map((option) => `<li>${esc(option)}</li>`).join('')}</ol>`
+      : '<p class="empty-note">未提供备选方案。</p>';
+    // 「推荐」只来自后端 recommended_action；没有该字段或不在当前按钮集合里就不渲染任何徽标。
+    const recommendedAction = typeof decision.recommended_action === 'string' && actions.includes(decision.recommended_action)
+      ? decision.recommended_action
+      : null;
+    const actionHtml = actions
+      .map((action) => {
+        const label = ACTION_LABELS[action] || action;
+        const recommended = recommendedAction === action;
+        const tag = recommended ? ' <span class="recommended-tag">推荐</span>' : '';
+        const classes = `${decisionActionClass(action)}${recommended ? ' is-recommended' : ''}`;
+        return `<button type="button" class="${classes}" data-action="resolve-decision" data-decision-id="${decision.id}" data-resolution="${esc(action)}"${recommended ? ' data-recommended="true"' : ''}>${esc(label)}${tag}</button>`;
+      })
+      .join('');
+    const packageButton = pkg
+      ? `<button type="button" class="decision-package" data-action="open-package" data-package-id="${pkg.id}" title="打开工作包详情">${esc(packageTitle)}</button>`
+      : `<span class="decision-package">${esc(packageTitle)}</span>`;
+
+    const active = state.activeDecisionId === decision.id;
+    return `<article class="decision-card kind-${esc(kindClass)}${active ? ' is-active' : ''}" data-decision-id="${decision.id}" tabindex="-1">
+      <header class="decision-head">
+        <div class="decision-heading">
+          <span class="kind-badge">${esc(kind.label)} <span class="kind-code">${esc(decision.kind)}</span></span>
+          <span class="decision-code">${esc(decision.code)}</span>
+        </div>
+        ${packageButton}
+      </header>
+      <div class="decision-block">
+        <span class="field-label">阻塞背景</span>
+        <p>${esc(background)}</p>
+      </div>
+      <div class="decision-block">
+        <span class="field-label">备选方案</span>
+        ${optionsHtml}
+      </div>
+      <div class="decision-block decision-advice">
+        <span class="field-label">审阅席建议</span>
+        <p>${esc(advice)}</p>
+      </div>
+      <footer class="decision-actions">
+        <span class="decision-meta">创建于 ${esc(formatTime(decision.created_at))}</span>
+        <div class="decision-action-group">${actionHtml || '<span class="empty-note">未知裁决类型，暂无法在页面批复。</span>'}</div>
+      </footer>
+    </article>`;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 渲染：WBS 看板                                                      */
+  /* ------------------------------------------------------------------ */
+
+  function boardColumnItems(column, visible) {
+    const items = visible
+      .filter((item) => column.statuses.includes(item.status))
+      .slice();
+    if (column.key === 'done') {
+      return items.sort((a, b) => Number(b.updated_at || 0) - Number(a.updated_at || 0) || Number(b.id) - Number(a.id));
+    }
+    return items.sort((a, b) => column.statuses.indexOf(a.status) - column.statuses.indexOf(b.status) || a.id - b.id);
+  }
+
+  // 「进行中」为 0 但还有已结束需求单时，看板区显示轻量空态，不把历史工作包灌满右列。
+  function scopeEmptyState() {
+    return state.booted
+      && state.initiativeScope === 'active'
+      && state.filter === null
+      && state.initiatives.length > 0
+      && inScopeInitiatives().length === 0;
+  }
+
+  function renderScopeEmpty() {
+    const host = $('#scope-empty');
+    const scroll = $('#board-scroll');
+    const list = $('#list-view');
+    const empty = scopeEmptyState();
+    if (empty) {
+      const closedCount = initiativeScopeCounts().closed;
+      const note = $('#scope-empty-note');
+      if (note) note.textContent = `已有 ${formatNumber(closedCount)} 个需求单收口或取消，历史工作包已归入「已结束」。`;
+      const button = $('#scope-empty-closed');
+      if (button) button.textContent = `查看已结束 (${formatNumber(closedCount)})`;
+    }
+    if (host) host.hidden = !empty;
+    if (scroll) scroll.hidden = empty;
+    if (list) list.hidden = empty;
+    return empty;
+  }
+
+  function renderWorkspaceViewControls() {
+    for (const button of Array.from(document.querySelectorAll('#view-switch [data-view]'))) {
+      const active = button.dataset.view === state.viewMode;
+      button.classList.toggle('is-active', active);
+      button.setAttribute('aria-pressed', String(active));
+    }
+    const hint = $('#view-auto-hint');
+    if (hint) {
+      hint.textContent = state.viewAutoHint || '';
+      hint.hidden = !state.viewAutoHint;
+    }
+  }
+
+  function setWorkspaceView(view, automatic = false, hint = '') {
+    if (!VIEW_MODES.some((item) => item.key === view)) return;
+    state.viewMode = view;
+    state.viewAutoHint = automatic ? hint : '';
+    renderBoard();
+  }
+
+  function renderDoneCard(pkg) {
+    const selected = state.selectedPackageId === pkg.id;
+    const cancelled = pkg.status === 'CANCELLED';
+    const time = compactTimeParts(pkg.updated_at);
+    const stamp = formatTime(pkg.updated_at);
+    const statusText = cancelled ? '已取消' : '已完成';
+    return `<article class="pkg-card pkg-card--done${cancelled ? ' pkg-card--cancelled' : ''}${selected ? ' is-selected' : ''}" data-action="open-package" data-package-id="${pkg.id}" tabindex="0" aria-label="打开工作包 ${esc(pkg.code)}：${esc(pkg.title)} · ${statusText}">
+      <span class="done-mark" title="${statusText}">${cancelled ? ICONS.close : ICONS.check}</span>
+      <span class="pkg-code">${esc(pkg.code)}</span>
+      <h4 class="done-title" title="${esc(pkg.title)}">${esc(pkg.title)}</h4>
+      <time class="done-time" datetime="${esc(isoTime(pkg.updated_at))}" title="更新于 ${esc(stamp)}"><span>${esc(time.date)}</span><span>${esc(time.time)}</span></time>
+    </article>`;
+  }
+
+  function isListGroupExpanded(initiative, index) {
+    const key = String(initiative.id);
+    if (Object.prototype.hasOwnProperty.call(state.groupExpanded, key)) {
+      return Boolean(state.groupExpanded[key]);
+    }
+    return index === 0 || ACTIVE_INITIATIVE_STATUSES.has(initiative.status);
+  }
+
+  function visibleListGroups() {
+    if (state.filter !== null) {
+      const selected = findInitiative(state.filter);
+      return selected ? [selected] : [];
+    }
+    return sortInitiatives(inScopeInitiatives());
+  }
+
+  function renderListRow(pkg) {
+    const selected = state.selectedPackageId === pkg.id;
+    const stamp = formatTime(pkg.updated_at);
+    return `<article class="list-row${selected ? ' is-selected' : ''}" data-action="open-package" data-package-id="${pkg.id}" tabindex="0" role="button" aria-label="打开工作包 ${esc(pkg.code)}：${esc(pkg.title)}">
+      <span class="list-row-code">${esc(pkg.code)}</span>
+      <h4 class="list-row-title" title="${esc(pkg.title)}">${esc(pkg.title)}</h4>
+      ${statusPill(pkg.status)}
+      <span class="list-row-stats">
+        <span class="list-row-stat">推进轮 <strong>${formatNumber(pkg.review_round || 0)}</strong></span>
+        <span class="list-row-stat${pkg.gate_failures ? ' is-warn' : ''}">门禁失败 <strong>${formatNumber(pkg.gate_failures || 0)}</strong></span>
+      </span>
+      <time class="list-row-updated" datetime="${esc(isoTime(pkg.updated_at))}" title="更新于 ${esc(stamp)}">${esc(formatTime(pkg.updated_at, true))}</time>
+      <span class="list-row-chevron" aria-hidden="true">›</span>
+    </article>`;
+  }
+
+  function renderListView(visible) {
+    const list = $('#list-view');
+    if (!list) return;
+    const stats = initiativePackageStats();
+    const groups = visibleListGroups();
+    if (!groups.length) {
+      list.innerHTML = '<div class="list-empty">当前分组暂无需求单</div>';
+      return;
+    }
+    list.innerHTML = groups.map((initiative, index) => {
+      const expanded = isListGroupExpanded(initiative, index);
+      const progress = initiativeProgress(initiative, stats);
+      const percent = Math.max(0, Math.min(100, progress.percent));
+      const statusKey = esc(String(initiative.status || '').toLowerCase());
+      const statusText = esc(initiativeStatusLabel(initiative.status));
+      const packages = visible
+        .filter((pkg) => pkg.initiative_id === initiative.id)
+        .slice()
+        .sort((a, b) => Number(a.id) - Number(b.id));
+      return `<section class="list-group${expanded ? ' is-expanded' : ''}" data-initiative-id="${initiative.id}">
+        <button type="button" class="list-group-head" data-action="toggle-list-group" data-initiative-id="${initiative.id}" aria-expanded="${expanded}" aria-controls="list-group-packages-${initiative.id}">
+          <span class="list-group-caret" aria-hidden="true">${ICONS.chevronDown}</span>
+          <span class="initiative-status-dot initiative-status-dot--${statusKey}" title="${statusText}" aria-hidden="true"></span>
+          <span class="list-group-code">${esc(initiative.code)}</span>
+          <span class="list-group-title" title="${esc(initiative.title)}">${esc(initiative.title)}</span>
+          <span class="list-group-progress" title="已完成 / 全部工作包"><span class="list-group-meter" aria-hidden="true"><span style="width:${percent}%"></span></span><span>${formatNumber(progress.done)}/${formatNumber(progress.total)}</span></span>
+          <span class="list-group-branch" title="集成分支 ${esc(initiative.integration_branch || '—')}">${esc(initiative.integration_branch || '—')}</span>
+          <span class="list-group-updated" title="更新于 ${esc(formatTime(initiative.updated_at))}">${esc(formatTime(initiative.updated_at, true))}</span>
+        </button>
+        <div class="list-group-body" id="list-group-packages-${initiative.id}"${expanded ? '' : ' hidden'}>
+          ${packages.length ? packages.map(renderListRow).join('') : '<div class="list-empty list-empty--group">该需求单暂无工作包</div>'}
+        </div>
+      </section>`;
+    }).join('');
+  }
+
+  function toggleListGroup(initiativeId) {
+    const initiative = findInitiative(initiativeId);
+    if (!initiative) return;
+    const groups = visibleListGroups();
+    const index = groups.findIndex((item) => item.id === initiativeId);
+    state.groupExpanded[String(initiativeId)] = !isListGroupExpanded(initiative, index);
+    renderBoard();
+    const button = document.querySelector(`#list-view [data-action="toggle-list-group"][data-initiative-id="${initiativeId}"]`);
+    if (button) button.focus({ preventScroll: true });
+  }
+
+  function toggleCompletedPreview() {
+    state.completedExpanded = !state.completedExpanded;
+    renderBoard();
+    const button = $('#board [data-action="toggle-done-column"]');
+    if (button) button.focus({ preventScroll: true });
+  }
+
+  function toggleColumn(columnKey) {
+    if (!COLUMNS.some((column) => column.key === columnKey)) return;
+    if (state.collapsedColumns.has(columnKey)) state.collapsedColumns.delete(columnKey);
+    else state.collapsedColumns.add(columnKey);
+    renderBoard();
+  }
+
+  function renderBoard() {
+    const board = $('#board');
+    const list = $('#list-view');
+    const scroll = $('#board-scroll');
+    if (!board || !list) return;
+    renderWorkspaceViewControls();
+    const filterInitiative = state.filter === null ? null : findInitiative(state.filter);
+    const visible = visiblePackages();
+    const scopeEmpty = renderScopeEmpty();
+    const listMode = state.viewMode === 'list';
+    if (scroll) scroll.hidden = scopeEmpty || listMode;
+    if (list) list.hidden = scopeEmpty || !listMode;
+
+    const title = $('#board-title');
+    if (title) title.textContent = listMode ? 'WBS 列表' : 'WBS 看板';
+    const filterLabel = $('#board-filter-label');
+    if (filterLabel) filterLabel.textContent = filterInitiative ? `${filterInitiative.code} · ${filterInitiative.title}` : `${scopeLabel()}需求单`;
+    const meta = $('#board-meta');
+    if (meta) {
+      meta.textContent = `${formatNumber(visible.length)} 个工作包${state.filter === null ? ` · ${formatNumber(inScopeInitiatives().length)} 个需求单` : ''}`;
+    }
+    if (scopeEmpty) return;
+    if (listMode) {
+      renderListView(visible);
+      return;
+    }
+
+    board.style.gridTemplateColumns = COLUMNS
+      .map((column) => (state.collapsedColumns.has(column.key) ? COLLAPSED_COLUMN_WIDTH : 'minmax(210px, 1fr)'))
+      .join(' ');
+    let columns = new Map();
+    for (const columnEl of board.querySelectorAll(':scope > .board-column')) {
+      if (columnEl.dataset.column) columns.set(columnEl.dataset.column, columnEl);
+    }
+    if (columns.size !== COLUMNS.length) {
+      // 只有首帧（或列结构变化）才建列骨架；之后一律按 data-package-id 局部 patch。
+      board.innerHTML = COLUMNS.map((column) => `<section class="board-column board-column--${column.key}" data-column="${column.key}" aria-labelledby="column-title-${column.key}">
+        <header class="column-head">
+          <div class="column-title-row">
+            <span class="column-mark" aria-hidden="true"></span>
+            <h3 class="column-title" id="column-title-${column.key}">${column.title}</h3>
+            <span class="column-count" title="该列工作包数量">0</span>
+            <button type="button" class="column-collapse-btn" data-action="toggle-column" data-column="${column.key}" aria-expanded="true" aria-label="折叠${column.title}列" title="折叠${column.title}列">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg>
+            </button>
+          </div>
+          <div class="column-statuses">${column.statuses.join(' · ')}</div>
+        </header>
+        <div class="column-body"></div>
+        ${column.key === 'done' ? '<div class="column-done-footer" hidden></div>' : ''}
+      </section>`).join('');
+      columns = new Map();
+      for (const columnEl of board.querySelectorAll(':scope > .board-column')) {
+        columns.set(columnEl.dataset.column, columnEl);
+      }
+    }
+
+    for (const column of COLUMNS) {
+      const columnEl = columns.get(column.key);
+      if (!columnEl) continue;
+      const items = boardColumnItems(column, visible);
+      const collapsed = state.collapsedColumns.has(column.key);
+      columnEl.classList.toggle('is-collapsed', collapsed);
+      const count = columnEl.querySelector('.column-count');
+      if (count) count.textContent = String(items.length);
+      const collapse = columnEl.querySelector('.column-collapse-btn');
+      if (collapse) {
+        const label = collapsed ? `展开${column.title}列` : `折叠${column.title}列`;
+        collapse.setAttribute('aria-expanded', String(!collapsed));
+        collapse.setAttribute('aria-label', label);
+        collapse.title = label;
+      }
+      const body = columnEl.querySelector('.column-body');
+      if (!body) continue;
+      const doneFooter = columnEl.querySelector('.column-done-footer');
+      if (!items.length) {
+        body.innerHTML = '<div class="column-empty">该列暂无工作包</div>';
+        if (doneFooter) {
+          doneFooter.innerHTML = '';
+          doneFooter.hidden = true;
+        }
+        continue;
+      }
+      if (body.querySelector(':scope > .column-empty')) body.innerHTML = '';
+      if (column.key === 'done') {
+        const shown = state.completedExpanded ? items : items.slice(0, COMPLETED_PREVIEW_LIMIT);
+        patchKeyedChildren(
+          body,
+          shown.map((pkg) => ({ key: pkg.id, html: renderDoneCard(pkg) })),
+          'data-package-id',
+        );
+        if (doneFooter) {
+          const remaining = Math.max(0, items.length - COMPLETED_PREVIEW_LIMIT);
+          const expand = remaining > 0
+            ? `<button type="button" class="btn btn--xs" data-action="toggle-done-column" aria-expanded="${state.completedExpanded}">${state.completedExpanded ? `收起至最新 ${COMPLETED_PREVIEW_LIMIT} 项` : `展开其余 ${formatNumber(remaining)} 项`}</button>`
+            : '';
+          doneFooter.innerHTML = `${expand}<button type="button" class="btn btn--xs" data-action="set-workspace-view" data-view="list">切到列表查看全部</button>`;
+          doneFooter.hidden = false;
+        }
+      } else {
+        patchKeyedChildren(
+          body,
+          items.map((pkg) => ({ key: pkg.id, html: renderPackageCard(pkg) })),
+          'data-package-id',
+        );
+      }
+    }
+  }
+
+  function renderPackageCard(pkg) {
+    const initiative = findInitiative(pkg.initiative_id);
+    const isPaused = pkg.status === 'PAUSED';
+    const isTerminal = pkg.status === 'DONE' || pkg.status === 'CANCELLED';
+    const selected = state.selectedPackageId === pkg.id;
+    const deps = Array.isArray(pkg.depends_on) ? pkg.depends_on : [];
+    const dependencyHtml = deps.length
+      ? `<span class="pkg-deps-label">前置依赖</span>${deps.map((code) => `<span class="dep-chip">${esc(code)}</span>`).join('')}`
+      : '<span class="pkg-deps-label">无前置依赖</span>';
+
+    let control = '';
+    if (!isTerminal) {
+      if (isPaused) {
+        const canResume = initiative && initiative.status === 'ACTIVE';
+        control = `<button type="button" class="btn btn--xs ${canResume ? 'btn--primary' : 'btn--ghost-danger'}" data-action="resume-package" data-package-id="${pkg.id}" ${canResume ? '' : 'disabled'} title="${canResume ? '恢复该工作包' : '需先恢复所属需求单'}">${ICONS.play}恢复</button>`;
+      } else {
+        control = `<button type="button" class="btn btn--xs btn--ghost-danger" data-action="pause-package" data-package-id="${pkg.id}" title="单包急停">${ICONS.pause}急停</button>`;
+      }
+    }
+
+    const pauseSource = pkg.status === 'PAUSED' && STATUS[pkg.paused_from]
+      ? `<span class="pkg-substate">暂停自「${esc(STATUS[pkg.paused_from])}」</span>`
+      : '';
+    const riskBadge = pkg.is_high_risk
+      ? `<span class="risk-badge">${ICONS.warning}高风险${pkg.high_risk_released ? ' · 已放行' : ''}</span>`
+      : '';
+
+    return `<article class="pkg-card ${pkg.is_high_risk ? 'pkg-card--risk' : ''} ${selected ? 'is-selected' : ''}" data-action="open-package" data-package-id="${pkg.id}" tabindex="0" aria-label="打开工作包 ${esc(pkg.code)}：${esc(pkg.title)}">
+      <div class="pkg-top">
+        <span class="pkg-code">${esc(pkg.code)}</span>
+        ${statusPill(pkg.status)}
+      </div>
+      <h4 class="pkg-title" title="${esc(pkg.title)}">${esc(pkg.title)}</h4>
+      ${riskBadge || pauseSource ? `<div class="pkg-tags">${riskBadge}${pauseSource}</div>` : ''}
+      <div class="pkg-stats">
+        <span class="pkg-stat">推进轮 <strong>${formatNumber(pkg.review_round || 0)}</strong></span>
+        <span class="pkg-stat ${pkg.gate_failures ? 'is-warn' : ''}">门禁失败 <strong>${formatNumber(pkg.gate_failures || 0)}</strong></span>
+        <span class="pkg-stat ${pkg.conflict_retries ? 'is-warn' : ''}">冲突重试 <strong>${formatNumber(pkg.conflict_retries || 0)}</strong></span>
+      </div>
+      <div class="pkg-deps">${dependencyHtml}</div>
+      <div class="pkg-foot">
+        <span class="pkg-initiative" title="所属需求单">${esc(initiative ? initiative.code : `#${pkg.initiative_id}`)}</span>
+        ${control}
+      </div>
+    </article>`;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 渲染：工作包详情抽屉                                                */
+  /* ------------------------------------------------------------------ */
+
+  function renderDrawer() {
+    const dialog = $('#detail-drawer');
+    if (!dialog) return;
+    const packageId = state.selectedPackageId;
+    if (packageId === null) return;
+    const pkg = findPackage(packageId);
+    if (!pkg) {
+      closeDrawer();
+      return;
+    }
+    const activeTab = DRAWER_TAB_KEYS.has(state.detailTab) ? state.detailTab : 'overview';
+    const initiative = findInitiative(pkg.initiative_id);
+    const previous = $('#drawer-body');
+    const sameView = dialog.open
+      && dialog.dataset.packageId === String(packageId)
+      && dialog.dataset.tab === activeTab;
+    const previousScroll = sameView && previous ? previous.scrollTop : 0;
+    const detail = state.detail && state.detail.packageId === packageId ? state.detail : null;
+
+    let bodyContent;
+    if (!detail) {
+      bodyContent = '<div class="detail-skeleton" aria-label="正在加载工作包详情"><span></span><span></span><span></span><span></span></div>';
+    } else if (detail.error && !Array.isArray(detail.timeline)) {
+      bodyContent = detailErrorHtml(detail.error);
+    } else {
+      const errorBlock = detail.error ? detailErrorHtml(detail.error) : '';
+      bodyContent = `${errorBlock}${renderDetailTab(activeTab, pkg, initiative, detail)}`;
+    }
+
+    dialog.innerHTML = `${renderDrawerHeader(pkg, initiative)}${renderDrawerTabs(activeTab)}<div class="drawer-body" id="drawer-body" role="tabpanel" aria-labelledby="drawer-tab-${activeTab}" tabindex="-1">${bodyContent}</div>`;
+    dialog.dataset.packageId = String(packageId);
+    dialog.dataset.tab = activeTab;
+    const next = $('#drawer-body');
+    if (next) next.scrollTop = previousScroll;
+  }
+
+  function detailErrorHtml(message) {
+    return `<div class="detail-error"><strong>工作包详情加载失败</strong><span>${esc(message)}</span><button type="button" class="btn btn--sm" data-action="retry-detail">重试加载</button></div>`;
+  }
+
+  function renderDrawerHeader(pkg, initiative) {
+    return `<header class="drawer-head">
+      <div class="drawer-heading">
+        <span class="eyebrow">工作包详情</span>
+        <h2 id="drawer-title" class="drawer-title"><span class="mono">${esc(pkg.code)}</span> ${esc(pkg.title)}</h2>
+        <div class="drawer-meta">
+          ${statusPill(pkg.status)}
+          ${initiative ? `<span class="code-tag">${esc(initiative.code)}</span>` : ''}
+          ${pkg.is_high_risk ? `<span class="badge badge--warn">高风险${pkg.high_risk_released ? ' · 已放行' : ''}</span>` : ''}
+          <span>更新于 ${esc(formatTime(pkg.updated_at))}</span>
+        </div>
+      </div>
+      <button type="button" class="icon-btn drawer-close" data-action="close-drawer" aria-label="关闭工作包详情" title="关闭（Esc）">${ICONS.close}</button>
+    </header>`;
+  }
+
+  function renderDrawerTabs(activeTab) {
+    return `<div class="drawer-tabs" role="tablist" aria-label="工作包详情分区">
+      ${DRAWER_TABS.map((tab) => `<button type="button" role="tab" id="drawer-tab-${tab.key}" class="drawer-tab${tab.key === activeTab ? ' is-active' : ''}" data-action="drawer-tab" data-tab="${tab.key}" aria-selected="${tab.key === activeTab ? 'true' : 'false'}" aria-controls="drawer-body" tabindex="${tab.key === activeTab ? '0' : '-1'}">${tab.label}</button>`).join('')}
+    </div>`;
+  }
+
+  function setDrawerTab(tab) {
+    if (!DRAWER_TAB_KEYS.has(tab) || state.selectedPackageId === null) return;
+    state.detailTab = tab;
+    renderDrawer();
+    const body = $('#drawer-body');
+    if (body) body.scrollTop = 0;
+    const button = document.getElementById(`drawer-tab-${tab}`);
+    if (button) button.focus({ preventScroll: true });
+  }
+
+  function renderDetailTab(tab, pkg, initiative, detail) {
+    switch (tab) {
+      case 'blueprint':
+        return renderBlueprintSection(initiative);
+      case 'timeline':
+        return renderTimelineSection(detail.timeline || []);
+      case 'sessions':
+        return renderSessionsSection(detail);
+      case 'handoffs':
+        return renderHandoffsSection(detail.handoffs || []);
+      case 'overview':
+      default:
+        return renderOverviewSection(pkg);
+    }
+  }
+
+  function renderOverviewSection(pkg) {
+    const boundary = (value) => (hasText(value) ? `<p>${esc(value)}</p>` : '<p class="empty-note">未填写。</p>');
+    const verify = hasText(pkg.verify_cmd)
+      ? `<code class="inline-code">${esc(pkg.verify_cmd)}</code>`
+      : '<span class="empty-note">未配置 verify_cmd。</span>';
+    const riskText = pkg.is_high_risk ? (pkg.high_risk_released ? '是 · 已放行' : '是 · 未放行') : '否';
+    return `<section class="detail-section" aria-label="工作包概况">
+      <p class="detail-description">${hasText(pkg.description) ? esc(pkg.description) : '<span class="empty-note">未填写描述。</span>'}</p>
+      <dl class="fact-grid">
+        <div class="fact-item"><dt>推进轮</dt><dd>${formatNumber(pkg.review_round || 0)}</dd></div>
+        <div class="fact-item"><dt>门禁失败</dt><dd>${formatNumber(pkg.gate_failures || 0)}</dd></div>
+        <div class="fact-item"><dt>冲突重试</dt><dd>${formatNumber(pkg.conflict_retries || 0)}</dd></div>
+        <div class="fact-item"><dt>高风险</dt><dd class="is-text">${esc(riskText)}</dd></div>
+      </dl>
+      <div class="boundary-grid">
+        <div class="boundary-card"><span class="field-label">改动边界 scope</span>${boundary(pkg.scope)}</div>
+        <div class="boundary-card"><span class="field-label">禁止触碰 non_goals</span>${boundary(pkg.non_goals)}</div>
+        <div class="boundary-card"><span class="field-label">验收命令 verify_cmd</span>${verify}</div>
+      </div>
+      <div class="run-list">
+        <div class="run-fact"><span class="field-label">临时分支</span><code>${esc(pkg.branch_name || '未绑定')}</code></div>
+        <div class="run-fact"><span class="field-label">Worktree</span><code>${esc(pkg.worktree_path || '未创建')}</code></div>
+        <div class="run-fact"><span class="field-label">最后心跳</span><code>${esc(formatTime(pkg.last_heartbeat_at))}</code></div>
+      </div>
+    </section>`;
+  }
+
+  function renderBlueprintSection(initiative) {
+    if (!initiative) {
+      return `<section class="detail-section" aria-label="蓝图">
+        <div class="detail-section-head"><h3>所属需求单蓝图</h3></div>
+        <p class="empty-note">未找到所属需求单，无法展示蓝图。</p>
+      </section>`;
+    }
+    const locked = Boolean(initiative.blueprint_locked);
+    const active = initiative.status === 'ACTIVE';
+    const canEdit = !locked && active;
+    const canLock = canEdit && hasText(initiative.blueprint_markdown);
+    let actions = '';
+    if (!locked) {
+      const disabledAttr = canEdit ? '' : 'disabled';
+      const editTitle = canEdit ? '修订未锁定的蓝图' : '需求单不是 ACTIVE 状态，不能修订蓝图';
+      const lockTitle = canLock
+        ? '锁定蓝图并进入调度'
+        : (!active ? editTitle : '蓝图正文为空，请先编辑蓝图');
+      actions = `<div class="section-actions">
+        <button type="button" class="btn btn--sm btn--primary" data-action="edit-blueprint" data-initiative-id="${initiative.id}" ${disabledAttr} title="${esc(editTitle)}">${ICONS.edit}编辑蓝图</button>
+        <button type="button" class="btn btn--sm" data-action="lock-blueprint" data-initiative-id="${initiative.id}" ${canLock ? '' : 'disabled'} title="${esc(lockTitle)}">${ICONS.lock}锁定蓝图</button>
+      </div>`;
+    }
+    return `<section class="detail-section" aria-label="所属需求单蓝图">
+      <div class="detail-section-head">
+        <h3>所属需求单蓝图</h3>
+        <span class="badge ${locked ? 'badge--accent' : 'badge--warn'}">${locked ? '已锁定 · 只读' : '未锁定 · 可修订'}</span>
+        <span class="detail-count">${esc(initiative.code)} · v${formatNumber(initiative.blueprint_version)}</span>
+        <span class="badge push-right">${esc(initiativeStatusLabel(initiative.status))}</span>
+      </div>
+      <pre class="blueprint-text">${hasText(initiative.blueprint_markdown) ? esc(initiative.blueprint_markdown) : '（蓝图正文为空）'}</pre>
+      ${actions}
+      ${locked ? '<p class="form-hint">蓝图已锁定；此后只能经主人对 BLUEPRINT_BOUNDARY 裁决单的「在线编辑新蓝图」操作修订。</p>' : '<p class="form-hint">锁定前可由审阅席修订蓝图；锁定后进入调度，且只能经主人裁决修订。</p>'}
+    </section>`;
+  }
+
+  function renderTimelineSection(timeline) {
+    const ordered = timeline.slice().sort((a, b) => Number(b.id) - Number(a.id));
+    const items = ordered.length
+      ? ordered.map(renderTimelineItem).join('')
+      : '<p class="empty-note">这个工作包还没有时间轴事件。</p>';
+    return `<section class="detail-section" aria-label="工作包时间轴">
+      <div class="detail-section-head">
+        <h3>时间轴</h3>
+        <span class="detail-count">${ordered.length} 条</span>
+        ${ordered.length ? '<span class="badge push-right">最新在前</span>' : ''}
+      </div>
+      <div class="timeline-list">${items}</div>
+    </section>`;
+  }
+
+  function renderTimelineItem(event) {
+    const meta = EVENT_META[event.event_type] || [event.event_type || '事件', 'neutral'];
+    const sessionText = hasText(event.session_id)
+      ? `<span class="mono" title="${esc(event.session_id)}">session ${esc(shortenMiddle(event.session_id, 30))}</span>`
+      : '';
+    let payload;
+    try {
+      payload = JSON.stringify(event.payload ?? {}, null, 2);
+    } catch (error) {
+      payload = String(event.payload);
+    }
+    return `<article class="timeline-item tone--${meta[1]}">
+      <div class="timeline-rail" aria-hidden="true"><span class="timeline-dot"></span></div>
+      <div class="timeline-card">
+        <header class="timeline-head">
+          <div class="timeline-title-line">
+            <strong class="timeline-label">${esc(meta[0])}</strong>
+            <span class="event-code">${esc(event.event_type)}</span>
+          </div>
+          <time class="timeline-time" datetime="${esc(isoTime(event.created_at))}">${esc(formatTime(event.created_at))}</time>
+        </header>
+        <div class="timeline-meta">
+          <span class="actor-pill actor-pill--${esc(event.actor || 'system')}">${esc(actorLabel(event.actor))}</span>
+          ${sessionText}
+          <span class="detail-count">#${esc(event.id)}</span>
+        </div>
+        <div class="event-body">${renderTimelineBody(event)}</div>
+        <details class="raw-payload"><summary>原始载荷</summary><pre class="code-block">${esc(payload)}</pre></details>
+      </div>
+    </article>`;
+  }
+
+  function eventField(label, html) {
+    return `<div class="event-field"><span class="field-label">${esc(label)}</span>${html}</div>`;
+  }
+
+  function renderTransition(payload) {
+    if (payload.from === undefined && payload.to === undefined) return '';
+    return `<div class="transition-line">${payload.from !== undefined ? tokenPill(payload.from) : ''}${payload.from !== undefined && payload.to !== undefined ? '<span class="transition-arrow">→</span>' : ''}${payload.to !== undefined ? tokenPill(payload.to) : ''}</div>`;
+  }
+
+  function renderTimelineBody(event) {
+    const payload = event.payload && typeof event.payload === 'object' ? event.payload : {};
+    const transition = renderTransition(payload);
+    switch (event.event_type) {
+      case 'submission_received':
+        return transition + renderSubmission(payload);
+      case 'gate_failed':
+        return transition + renderGateFailed(payload);
+      case 'gate_passed':
+        return transition + renderGatePassed(payload);
+      case 'review_rejected':
+        return transition + renderReviewRejected(payload);
+      case 'review_approved':
+        return transition + renderReviewApproved(payload);
+      case 'merge_conflict':
+        return transition + renderMergeConflict(payload);
+      case 'decision_created':
+        return renderDecisionCreated(payload);
+      case 'decision_resolved':
+        return renderDecisionResolved(payload);
+      case 'blueprint_updated':
+        return renderBlueprintUpdated(payload);
+      default:
+        return transition + renderGenericPayload(payload);
+    }
+  }
+
+  function renderSubmission(payload) {
+    const chunks = [];
+    if (hasText(payload.summary)) chunks.push(`<p class="event-summary">${esc(payload.summary)}</p>`);
+    const chips = [];
+    if (typeof payload.passed === 'boolean') {
+      chips.push(`<span class="chip ${payload.passed ? 'chip--ok' : 'chip--bad'}">${payload.passed ? '门禁通过' : '门禁未通过'}</span>`);
+    }
+    if (typeof payload.clean === 'boolean') {
+      chips.push(`<span class="chip ${payload.clean ? 'chip--ok' : 'chip--bad'}">${payload.clean ? '工作区干净' : '工作区有未提交改动'}</span>`);
+    }
+    if (typeof payload.commit_count === 'number') {
+      chips.push(`<span class="chip ${payload.commit_count > 0 ? '' : 'chip--bad'}">新提交 ${formatNumber(payload.commit_count)} 个</span>`);
+    }
+    if (chips.length) chunks.push(`<div class="evidence-chips">${chips.join('')}</div>`);
+
+    const fields = [];
+    const reasons = Array.isArray(payload.failure_reasons) ? payload.failure_reasons : [];
+    if (reasons.length) {
+      fields.push(eventField('失败原因', `<ul class="inline-list">${reasons.map((reason) => `<li class="chip chip--bad">${esc(reason)}</li>`).join('')}</ul>`));
+    }
+    fields.push(eventField('改动统计 diff_stat', hasText(payload.diff_stat) ? `<pre class="code-block">${esc(payload.diff_stat)}</pre>` : '<p class="empty-note">没有改动统计。</p>'));
+    if (hasText(payload.verify_cmd)) {
+      fields.push(eventField('验收命令 verify_cmd', `<code class="inline-code">${esc(payload.verify_cmd)}</code>`));
+      const exit = payload.verify_exit_code;
+      const exitHtml = exit === 0
+        ? '<span class="chip chip--ok">0 · 通过</span>'
+        : `<span class="chip chip--bad">${exit === null || exit === undefined ? '未记录退出码' : esc(String(exit))}</span>`;
+      fields.push(eventField('退出码 verify_exit_code', exitHtml));
+      fields.push(eventField('验收输出 verify_output', hasText(payload.verify_output) ? `<pre class="code-block">${esc(payload.verify_output)}</pre>` : '<p class="empty-note">（无输出）</p>'));
+    } else {
+      fields.push(eventField('验收命令', '<span class="empty-note">未配置 verify_cmd。</span>'));
+    }
+    if (hasText(payload.diff_preview)) {
+      fields.push(`<details class="inline-details"><summary>查看 diff 预览${payload.diff_truncated ? '（已截断）' : ''}</summary><pre class="code-block">${esc(payload.diff_preview)}</pre></details>`);
+    }
+    chunks.push(`<div class="event-fields">${fields.join('')}</div>`);
+    return chunks.join('');
+  }
+
+  function renderGateFailed(payload) {
+    const chunks = [];
+    if (hasText(payload.summary)) chunks.push(`<p class="event-summary">${esc(payload.summary)}</p>`);
+    const chips = [];
+    if (payload.failures !== undefined && payload.failures !== null) {
+      chips.push(`<span class="chip chip--bad">连续失败 ${esc(formatNumber(payload.failures))}${payload.max_gate_retries !== undefined && payload.max_gate_retries !== null ? ` / ${esc(formatNumber(payload.max_gate_retries))}` : ''}</span>`);
+    }
+    if (chips.length) chunks.push(`<div class="evidence-chips">${chips.join('')}</div>`);
+    return chunks.join('');
+  }
+
+  function renderGatePassed(payload) {
+    const chunks = [];
+    if (hasText(payload.summary)) chunks.push(`<p class="event-summary">${esc(payload.summary)}</p>`);
+    const chips = [];
+    if (payload.review_round !== undefined && payload.review_round !== null) chips.push(`<span class="chip chip--ok">进入第 ${esc(formatNumber(payload.next_round ?? payload.review_round))} 轮审阅</span>`);
+    if (chips.length) chunks.push(`<div class="evidence-chips">${chips.join('')}</div>`);
+    return chunks.join('');
+  }
+
+  function renderReviewRejected(payload) {
+    const chunks = [];
+    chunks.push(eventField('审阅意见', hasText(payload.comment) ? `<blockquote class="quote-block">${esc(payload.comment)}</blockquote>` : '<span class="empty-note">审阅席未填写意见。</span>'));
+    const chips = [];
+    if (payload.review_round !== undefined && payload.review_round !== null) chips.push(`<span class="chip">推进轮 ${esc(formatNumber(payload.review_round))}</span>`);
+    if (payload.next_round !== undefined && payload.next_round !== null) chips.push(`<span class="chip chip--warn">进入下一轮：第 ${esc(formatNumber(payload.next_round))} 轮</span>`);
+    if (payload.max_review_rounds !== undefined && payload.max_review_rounds !== null) chips.push(`<span class="chip">审阅轮上限 ${esc(formatNumber(payload.max_review_rounds))}</span>`);
+    if (chips.length) chunks.push(`<div class="evidence-chips">${chips.join('')}</div>`);
+    return chunks.join('');
+  }
+
+  function renderReviewApproved(payload) {
+    const chunks = [];
+    chunks.push(eventField('审阅意见', hasText(payload.comment) ? `<blockquote class="quote-block">${esc(payload.comment)}</blockquote>` : '<span class="empty-note">审阅席未填写意见。</span>'));
+    const chips = [];
+    if (payload.review_round !== undefined && payload.review_round !== null) chips.push(`<span class="chip">推进轮 ${esc(formatNumber(payload.review_round))}</span>`);
+    if (payload.held_for_high_risk === true) chips.push('<span class="chip chip--warn">高风险变更待主人放行</span>');
+    if (payload.held_for_high_risk === false) chips.push('<span class="chip chip--ok">审阅通过，进入合入</span>');
+    if (chips.length) chunks.push(`<div class="evidence-chips">${chips.join('')}</div>`);
+    return chunks.join('');
+  }
+
+  function renderMergeConflict(payload) {
+    const chunks = [];
+    if (hasText(payload.detail)) chunks.push(eventField('冲突详情', `<blockquote class="quote-block">${esc(payload.detail)}</blockquote>`));
+    const chips = [];
+    if (payload.conflict_retries !== undefined && payload.conflict_retries !== null) chips.push(`<span class="chip chip--bad">冲突重试 ${esc(formatNumber(payload.conflict_retries))}${payload.max_conflict_retries !== undefined && payload.max_conflict_retries !== null ? ` / ${esc(formatNumber(payload.max_conflict_retries))}` : ''}</span>`);
+    if (chips.length) chunks.push(`<div class="evidence-chips">${chips.join('')}</div>`);
+    return chunks.join('');
+  }
+
+  function renderDecisionCreated(payload) {
+    const kind = DECISION_KINDS[payload.kind];
+    const chunks = [`<p class="event-summary">已生成裁决单${hasText(payload.code) ? ` <code class="inline-code">${esc(payload.code)}</code>` : ''}，等待主人前往待裁决收件箱裁定。</p>`];
+    const chips = [];
+    if (kind) chips.push(`<span class="chip chip--warn">${esc(kind.label)} <span class="mono">${esc(payload.kind)}</span></span>`);
+    if (payload.status !== undefined) chips.push(tokenPill(payload.status));
+    if (chips.length) chunks.push(`<div class="evidence-chips">${chips.join('')}</div>`);
+    return chunks.join('');
+  }
+
+  function renderDecisionResolved(payload) {
+    const chunks = [];
+    if (hasText(payload.code)) chunks.push(`<p class="event-summary">裁决单 <code class="inline-code">${esc(payload.code)}</code> 已由主人批复。</p>`);
+    const chips = [];
+    if (hasText(payload.action)) chips.push(`<span class="chip chip--warn">${esc(ACTION_LABELS[payload.action] || payload.action)} <span class="mono">${esc(payload.action)}</span></span>`);
+    if (payload.status !== undefined) chips.push(`<span class="chip">批复后状态</span>${tokenPill(payload.status)}`);
+    if (chips.length) chunks.push(`<div class="evidence-chips">${chips.join('')}</div>`);
+    chunks.push(eventField('人工批示', hasText(payload.comment) ? `<blockquote class="quote-block">${esc(payload.comment)}</blockquote>` : '<span class="empty-note">未填写批示意见。</span>'));
+    return chunks.join('');
+  }
+
+  function renderBlueprintUpdated(payload) {
+    const version = payload.version !== undefined ? `v${esc(String(payload.version))}` : '新版本';
+    const via = hasText(payload.via_decision) ? `，经由裁决单 <code class="inline-code">${esc(payload.via_decision)}</code>` : '';
+    return `<p class="event-summary">蓝图修订为 ${version}${via}。</p>`;
+  }
+
+  function renderPayloadValue(key, value) {
+    if (value === null || value === undefined) return '<span class="empty-note">—</span>';
+    if (typeof value === 'boolean') return `<span class="chip ${value ? 'chip--ok' : ''}">${value ? '是' : '否'}</span>`;
+    if (typeof value === 'number') return `<span class="mono">${esc(formatNumber(value))}</span>`;
+    if (typeof value === 'string') {
+      if (key === 'kind' && DECISION_KINDS[value]) return `<span class="chip">${esc(DECISION_KINDS[value].label)} <span class="mono">${esc(value)}</span></span>`;
+      if (key === 'action' && ACTION_LABELS[value]) return `<span class="chip">${esc(ACTION_LABELS[value])} <span class="mono">${esc(value)}</span></span>`;
+      if (key === 'reason' && REASON_LABELS[value]) return `<span class="chip">${esc(REASON_LABELS[value])}</span>`;
+      if (key === 'seat' && SEAT_LABELS[value]) return `<span class="chip">${esc(SEAT_LABELS[value])}</span>`;
+      if (key === 'status' || key === 'from' || key === 'to') return tokenPill(value);
+      if (value === '') return '<span class="empty-note">（空）</span>';
+      if (value.length > 200 || value.includes('\n')) return `<p class="event-summary">${esc(value)}</p>`;
+      return `<span>${esc(value)}</span>`;
+    }
+    if (Array.isArray(value)) {
+      if (!value.length) return '<span class="empty-note">（无）</span>';
+      if (value.every((item) => typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean')) {
+        return `<ul class="inline-list">${value.map((item) => `<li class="chip">${esc(String(item))}</li>`).join('')}</ul>`;
+      }
+      return `<pre class="code-block">${esc(JSON.stringify(value, null, 2))}</pre>`;
+    }
+    if (typeof value === 'object') return `<pre class="code-block">${esc(JSON.stringify(value, null, 2))}</pre>`;
+    return esc(String(value));
+  }
+
+  function renderGenericPayload(payload) {
+    const entries = Object.entries(payload).filter(([key]) => key !== 'from' && key !== 'to');
+    if (!entries.length) return '';
+    const fields = entries.map(([key, value]) => eventField(PAYLOAD_LABELS[key] || key, renderPayloadValue(key, value)));
+    return `<div class="event-fields">${fields.join('')}</div>`;
+  }
+
+  function renderSessionsSection(detail) {
+    const sessions = detail.sessions || [];
+    const ordered = sessions.slice().sort((a, b) => Number(a.seq) - Number(b.seq));
+    let rotateBadge;
+    if (detail.shouldRotate) {
+      rotateBadge = `<span class="badge badge--warn push-right" title="后端 Hub::should_rotate_session 为 true">${ICONS.warning}应轮转 · should_rotate</span>`;
+    } else {
+      rotateBadge = '<span class="badge push-right" title="后端 Hub::should_rotate_session 为 false">should_rotate = false</span>';
+    }
+    const items = ordered.length
+      ? ordered.map(renderSessionCard).join('')
+      : '<p class="empty-note">尚未登记会话。执行端注册后，会话链会出现在这里。</p>';
+    return `<section class="detail-section" aria-label="会话链">
+      <div class="detail-section-head">
+        <h3>会话链</h3>
+        <span class="detail-count">${ordered.length} 任</span>
+        ${rotateBadge}
+      </div>
+      <div class="session-list">${items}</div>
+    </section>`;
+  }
+
+  function renderSessionCard(session) {
+    const active = session.status === 'ACTIVE';
+    const tokenUsed = Math.max(0, Number(session.token_used) || 0);
+    const rounds = Math.max(0, Number(session.rounds_in_session) || 0);
+    const level = tokenLevel(tokenUsed);
+    const overRounds = rounds >= ROUND_THRESHOLD;
+    const over = active && (level === 'critical' || level === 'rotate' || overRounds);
+    const percent = Math.max(0, Math.min(100, (tokenUsed / TOKEN_THRESHOLD) * 100));
+    const percentText = percent >= 100 ? '100%+' : `${percent > 0 && percent < 10 ? percent.toFixed(1) : percent.toFixed(0)}%`;
+    const status = session.status || 'ACTIVE';
+    const seat = session.seat || '';
+    const ended = session.ended_at ? `结束 ${formatTime(session.ended_at, true)}` : '尚未结束';
+    const levelBadge = active && level !== 'normal'
+      ? `<span class="token-badge token-badge--${level}" title="Token 水位 ${percentText}">${esc(TOKEN_LEVEL_LABELS[level])}</span>`
+      : '';
+    return `<article class="session-card ${active ? 'is-active' : ''} ${over ? 'is-over' : ''}">
+      <header class="session-head">
+        <span class="session-seq">第 ${esc(String(session.seq))} 任</span>
+        <span class="status-pill status-pill--session-${esc(status.toLowerCase())}">${esc(SESSION_STATUS[status] || status)}</span>
+        <span class="badge">${esc(seatLabel(seat))}</span>
+        ${levelBadge}
+        ${active && overRounds ? '<span class="session-note">已触及轮转阈值</span>' : ''}
+        <span class="session-spacer"></span>
+      </header>
+      <div class="session-grid">
+        <div class="copy-field">
+          <span class="field-label">执行端 harness</span>
+          <div class="copy-line">
+            <code>${esc(session.harness)}</code>
+            <button type="button" class="copy-btn" data-action="copy-session" data-session-seq="${session.seq}" data-field="harness" aria-label="复制 harness" title="复制 harness">${ICONS.copy}</button>
+          </div>
+        </div>
+        <div class="copy-field">
+          <span class="field-label">session_id</span>
+          <div class="copy-line">
+            <code title="${esc(session.session_id)}">${esc(session.session_id)}</code>
+            <button type="button" class="copy-btn" data-action="copy-session" data-session-seq="${session.seq}" data-field="session_id" aria-label="复制 session_id" title="复制 session_id">${ICONS.copy}</button>
+          </div>
+        </div>
+      </div>
+      <div class="token-row">
+        <span class="field-label">Token 用量（阈值 ${formatNumber(TOKEN_THRESHOLD)}）</span>
+        <span class="token-numbers"><strong>${formatNumber(tokenUsed)}</strong> / ${formatNumber(TOKEN_THRESHOLD)} · ${percentText}</span>
+      </div>
+      <div class="meter meter--token${active && level !== 'normal' ? ` is-${level}` : ''}" role="progressbar" aria-label="会话 Token 用量" aria-valuemin="0" aria-valuemax="${TOKEN_THRESHOLD}" aria-valuenow="${Math.min(tokenUsed, TOKEN_THRESHOLD)}">
+        <span style="width:${percent.toFixed(2)}%"></span>
+      </div>
+      <div class="session-foot">
+        <span>会话内推进轮 <strong class="mono">${formatNumber(rounds)}</strong> / ${ROUND_THRESHOLD}${overRounds ? ' · 已过线' : ''}</span>
+        <span>开始 ${esc(formatTime(session.started_at, true))} · ${esc(ended)}</span>
+      </div>
+    </article>`;
+  }
+
+  function renderHandoffsSection(handoffs) {
+    const ordered = handoffs.slice().sort((a, b) => Number(b.version) - Number(a.version));
+    const items = ordered.length
+      ? ordered.map((handoff, index) => renderHandoffCard(handoff, index === 0)).join('')
+      : '<p class="empty-note">还没有历史接力单。达到上下文水位或轮数阈值后，前任会话会留下接力单。</p>';
+    return `<section class="detail-section" aria-label="历史接力单">
+      <div class="detail-section-head">
+        <h3>历史接力单</h3>
+        <span class="detail-count">${ordered.length} 份${ordered.length ? ' · 最新在前' : ''}</span>
+      </div>
+      <div class="handoff-list">${items}</div>
+    </section>`;
+  }
+
+  function handoffField(label, value) {
+    return `<div class="handoff-field"><span class="field-label">${esc(label)}</span>${hasText(value) ? `<p>${esc(value)}</p>` : '<p class="empty-note">未填写。</p>'}</div>`;
+  }
+
+  function renderHandoffCard(handoff, open) {
+    const files = Array.isArray(handoff.changed_files) ? handoff.changed_files : [];
+    const filesHtml = files.length
+      ? `<ul class="file-list">${files.map((file) => `<li>${esc(file)}</li>`).join('')}</ul>`
+      : '<p class="empty-note">未填写。</p>';
+    return `<details class="handoff-card" ${open ? 'open' : ''}>
+      <summary>
+        <span class="handoff-version">v${esc(String(handoff.version))}</span>
+        <span>来源会话 <code title="${esc(handoff.source_session_id)}">${esc(shortenMiddle(handoff.source_session_id, 30))}</code></span>
+        <span class="detail-count">${esc(formatTime(handoff.created_at, true))}</span>
+        <span class="handoff-chevron" aria-hidden="true">${ICONS.chevronDown}</span>
+      </summary>
+      <div class="handoff-body">
+        ${handoffField('进度摘要', handoff.progress_summary)}
+        <div class="handoff-field"><span class="field-label">已改文件</span>${filesHtml}</div>
+        ${handoffField('关键决策与取舍', handoff.key_decisions)}
+        ${handoffField('剩余问题与风险', handoff.remaining_risks)}
+        ${handoffField('下一步行动指引', handoff.next_actions)}
+      </div>
+    </details>`;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 空态：3 步启用引导                                                  */
+  /* ------------------------------------------------------------------ */
+
+  function onboardingHarnessLine() {
+    if (onboarding.loading && !onboarding.loaded) return '正在探测执行端…';
+    if (onboarding.error) return `执行端探测失败：${onboarding.error}`;
+    if (!onboarding.status) return '正在探测执行端…';
+    const harnesses = Array.isArray(onboarding.status.harnesses) ? onboarding.status.harnesses : [];
+    const detected = harnesses.filter((item) => item && item.client_detected === true).length;
+    const byId = new Map(harnesses.map((item) => [String(item.harness || ''), item]));
+    const seats = onboarding.status.seats && typeof onboarding.status.seats === 'object' ? onboarding.status.seats : {};
+    const seatName = (id) => {
+      const item = byId.get(String(id || ''));
+      return item && hasText(item.label) ? item.label : (hasText(id) ? id : '未选择');
+    };
+    return `已探测到 ${detected} / ${harnesses.length} 个执行端 · 审阅席：${seatName(seats.architect)} · 交付席：${seatName(seats.tech_lead)}`;
+  }
+
+  function renderOnboarding() {
+    const host = $('#empty-onboarding');
+    if (!host) return;
+    const boardSection = $('#board-section');
+    const empty = state.booted && state.initiatives.length === 0;
+    host.hidden = !empty;
+    if (boardSection) boardSection.hidden = empty;
+    if (!empty) return;
+    if (!onboarding.loaded && !onboarding.loading) loadOnboardingStatus();
+    host.innerHTML = `<div class="onboarding-card">
+      <div class="onboarding-head">
+        <span class="eyebrow">开始使用</span>
+        <h2 id="onboarding-title" class="onboarding-title">3 步启用 Agent Hub</h2>
+        <p class="onboarding-lead">还没有需求单。先装配执行端，再建一张需求单，然后把开场 Prompt 交给审阅席。</p>
+      </div>
+      <ol class="onboarding-steps">
+        <li class="onboarding-step">
+          <span class="onboarding-step-no" aria-hidden="true">1</span>
+          <div class="onboarding-step-body">
+            <h3>装配执行端</h3>
+            <p class="onboarding-probe"><span class="onboarding-probe-dot${onboarding.error ? ' is-error' : ''}" aria-hidden="true"></span><span>${esc(onboardingHarnessLine())}</span></p>
+            <div class="onboarding-actions">
+              <button type="button" class="btn btn--sm btn--primary" data-action="open-harness">打开执行端装配</button>
+              <button type="button" class="btn btn--sm" data-action="refresh-onboarding">重新探测</button>
+            </div>
+          </div>
+        </li>
+        <li class="onboarding-step">
+          <span class="onboarding-step-no" aria-hidden="true">2</span>
+          <div class="onboarding-step-body">
+            <h3>新建第一个需求单</h3>
+            <p>写清目标、目标仓库、基准分支与验收标准；蓝图未锁定时仍可修订。</p>
+            <div class="onboarding-actions">
+              <button type="button" class="btn btn--sm btn--primary" data-action="new-initiative">新建需求单</button>
+            </div>
+          </div>
+        </li>
+        <li class="onboarding-step">
+          <span class="onboarding-step-no" aria-hidden="true">3</span>
+          <div class="onboarding-step-body">
+            <h3>复制开场 Prompt</h3>
+            <pre class="onboarding-prompt" id="onboarding-prompt">${esc(ONBOARDING_PROMPT)}</pre>
+            <div class="onboarding-actions">
+              <button type="button" class="btn btn--sm" data-action="copy-onboarding-prompt">复制开场 Prompt</button>
+            </div>
+          </div>
+        </li>
+      </ol>
+    </div>`;
+  }
+
+  async function loadOnboardingStatus() {
+    if (onboarding.loading) return;
+    onboarding.loading = true;
+    onboarding.error = null;
+    renderOnboarding();
+    try {
+      onboarding.status = await api('/api/harness/status');
+    } catch (error) {
+      onboarding.error = errorMessage(error);
+    } finally {
+      onboarding.loading = false;
+      onboarding.loaded = true;
+    }
+    renderOnboarding();
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 全局渲染入口                                                        */
+  /* ------------------------------------------------------------------ */
+
+  function renderAll() {
+    if (!state.booted) return;
+    renderStatus();
+    renderInitiatives();
+    renderOnboarding();
+    renderInbox();
+    renderBoard();
+    renderDrawer();
+    renderFooter();
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 模态弹窗与表单                                                      */
+  /* ------------------------------------------------------------------ */
+
+  function openModal(options) {
+    const modal = $('#modal');
+    if (!modal) return;
+    if (modal.open) modal.close();
+    const token = ++modalSeq;
+    modal.dataset.token = String(token);
+    modal.className = `modal${options.wide ? ' modal--wide' : ''}`;
+    const submitVariant = options.submitVariant === 'danger' ? 'btn--danger' : 'btn--primary';
+    modal.innerHTML = `<form class="modal-form" id="modal-form" novalidate>
+      <div class="modal-head">
+        <div class="modal-head-copy">
+          <h2 id="modal-title">${esc(options.title)}</h2>
+          ${options.subtitle ? `<p class="modal-sub">${esc(options.subtitle)}</p>` : ''}
+        </div>
+        <button type="button" class="icon-btn" data-modal-close aria-label="关闭弹窗" title="关闭（Esc）">${ICONS.close}</button>
+      </div>
+      <div class="modal-body">
+        <div id="modal-error" class="form-error" role="alert" hidden></div>
+        ${options.body || ''}
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn" data-modal-close>取消</button>
+        <button type="submit" class="btn ${submitVariant}" id="modal-submit">${esc(options.submitLabel || '确认')}</button>
+      </div>
+    </form>`;
+
+    const form = modal.querySelector('#modal-form');
+    const errorBox = modal.querySelector('#modal-error');
+    const submitButton = modal.querySelector('#modal-submit');
+
+    modal.querySelectorAll('[data-modal-close]').forEach((button) => {
+      button.addEventListener('click', () => modal.close());
+    });
+
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      if (submitButton.disabled) return;
+      errorBox.hidden = true;
+      errorBox.textContent = '';
+      submitButton.disabled = true;
+      const originalLabel = submitButton.textContent;
+      submitButton.textContent = '处理中…';
+      try {
+        await options.onSubmit(form);
+        if (modal.open && modal.dataset.token === String(token)) modal.close();
+      } catch (error) {
+        if (modal.dataset.token !== String(token)) return;
+        errorBox.textContent = errorMessage(error);
+        errorBox.hidden = false;
+        submitButton.disabled = false;
+        submitButton.textContent = originalLabel;
+      }
+    });
+
+    if (!modal.open) modal.showModal();
+    const first = modal.querySelector('[data-autofocus]')
+      || modal.querySelector('.modal-body input:not([type="checkbox"]), .modal-body textarea, .modal-body select');
+    if (first) {
+      try {
+        first.focus({ preventScroll: true });
+      } catch (error) {
+        /* ignore focus errors */
+      }
+    }
+  }
+
+  function fieldLabelHtml(label, required, optional) {
+    return `${esc(label)}${required ? ' <span class="required-star" aria-hidden="true">*</span>' : ''}${optional ? ' <span class="optional">可选</span>' : ''}`;
+  }
+
+  function textField(options) {
+    const id = `f-${options.name}`;
+    return `<div class="form-field">
+      <label for="${id}">${fieldLabelHtml(options.label, options.required, options.optional)}</label>
+      <input class="input${options.mono ? ' mono' : ''}" id="${id}" name="${options.name}" type="${options.type || 'text'}" value="${esc(options.value || '')}" placeholder="${esc(options.placeholder || '')}" ${options.required ? 'required' : ''} ${options.autofocus ? 'data-autofocus' : ''} ${options.attrs || ''} autocomplete="off">
+      ${options.hint ? `<p class="form-hint">${esc(options.hint)}</p>` : ''}
+    </div>`;
+  }
+
+  function textareaField(options) {
+    const id = `f-${options.name}`;
+    const sizeClass = options.blueprint ? ' textarea--blueprint' : (options.tall ? ' textarea--tall' : '');
+    return `<div class="form-field">
+      <label for="${id}">${fieldLabelHtml(options.label, options.required, options.optional)}</label>
+      <textarea class="textarea${options.mono ? ' mono' : ''}${sizeClass}" id="${id}" name="${options.name}" rows="${options.rows || 3}" placeholder="${esc(options.placeholder || '')}" ${options.required ? 'required' : ''} ${options.autofocus ? 'data-autofocus' : ''}>${esc(options.value || '')}</textarea>
+      ${options.hint ? `<p class="form-hint">${esc(options.hint)}</p>` : ''}
+    </div>`;
+  }
+
+  function selectField(options) {
+    const id = `f-${options.name}`;
+    const items = options.options.map((item) => `<option value="${esc(item.value)}" ${String(item.value) === String(options.value) ? 'selected' : ''} ${item.disabled ? 'disabled' : ''}>${esc(item.label)}</option>`).join('');
+    return `<div class="form-field">
+      <label for="${id}">${fieldLabelHtml(options.label, options.required, options.optional)}</label>
+      <select class="select" id="${id}" name="${options.name}" ${options.required ? 'required' : ''}>${items}</select>
+      ${options.hint ? `<p class="form-hint">${esc(options.hint)}</p>` : ''}
+    </div>`;
+  }
+
+  function checkboxField(options) {
+    const id = `f-${options.name}`;
+    return `<div class="check-field">
+      <input type="checkbox" id="${id}" name="${options.name}" ${options.checked ? 'checked' : ''}>
+      <label for="${id}">${esc(options.label)}${options.hint ? `<span class="form-hint">${esc(options.hint)}</span>` : ''}</label>
+    </div>`;
+  }
+
+  function commentField(options = {}) {
+    const required = Boolean(options.required);
+    return textareaField({
+      label: options.label || (required ? '批示内容' : '批示意见'),
+      name: 'comment',
+      required,
+      optional: !required,
+      placeholder: options.placeholder || (required ? '写明下一步的具体要求…' : '可补充说明，留档到裁决记录与时间轴。'),
+      hint: required ? '指令批示必须填写，提交后写入裁决记录与时间轴。' : '可选，写入裁决记录与时间轴。',
+      rows: required ? 4 : 3,
+      autofocus: options.autofocus !== false,
+    });
+  }
+
+  function formValue(form, name) {
+    const field = form.elements.namedItem(name);
+    if (!field) return '';
+    if (field.type === 'checkbox') return Boolean(field.checked);
+    return typeof field.value === 'string' ? field.value.trim() : '';
+  }
+
+  function requireValue(form, name, label) {
+    const value = formValue(form, name);
+    const field = form.elements.namedItem(name);
+    if (typeof value !== 'string' || !value) {
+      if (field && typeof field.focus === 'function') {
+        field.focus();
+        field.setAttribute('aria-invalid', 'true');
+      }
+      throw new Error(`请填写「${label}」。`);
+    }
+    if (field && typeof field.removeAttribute === 'function') field.removeAttribute('aria-invalid');
+    return value;
+  }
+
+  function toast(message, tone = 'info') {
+    const region = $('#toasts');
+    if (!region) return;
+    while (region.children.length >= 4) region.firstElementChild.remove();
+    const node = document.createElement('div');
+    node.className = `toast toast--${tone}`;
+    const text = document.createElement('span');
+    text.className = 'toast-text';
+    text.textContent = message;
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'toast-close';
+    close.setAttribute('aria-label', '关闭提示');
+    close.textContent = '×';
+    close.addEventListener('click', () => node.remove());
+    node.append(text, close);
+    region.append(node);
+    setTimeout(() => {
+      node.classList.add('is-leaving');
+      setTimeout(() => node.remove(), 200);
+    }, tone === 'error' ? 6500 : 4200);
+  }
+
+  async function withButtonTask(button, task) {
+    if (button && button.disabled) return;
+    if (button) {
+      button.disabled = true;
+      button.setAttribute('aria-busy', 'true');
+    }
+    try {
+      await task();
+    } catch (error) {
+      toast(errorMessage(error), 'error');
+    } finally {
+      if (button && button.isConnected) {
+        button.disabled = false;
+        button.removeAttribute('aria-busy');
+      }
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 操作：全局急停 / 单包急停 / 筛选 / 打开详情                         */
+  /* ------------------------------------------------------------------ */
+
+  async function performGlobalControl(paused) {
+    const button = $('#global-control-btn');
+    await withButtonTask(button, async () => {
+      await api(paused ? '/api/control/pause' : '/api/control/resume', { method: 'POST' });
+      toast(paused ? '已全局急停：自动流转已冻结。' : '已全局恢复：自动流转已解冻。', paused ? 'info' : 'success');
+      await refreshAll();
+    });
+  }
+
+  async function performPackageControl(packageId, paused, button) {
+    const pkg = findPackage(packageId);
+    if (!pkg) return;
+    await withButtonTask(button, async () => {
+      await api(`/api/work-packages/${packageId}/${paused ? 'pause' : 'resume'}`, { method: 'POST' });
+      toast(paused ? `工作包 ${pkg.code} 已急停。` : `工作包 ${pkg.code} 已恢复。`, paused ? 'info' : 'success');
+      await refreshAll();
+    });
+  }
+
+  function setFilter(initiativeId) {
+    const next = initiativeId === null ? null : Number(initiativeId);
+    state.filter = next;
+    state.completedExpanded = false;
+    if (next === null) {
+      state.viewAutoHint = '';
+    } else {
+      const initiative = findInitiative(next);
+      if (initiative) applyAutoViewForStatus(initiative.status);
+    }
+    reconcileInitiativeSelection();
+    renderAll();
+    closeSidebarDrawer();
+    if (!isMobileSidebar()) {
+      const node = document.querySelector(`#initiative-sidebar [data-action="filter-initiative"][data-initiative-id="${next === null ? 'all' : next}"]`);
+      if (node) node.focus({ preventScroll: true });
+    }
+  }
+
+  function openPackage(packageId, tab = null) {
+    const pkg = findPackage(packageId);
+    if (!pkg) {
+      toast('找不到该工作包，数据可能已刷新。', 'error');
+      return;
+    }
+    if (state.selectedPackageId !== packageId) state.detail = null;
+    if (tab && DRAWER_TAB_KEYS.has(tab)) state.detailTab = tab;
+    else if (state.selectedPackageId !== packageId) state.detailTab = 'overview';
+    state.selectedPackageId = packageId;
+    renderBoard();
+    renderDrawer();
+    const dialog = $('#detail-drawer');
+    if (dialog && !dialog.open) {
+      dialog.showModal();
+      const body = $('#drawer-body');
+      if (body) body.scrollTop = 0;
+    }
+    refreshDetail(packageId);
+  }
+
+  function retryDetail() {
+    if (state.selectedPackageId === null) return;
+    state.detail = null;
+    renderDrawer();
+    refreshDetail(state.selectedPackageId);
+  }
+
+  async function copySessionField(seq, field) {
+    if (field !== 'harness' && field !== 'session_id') return;
+    const detail = state.detail;
+    const session = detail && Array.isArray(detail.sessions)
+      ? detail.sessions.find((item) => Number(item.seq) === Number(seq))
+      : null;
+    if (!session) {
+      toast('未找到该会话，数据可能已刷新。', 'error');
+      return;
+    }
+    const value = String(session[field] ?? '');
+    if (!value) {
+      toast('该字段为空，无法复制。', 'error');
+      return;
+    }
+    const ok = await copyText(value);
+    if (ok) toast(`已复制 ${field}。`, 'success');
+    else toast('复制失败，请手动选择文本复制。', 'error');
+  }
+
+  async function copyText(value) {
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(value);
+        return true;
+      }
+    } catch (error) {
+      /* fall through to legacy path */
+    }
+    try {
+      const area = document.createElement('textarea');
+      area.value = value;
+      area.setAttribute('readonly', '');
+      area.style.position = 'fixed';
+      area.style.top = '-1000px';
+      area.style.opacity = '0';
+      document.body.appendChild(area);
+      area.select();
+      const ok = document.execCommand('copy');
+      area.remove();
+      return ok;
+    } catch (error) {
+      return false;
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 操作：需求单生命周期                                                */
+  /* ------------------------------------------------------------------ */
+
+  function openCreateInitiativeModal() {
+    const body = [
+      textField({ label: '标题', name: 'title', required: true, placeholder: '一句话说明这次研发目标', autofocus: true }),
+      textField({ label: '目标仓库绝对路径', name: 'repo_path', required: true, placeholder: '例如 D:/work/repo', mono: true, hint: '必须指向本机已有 Git 仓库的绝对路径。' }),
+      `<div class="form-row">
+        ${textField({ label: '基准分支', name: 'base_branch', required: true, value: 'main', placeholder: 'main', mono: true })}
+        ${textField({ label: '编码', name: 'code', optional: true, placeholder: '留空自动生成，如 REQ-001', mono: true })}
+      </div>`,
+      `<div class="form-row">
+        ${textField({ label: '集成分支', name: 'integration_branch', optional: true, placeholder: '留空默认 hub/<编码>', mono: true, hint: '默认 hub/<编码>。' })}
+        ${textField({ label: '并发上限', name: 'max_concurrency', optional: true, placeholder: '留空使用默认值', type: 'number', attrs: 'min="1" step="1" inputmode="numeric"', mono: true })}
+      </div>`,
+      textareaField({ label: '蓝图（Markdown）', name: 'blueprint_markdown', optional: true, placeholder: '目标、架构约束与验收准则…', mono: true, rows: 6, hint: '可稍后修订；蓝图锁定后进入调度，只有主人裁决可以修订。' }),
+    ].join('');
+    openModal({
+      title: '新建需求单',
+      subtitle: '需求单承载蓝图与全部工作包；未锁定前蓝图可修订。',
+      wide: true,
+      submitLabel: '创建需求单',
+      body,
+      onSubmit: async (form) => {
+        const title = requireValue(form, 'title', '标题');
+        const repoPath = requireValue(form, 'repo_path', '目标仓库绝对路径');
+        const baseBranch = requireValue(form, 'base_branch', '基准分支');
+        const payload = { title, repo_path: repoPath, base_branch: baseBranch };
+        const code = formValue(form, 'code');
+        const integrationBranch = formValue(form, 'integration_branch');
+        const blueprint = formValue(form, 'blueprint_markdown');
+        const maxConcurrency = formValue(form, 'max_concurrency');
+        if (code) payload.code = code;
+        if (integrationBranch) payload.integration_branch = integrationBranch;
+        if (blueprint) payload.blueprint_markdown = blueprint;
+        if (maxConcurrency) {
+          const limit = Number(maxConcurrency);
+          if (!Number.isInteger(limit) || limit < 1) throw new Error('并发上限必须是正整数。');
+          payload.max_concurrency = limit;
+        }
+        const created = await api('/api/initiatives', { method: 'POST', body: payload });
+        if (created && created.id !== undefined) state.filter = created.id;
+        toast(`需求单 ${created && created.code ? created.code : title} 已创建。`, 'success');
+        await refreshAll();
+      },
+    });
+  }
+
+  function openAddPackageModal(initiativeId) {
+    const activeInitiatives = state.initiatives.filter((item) => item.status === 'ACTIVE');
+    if (!activeInitiatives.length) {
+      toast('当前没有 ACTIVE 需求单，无法添加工作包；请先创建需求单或恢复运行。', 'error');
+      return;
+    }
+    const target = activeInitiatives.some((item) => item.id === initiativeId) ? initiativeId : activeInitiatives[0].id;
+    const options = state.initiatives.map((item) => ({
+      value: String(item.id),
+      label: `${item.code} · ${item.title}${item.status === 'ACTIVE' ? '' : `（${initiativeStatusLabel(item.status)}，不可新增）`}`,
+      disabled: item.status !== 'ACTIVE',
+    }));
+    const body = [
+      selectField({ label: '所属需求单', name: 'initiative_id', required: true, value: String(target), options, hint: '仅 ACTIVE 需求单可新增工作包。' }),
+      `<div class="form-row">
+        ${textField({ label: '标题', name: 'title', required: true, placeholder: '工作包的一句话目标', autofocus: true })}
+        ${textField({ label: '编码', name: 'code', optional: true, placeholder: '留空自动生成，如 WP-001', mono: true })}
+      </div>`,
+      textareaField({ label: '描述', name: 'description', optional: true, placeholder: '目标描述与完成标准…', rows: 2 }),
+      `<div class="form-row">
+        ${textareaField({ label: '改动边界 scope', name: 'scope', optional: true, placeholder: '允许修改的文件或模块…', rows: 2 })}
+        ${textareaField({ label: '禁止触碰 non_goals', name: 'non_goals', optional: true, placeholder: '明确不能触碰的范围…', rows: 2 })}
+      </div>`,
+      textField({ label: '验收命令 verify_cmd', name: 'verify_cmd', optional: true, placeholder: '例如 cargo test --all-targets', mono: true, hint: '在工作包 worktree 内执行；留空表示不配置。非 0 退出会拦截交工。' }),
+      textField({ label: '依赖编码', name: 'depends_on', optional: true, placeholder: '例如 WP-001, WP-002', mono: true, hint: '填写本需求单内已有工作包的编码，逗号或空格分隔；后端校验 DAG 无环。' }),
+      checkboxField({ label: '标记为高风险变更（合入前必须由主人显式放行）', name: 'is_high_risk', hint: '高风险工作包在审阅通过时生成 HIGH_RISK 裁决单。' }),
+    ].join('');
+    openModal({
+      title: '添加工作包',
+      subtitle: '一次添加一个工作包；编码、依赖与 DAG 由后端事务内校验。',
+      wide: true,
+      submitLabel: '添加工作包',
+      body,
+      onSubmit: async (form) => {
+        const targetId = Number(requireValue(form, 'initiative_id', '所属需求单'));
+        if (!Number.isFinite(targetId)) throw new Error('所属需求单无效。');
+        const title = requireValue(form, 'title', '标题');
+        const payload = {
+          title,
+          description: formValue(form, 'description'),
+          scope: formValue(form, 'scope'),
+          non_goals: formValue(form, 'non_goals'),
+          is_high_risk: Boolean(formValue(form, 'is_high_risk')),
+        };
+        const code = formValue(form, 'code');
+        const verifyCmd = formValue(form, 'verify_cmd');
+        const dependsRaw = formValue(form, 'depends_on');
+        if (code) payload.code = code;
+        if (verifyCmd) payload.verify_cmd = verifyCmd;
+        if (dependsRaw) {
+          const dependencies = [...new Set(dependsRaw.split(/[\s,，、]+/u).filter(Boolean))];
+          if (dependencies.length) payload.depends_on = dependencies;
+        }
+        const result = await api(`/api/initiatives/${targetId}/work-packages`, {
+          method: 'POST',
+          body: { work_packages: [payload] },
+        });
+        const created = Array.isArray(result) ? result[0] : result;
+        state.filter = targetId;
+        toast(created && created.code ? `工作包 ${created.code} 已创建。` : '工作包已创建。', 'success');
+        await refreshAll();
+      },
+    });
+  }
+
+  function confirmCompleteInitiative(initiativeId) {
+    const initiative = findInitiative(initiativeId);
+    if (!initiative) return;
+    if (initiative.status !== 'ACTIVE') {
+      toast('仅 ACTIVE 需求单可收口。', 'error');
+      return;
+    }
+    const openDecisions = state.decisions.filter((decision) => {
+      const pkg = findPackage(decision.work_package_id);
+      return pkg && pkg.initiative_id === initiativeId;
+    }).length;
+    const unfinished = state.packages.filter((item) => item.initiative_id === initiativeId && item.status !== 'DONE' && item.status !== 'CANCELLED').length;
+    const blockers = [];
+    if (unfinished) blockers.push(`仍有 ${unfinished} 个未完成工作包，后端会拒绝收口，请先处理或取消它们。`);
+    if (openDecisions) blockers.push(`仍有 ${openDecisions} 张待裁决单，后端会拒绝收口，请先完成裁定。`);
+    const verdict = blockers.length
+      ? `<div class="warn-callout">${esc(blockers.join('\n'))}</div>`
+      : '<div class="info-callout">所有工作包均为终态，且没有待裁决单，可以收口。</div>';
+    openModal({
+      title: '收口需求单',
+      subtitle: `${initiative.code} · ${initiative.title}`,
+      submitLabel: '确认收口',
+      body: `<p class="confirm-summary">将需求单 <code class="inline-code">${esc(initiative.code)}</code> 标记为已收口（COMPLETED），并清理该需求单残留的临时 worktree 与分支。</p>${verdict}<p class="confirm-detail">收口后需求单不再接受新增工作包或流转；页面不提供回退。</p>`,
+      onSubmit: async () => {
+        const updated = await api(`/api/initiatives/${initiativeId}/complete`, { method: 'POST' });
+        toast(`需求单 ${updated && updated.code ? updated.code : initiative.code} 已收口。`, 'success');
+        await refreshAll();
+      },
+    });
+  }
+
+  function confirmCancelInitiative(initiativeId) {
+    const initiative = findInitiative(initiativeId);
+    if (!initiative) return;
+    if (initiative.status !== 'ACTIVE' && initiative.status !== 'PAUSED') {
+      toast('需求单已到终态，不能取消。', 'error');
+      return;
+    }
+    openModal({
+      title: '取消需求单',
+      subtitle: `${initiative.code} · ${initiative.title}`,
+      submitLabel: '确认取消需求单',
+      submitVariant: 'danger',
+      body: `<p class="confirm-summary">取消需求单 <code class="inline-code">${esc(initiative.code)}</code>，所有未完成工作包与 OPEN 裁决单都会被关闭为已取消状态，并清理该需求单的临时 worktree、临时分支与绑定。</p><div class="danger-callout">集成分支与基准分支不会被删除，但未完成的工作包无法再继续正常流转。</div><p class="confirm-detail">这是一项破坏性操作；请在确认所有未交付工作已放弃后执行。</p>`,
+      onSubmit: async () => {
+        const updated = await api(`/api/initiatives/${initiativeId}/cancel`, { method: 'POST' });
+        toast(`需求单 ${updated && updated.code ? updated.code : initiative.code} 已取消。`, 'success');
+        await refreshAll();
+      },
+    });
+  }
+
+  function confirmCleanupInitiative(initiativeId) {
+    const initiative = findInitiative(initiativeId);
+    if (!initiative) return;
+    openModal({
+      title: '兜底清理',
+      subtitle: `${initiative.code} · ${initiative.title}`,
+      submitLabel: '开始清理',
+      body: `<p class="confirm-summary">扫描并移除 <code class="inline-code">${esc(initiative.code)}</code> 残留的临时 worktree 与临时分支，并清除工作包上的 worktree 绑定。</p><p class="confirm-detail">只清理该需求单的临时资源；不会删除集成分支、基准分支或已合入的提交历史。</p>`,
+      onSubmit: async () => {
+        const report = await api(`/api/initiatives/${initiativeId}/cleanup`, { method: 'POST' });
+        const parts = [];
+        if (report && Array.isArray(report.removed_worktrees) && report.removed_worktrees.length) parts.push(`worktree ${report.removed_worktrees.length} 个`);
+        if (report && Array.isArray(report.removed_branches) && report.removed_branches.length) parts.push(`临时分支 ${report.removed_branches.length} 个`);
+        if (report && report.cleared_bindings) parts.push(`绑定 ${report.cleared_bindings} 项`);
+        if (report && report.pruned) parts.push('已执行 worktree prune');
+        toast(parts.length ? `清理完成：${parts.join('，')}。` : '清理完成：没有发现需要移除的残留。', 'success');
+        await refreshAll();
+      },
+    });
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 操作：蓝图编辑 / 锁定                                               */
+  /* ------------------------------------------------------------------ */
+
+  function openEditBlueprintModal(initiativeId) {
+    const initiative = findInitiative(initiativeId);
+    if (!initiative) return;
+    if (initiative.blueprint_locked) {
+      toast('蓝图已锁定，不能再直接修订；只能通过 BLUEPRINT_BOUNDARY 裁决单由主人修订。', 'info');
+      return;
+    }
+    if (initiative.status !== 'ACTIVE') {
+      toast('需求单不是 ACTIVE 状态，不能修订蓝图。', 'error');
+      return;
+    }
+    openModal({
+      title: `编辑蓝图 · ${initiative.code}`,
+      subtitle: `当前 v${initiative.blueprint_version} · 未锁定；保存后版本 +1 并记入时间轴。`,
+      wide: true,
+      submitLabel: '保存蓝图',
+      body: `<div class="info-callout">锁定前由审阅席修订蓝图（seat=architect）；锁定后只能通过待裁决收件箱的 BLUEPRINT_BOUNDARY 裁决单由主人修订。</div>
+        ${textareaField({ label: '蓝图（Markdown）', name: 'blueprint_markdown', value: initiative.blueprint_markdown || '', required: true, placeholder: '目标、架构约束与验收准则…', hint: '内容必须非空；保存会直接生成新的蓝图版本。', mono: true, blueprint: true, rows: 16, autofocus: true })}`,
+      onSubmit: async (form) => {
+        const blueprint = requireValue(form, 'blueprint_markdown', '蓝图');
+        const updated = await api(`/api/initiatives/${initiativeId}/blueprint`, {
+          method: 'PUT',
+          body: { seat: 'architect', blueprint_markdown: blueprint },
+        });
+        toast(`蓝图已更新至 v${updated && updated.blueprint_version !== undefined ? updated.blueprint_version : initiative.blueprint_version + 1}。`, 'success');
+        await refreshAll();
+      },
+    });
+  }
+
+  function confirmLockBlueprint(initiativeId) {
+    const initiative = findInitiative(initiativeId);
+    if (!initiative) return;
+    if (initiative.blueprint_locked) {
+      toast('蓝图已锁定。', 'info');
+      return;
+    }
+    if (initiative.status !== 'ACTIVE') {
+      toast('需求单不是 ACTIVE 状态，不能锁定蓝图。', 'error');
+      return;
+    }
+    if (!hasText(initiative.blueprint_markdown)) {
+      toast('蓝图正文为空，请先编辑蓝图。', 'error');
+      return;
+    }
+    openModal({
+      title: '锁定蓝图并进入调度',
+      subtitle: `${initiative.code} · ${initiative.title}`,
+      submitLabel: '锁定并进入调度',
+      body: `<p class="confirm-summary">确定锁定蓝图 v${initiative.blueprint_version} 吗？</p><div class="warn-callout">锁定时会把 DRAFT 工作包按依赖转入 READY_FOR_DEV 或 BLOCKED_BY_DEP，并冻结各席位对蓝图的直接修订。之后只有主人可通过 BLUEPRINT_BOUNDARY 裁决单的「在线编辑新蓝图」修订。</div>`,
+      onSubmit: async () => {
+        await api(`/api/initiatives/${initiativeId}/lock-blueprint`, { method: 'POST' });
+        toast(`蓝图 ${initiative.code} 已锁定，调度已启动。`, 'success');
+        await refreshAll();
+      },
+    });
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 操作：裁决单批复                                                    */
+  /* ------------------------------------------------------------------ */
+
+  function openResolveModal(decision, action) {
+    const allowed = DECISION_ACTIONS[decision.kind] || [];
+    if (!allowed.includes(action)) return;
+    const kind = DECISION_KINDS[decision.kind] || { label: decision.kind || '裁决单' };
+    const pkg = findPackage(decision.work_package_id);
+    const initiative = pkg ? findInitiative(pkg.initiative_id) : null;
+    const packageLabel = pkg ? `${pkg.code} · ${pkg.title}` : `工作包 #${decision.work_package_id}`;
+    const context = `<p class="confirm-detail">${esc(packageLabel)}${initiative ? ` · ${esc(initiative.code)}` : ''} · ${esc(kind.label)} · ${esc(decision.code)}</p>`;
+    const advice = `<div class="confirm-quote"><span class="field-label">审阅席建议</span><p>${hasText(decision.architect_advice) ? esc(decision.architect_advice) : '审阅席尚未给出建议。'}</p></div>`;
+
+    const submit = async (form) => {
+      const payload = { action };
+      if (action === 'DIRECTIVE') {
+        payload.comment = requireValue(form, 'comment', '批示内容');
+      } else if (action === 'UPDATE_BLUEPRINT') {
+        payload.blueprint_markdown = requireValue(form, 'blueprint_markdown', '新蓝图');
+      } else {
+        const comment = formValue(form, 'comment');
+        if (comment) payload.comment = comment;
+      }
+      await api(`/api/decisions/${decision.id}/resolve`, { method: 'POST', body: payload });
+      toast(`已提交批复：${ACTION_LABELS[action] || action}。`, 'success');
+      await refreshAll();
+    };
+
+    if (action === 'ACCEPT_ADVICE') {
+      openModal({
+        title: '采纳审阅席建议',
+        subtitle: `解除 ${decision.code} 的阻塞，工作包回到阻塞前状态。`,
+        submitLabel: '确认采纳建议',
+        body: `${context}${advice}${commentField()}`,
+        onSubmit: submit,
+      });
+    } else if (action === 'DIRECTIVE') {
+      openModal({
+        title: '提交指令批示',
+        subtitle: `以明确的批示要求解除 ${decision.code} 的阻塞。`,
+        submitLabel: '提交批示',
+        body: `${context}${advice}${commentField({ required: true, label: '批示内容' })}`,
+        onSubmit: submit,
+      });
+    } else if (action === 'RESET_RETRIES_AND_CONTINUE') {
+      openModal({
+        title: '重置计数并继续',
+        subtitle: `采纳建议并把 ${pkg ? pkg.code : '该工作包'} 直接送回开发中。`,
+        submitLabel: '重置计数继续',
+        body: `${context}${advice}<div class="info-callout">将清零推进轮、门禁失败次数与冲突重试次数（review_round / gate_failures / conflict_retries → 0），并把工作包状态重置为 IN_DEV。</div>${commentField()}`,
+        onSubmit: submit,
+      });
+    } else if (action === 'UPDATE_BLUEPRINT') {
+      if (!initiative) {
+        toast('未找到所属需求单，无法编辑新蓝图。', 'error');
+        return;
+      }
+      openModal({
+        title: '在线编辑新蓝图',
+        subtitle: `${initiative.code} · 当前 v${initiative.blueprint_version} · 提交即修订并解除阻塞`,
+        wide: true,
+        submitLabel: '保存并提交批复',
+        body: `${context}<div class="warn-callout">提交后将立即以新蓝图修订需求单（版本 +1），并解除 ${decision.code} 对工作包的阻塞；此路径由主人裁决驱动，不受蓝图锁定限制。</div>${textareaField({ label: '新蓝图（Markdown）', name: 'blueprint_markdown', value: initiative.blueprint_markdown || '', required: true, placeholder: '目标、架构约束与验收准则…', hint: '内容必须非空；修订会生成新版本，并写入时间轴与裁决记录。', mono: true, blueprint: true, rows: 16, autofocus: true })}`,
+        onSubmit: submit,
+      });
+    } else if (action === 'APPROVE_HIGH_RISK') {
+      openModal({
+        title: '放行高风险变更',
+        subtitle: `仅对 ${pkg ? pkg.code : '该工作包'} 生效；工作包回到阻塞前状态后继续流转。`,
+        submitLabel: '放行高风险',
+        body: `${context}<div class="warn-callout">由主人显式放行本次高风险变更。放行不等于合入主干，后续仍按审阅与合入流程推进。</div>${commentField()}`,
+        onSubmit: submit,
+      });
+    } else if (action === 'CANCEL_WORK_PACKAGE') {
+      openModal({
+        title: '取消工作包',
+        subtitle: `取消 ${pkg ? pkg.code : '该工作包'} 并关闭当前裁决单。`,
+        submitLabel: '确认取消工作包',
+        submitVariant: 'danger',
+        body: `${context}<div class="danger-callout">工作包将转为 CANCELLED，不能通过正常流转恢复。若仍有残留 worktree 或临时分支，可稍后在需求单工具栏执行「兜底清理」。</div>${commentField({ label: '取消说明' })}`,
+        onSubmit: submit,
+      });
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 执行端装配                                                          */
+  /* ------------------------------------------------------------------ */
+
+  const HARNESS_ORDER = ['antigravity', 'dsh_desktop', 'claude_code', 'codex_cli'];
+  const HARNESS_FALLBACK_LABELS = {
+    antigravity: 'Antigravity',
+    dsh_desktop: 'DSH Desktop',
+    claude_code: 'Claude Code',
+    codex_cli: 'Codex CLI',
+  };
+  const HARNESS_SEAT_IDS = ['architect', 'tech_lead'];
+  const HARNESS_SEAT_NAMES = { architect: '审阅席', tech_lead: '交付席' };
+  const HARNESS_ACTION_LABELS = {
+    create: '新建',
+    update: '更新',
+    release: '释放',
+    unchanged: '无变化',
+    delete: '删除',
+  };
+  const HARNESS_ACTION_TONES = {
+    create: 'badge--ok',
+    update: 'badge--info',
+    release: 'badge--accent',
+    delete: 'badge--danger',
+    unchanged: '',
+  };
+
+  const harnessUi = {
+    status: null,
+    preview: null,
+    cardSeats: {},
+    dshDraft: undefined,
+    seq: 0,
+  };
+
+  function harnessToken() {
+    return window.__AGENT_HUB_DESKTOP_TOKEN__;
+  }
+
+  function harnessCanWrite() {
+    const token = harnessToken();
+    return Boolean(
+      harnessUi.status
+      && harnessUi.status.write_enabled === true
+      && typeof token === 'string'
+      && token.length > 0,
+    );
+  }
+
+  async function harnessApi(path, options = {}) {
+    const headers = {};
+    if (options.body !== undefined) headers['Content-Type'] = 'application/json';
+    const token = harnessToken();
+    if (typeof token === 'string' && token.length > 0) headers['X-Agent-Hub-Desktop-Token'] = token;
+    let response;
+    try {
+      response = await fetch(path, {
+        method: options.method || 'GET',
+        headers,
+        body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+        cache: 'no-store',
+      });
+    } catch (error) {
+      throw new Error('无法连接 Agent Hub，请确认服务仍在运行。');
+    }
+    let text = '';
+    try {
+      text = await response.text();
+    } catch (error) {
+      throw new Error('读取响应失败，请重试。');
+    }
+    let data = null;
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch (error) {
+        data = null;
+      }
+    }
+    if (!response.ok) {
+      const detail = data && data.error && data.error.message ? data.error.message : `请求失败（HTTP ${response.status}）`;
+      const failure = new Error(detail);
+      failure.status = response.status;
+      failure.code = data && data.error ? data.error.code : '';
+      throw failure;
+    }
+    return data;
+  }
+
+  function harnessLabel(item, harnessId) {
+    if (item && hasText(item.label)) return item.label;
+    const id = item && item.harness ? String(item.harness) : String(harnessId || '');
+    return HARNESS_FALLBACK_LABELS[id] || id || '执行端';
+  }
+
+  function harnessLabelById(harnessId) {
+    const harnesses = harnessUi.status && Array.isArray(harnessUi.status.harnesses) ? harnessUi.status.harnesses : [];
+    const found = harnesses.find((item) => item && item.harness === harnessId);
+    return harnessLabel(found, harnessId);
+  }
+
+  function harnessNode(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = String(text);
+    return node;
+  }
+
+  function harnessCopyButton(label) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'copy-btn harness-copy-btn';
+    button.setAttribute('aria-label', label);
+    button.title = label;
+    button.innerHTML = ICONS.copy;
+    return button;
+  }
+
+  function harnessDshHomeValue() {
+    const dialog = $('#harness-dialog');
+    const input = dialog ? dialog.querySelector('#harness-dsh-home') : null;
+    if (input) {
+      const value = input.value.trim();
+      return value || null;
+    }
+    const seats = harnessUi.status && harnessUi.status.seats ? harnessUi.status.seats : {};
+    return typeof seats.dsh_home === 'string' && seats.dsh_home.trim() ? seats.dsh_home.trim() : null;
+  }
+
+  function harnessAssignedSeats(harnessId) {
+    const seats = harnessUi.status && harnessUi.status.seats ? harnessUi.status.seats : {};
+    return HARNESS_SEAT_IDS.filter((seat) => seats[seat] === harnessId);
+  }
+
+  function harnessPreviewSeat(harnessId) {
+    const assigned = harnessAssignedSeats(harnessId);
+    if (assigned.length === 1) return assigned[0];
+    return harnessUi.cardSeats[harnessId] === 'tech_lead' ? 'tech_lead' : 'architect';
+  }
+
+  function harnessUninstallSeat(harnessId) {
+    const assigned = harnessAssignedSeats(harnessId);
+    if (!assigned.length) return null;
+    if (assigned.length === 1) return assigned[0];
+    return harnessUi.cardSeats[harnessId] === 'tech_lead' ? 'tech_lead' : 'architect';
+  }
+
+  function harnessSeatOptionsHtml(selectedId) {
+    return HARNESS_ORDER.map((id) => `<option value="${esc(id)}" ${id === selectedId ? 'selected' : ''}>${esc(harnessLabelById(id))}</option>`).join('');
+  }
+
+  function harnessBridgeKind() {
+    const live = state.status && typeof state.status === 'object' ? state.status : null;
+    const summary = live && live.sse_subscribers_by_client ? live : (harnessUi.status || null);
+    return bridgeBadgeKind(summary);
+  }
+
+  function harnessBridgeBadgeHtml() {
+    const kind = harnessBridgeKind();
+    const label = kind === 'online' ? '桥接在线' : kind === 'offline' ? '桥接离线' : '桥接未知';
+    const tone = kind === 'online' ? 'badge--ok' : kind === 'offline' ? 'badge--warn' : '';
+    return `<span class="badge ${tone}" data-harness-bridge-badge data-bridge-kind="${kind}" title="DSH 桥接${kind === 'online' ? '在线' : kind === 'offline' ? '离线' : '状态未知'}">${label}</span>`;
+  }
+
+  function updateHarnessBridgeBadge() {
+    const dialog = $('#harness-dialog');
+    if (!dialog || !dialog.open) return;
+    const node = dialog.querySelector('[data-harness-bridge-badge]');
+    if (!node) return;
+    const kind = harnessBridgeKind();
+    node.className = `badge ${kind === 'online' ? 'badge--ok' : kind === 'offline' ? 'badge--warn' : ''}`.trim();
+    node.setAttribute('data-bridge-kind', kind);
+    node.textContent = kind === 'online' ? '桥接在线' : kind === 'offline' ? '桥接离线' : '桥接未知';
+    node.title = kind === 'online'
+      ? 'DSH 桥接在线：桥接事件流已连接'
+      : kind === 'offline'
+        ? 'DSH 桥接离线：未检测到桥接事件流连接'
+        : 'DSH 桥接状态未知：服务端未返回按客户端统计';
+  }
+
+  function harnessPluginPlan(steps) {
+    const list = Array.isArray(steps) ? steps.map((step) => String(step || '')) : [];
+    const joined = list.join('\n');
+    return {
+      devProtected: joined.includes('开发态') && (joined.includes('保留') || joined.includes('保护')),
+      degraded: joined.includes('未找到 DSH 官方桌面 CLI')
+        || joined.includes('安装 dsh-hub-bridge 插件失败')
+        || joined.includes('手动安装'),
+      restart: joined.includes('重启'),
+      installed: joined.includes('已通过 DSH 官方桌面 CLI 安装') || joined.includes('已安装并已启用'),
+    };
+  }
+
+  function harnessPluginPlanSummary(plan, kind) {
+    if (plan.devProtected) {
+      return '开发态已保护：保留现有开发态源码链接，不执行覆盖安装；请重启 DSH Desktop 并在 Plugins 页面确认 dsh-hub-bridge 已启用。';
+    }
+    if (plan.degraded) {
+      return kind === 'applied'
+        ? '已降级为手动安装：桥接文件与 Skill 已保留，请按下方步骤手动安装 dsh-hub-bridge 插件。'
+        : '未探测到可用的 DSH 官方桌面 CLI：装配将降级为手动安装，桥接文件与 Skill 仍会释放。';
+    }
+    if (kind === 'applied') {
+      return plan.installed
+        ? '已通过 DSH 官方桌面 CLI 安装 dsh-hub-bridge 插件；请重启 DSH Desktop 使桥接插件生效。'
+        : '插件安装动作已执行；请按下方提示确认插件状态。';
+    }
+    return '将调用 DSH 官方桌面 CLI 自动安装 dsh-hub-bridge 插件；安装后请重启 DSH Desktop 使插件生效。';
+  }
+
+  function harnessPluginStatusText(bridge) {
+    if (!bridge || typeof bridge !== 'object') return '';
+    const spec = typeof bridge.plugin_spec === 'string' && bridge.plugin_spec.trim() ? bridge.plugin_spec.trim() : '';
+    if (bridge.is_dev_link) {
+      return `开发态已保护：当前插件来源 ${spec || 'link:...'}，装配与卸载都会保留开发态源码链接。`;
+    }
+    if (bridge.plugin_installed && bridge.plugin_enabled) {
+      return `插件已安装并已启用${spec ? `（${spec}）` : ''}；如刚完成安装，请重启 DSH Desktop 使桥接生效。`;
+    }
+    if (bridge.plugin_installed) {
+      return `插件已安装但尚未启用${spec ? `（${spec}）` : ''}；请重启 DSH Desktop 并在 Plugins 页面启用 dsh-hub-bridge。`;
+    }
+    return '插件尚未安装；一键装配会尝试通过 DSH 官方桌面 CLI 自动安装。';
+  }
+
+  function harnessCardHtml(item, index, seats, canWrite) {
+    const id = String(item.harness);
+    const label = harnessLabel(item, id);
+    const assigned = HARNESS_SEAT_IDS.filter((seat) => seats[seat] === id);
+    const seatBadges = assigned.length
+      ? assigned.map((seat) => `<span class="badge badge--accent">${esc(HARNESS_SEAT_NAMES[seat])}</span>`).join('')
+      : '<span class="badge">未指派</span>';
+
+    const badges = [];
+    if (item.client_detected) badges.push('<span class="badge badge--ok">客户端已检测</span>');
+    else badges.push('<span class="badge">未检测到客户端</span>');
+    if (item.config_invalid !== null && item.config_invalid !== undefined && String(item.config_invalid).trim() !== '') {
+      badges.push(`<span class="badge badge--danger" title="${esc(String(item.config_invalid))}">配置文件损坏</span>`);
+    }
+    const mcp = item.mcp && typeof item.mcp === 'object' ? item.mcp : null;
+    if (mcp && mcp.configured) badges.push('<span class="badge badge--ok">MCP 已接入</span>');
+    if (mcp && mcp.url_mismatch) {
+      const configuredUrl = mcp.configured_url === null || mcp.configured_url === undefined ? '' : String(mcp.configured_url);
+      badges.push(`<span class="badge badge--warn" title="${esc(`已配置：${configuredUrl}`)}">端口不匹配</span>`);
+    }
+    const installedSkills = Array.isArray(item.skills) ? item.skills.filter((skill) => skill && skill.installed) : [];
+    if (installedSkills.length) {
+      const installedNames = installedSkills.map((skill) => String(skill.skill || '')).filter(Boolean).join('、');
+      badges.push(`<span class="badge badge--ok" title="${esc(installedNames)}">Skill 已安装</span>`);
+    }
+    if (id === 'dsh_desktop' && item.bridge && item.bridge.released) {
+      badges.push('<span class="badge badge--ok">Bridge 已释放</span>');
+    }
+    if (id === 'dsh_desktop' && item.bridge && typeof item.bridge === 'object') {
+      if (item.bridge.plugin_installed) badges.push('<span class="badge badge--ok">插件已安装</span>');
+      else badges.push('<span class="badge">插件未安装</span>');
+      if (item.bridge.plugin_installed && !item.bridge.plugin_enabled) {
+        badges.push('<span class="badge badge--warn">插件未启用</span>');
+      }
+      if (item.bridge.is_dev_link) badges.push('<span class="badge badge--warn">开发态已保护</span>');
+      badges.push(harnessBridgeBadgeHtml());
+    }
+
+    let seatRow;
+    if (assigned.length === 1) {
+      seatRow = `<div class="harness-card-seat">
+        <span class="harness-field-label">装配席位</span>
+        <span class="badge badge--accent">${esc(HARNESS_SEAT_NAMES[assigned[0]])}</span>
+      </div>`;
+    } else {
+      const selected = harnessUi.cardSeats[id] === 'tech_lead' ? 'tech_lead' : 'architect';
+      seatRow = `<div class="harness-card-seat">
+        <label class="harness-field-label" for="harness-card-seat-${index}">装配席位</label>
+        <select class="select harness-card-seat-select" id="harness-card-seat-${index}" data-harness-card-seat="${esc(id)}">
+          <option value="architect" ${selected === 'architect' ? 'selected' : ''}>审阅席</option>
+          <option value="tech_lead" ${selected === 'tech_lead' ? 'selected' : ''}>交付席</option>
+        </select>
+      </div>`;
+    }
+
+    let dshExtras = '';
+    if (id === 'dsh_desktop') {
+      const bridge = item.bridge && typeof item.bridge === 'object' ? item.bridge : null;
+      const bridgeDir = bridge && typeof bridge.dir === 'string' ? bridge.dir : '';
+      const cliPath = bridge && typeof bridge.dsh_cli_path === 'string' ? bridge.dsh_cli_path : '';
+      const pluginSpec = bridge && typeof bridge.plugin_spec === 'string' ? bridge.plugin_spec : '';
+      const bridgeBlock = bridgeDir
+        ? `<div class="harness-dsh-field">
+            <span class="harness-field-label">Bridge 目录</span>
+            <div class="copy-line">
+              <code data-harness-bridge-dir></code>
+              <button type="button" class="copy-btn harness-copy-btn" aria-label="复制 Bridge 目录" title="复制 Bridge 目录">${ICONS.copy}</button>
+            </div>
+          </div>`
+        : '';
+      const cliBlock = `<div class="harness-dsh-field">
+          <span class="harness-field-label">官方 CLI 探测路径</span>
+          ${cliPath
+            ? `<div class="copy-line">
+                <code data-harness-dsh-cli>${esc(cliPath)}</code>
+                <button type="button" class="copy-btn harness-copy-btn" aria-label="复制官方 CLI 路径" title="复制官方 CLI 路径">${ICONS.copy}</button>
+              </div>`
+            : '<div class="harness-dsh-missing">未探测到 DSH 官方桌面 CLI（dsh.cmd），装配时将降级为手动安装</div>'}
+        </div>`;
+      const sourceBlock = `<div class="harness-dsh-field">
+          <span class="harness-field-label">当前插件来源</span>
+          ${pluginSpec
+            ? `<div class="copy-line">
+                <code data-harness-plugin-spec>${esc(pluginSpec)}</code>
+                <button type="button" class="copy-btn harness-copy-btn" aria-label="复制插件来源" title="复制插件来源">${ICONS.copy}</button>
+              </div>`
+            : `<div class="harness-dsh-missing">${bridge && bridge.plugin_installed ? '已安装，但未读到插件来源' : '未安装 dsh-hub-bridge 插件'}</div>`}
+        </div>`;
+      const devNote = bridge && bridge.is_dev_link
+        ? '<div class="harness-dsh-note harness-dsh-note--warn">开发态已保护：检测到开发态插件链接，装配与卸载都会保留源码链接，不执行覆盖安装或卸载。</div>'
+        : '';
+      const pluginBlock = bridge && bridge.released && bridgeDir
+        ? `<div class="harness-dsh-field">
+            <span class="harness-field-label">手动安装指令（降级备用）</span>
+            <div class="copy-line">
+              <code data-harness-plugin-cmd></code>
+              <button type="button" class="copy-btn harness-copy-btn" aria-label="复制 plugin_manager 命令" title="复制命令">${ICONS.copy}</button>
+            </div>
+          </div>`
+        : '';
+      dshExtras = `<div class="harness-dsh">
+        <div class="harness-dsh-row">
+          <label class="harness-field-label" for="harness-dsh-home">DSH_HOME</label>
+          <div class="harness-dsh-input">
+            <input class="input harness-mono" id="harness-dsh-home" type="text" placeholder="例如 D:/dsh_home" autocomplete="off" spellcheck="false">
+            <button type="button" class="btn btn--sm" data-harness-reprobe>重新探测</button>
+          </div>
+        </div>
+        ${bridgeBlock}
+        ${cliBlock}
+        ${sourceBlock}
+        ${devNote}
+        ${pluginBlock}
+        <div class="harness-dsh-meta">实时事件流订阅数：<span data-harness-sse-count></span></div>
+      </div>`;
+    }
+
+    const readonlyAttrs = canWrite ? '' : ' disabled title="请在桌面端主窗口内嵌模式下执行"';
+    return `<article class="harness-card" data-harness-id="${esc(id)}" data-harness-index="${index}">
+      <div class="harness-card-head">
+        <h3 class="harness-card-title">${esc(label)}</h3>
+        <div class="harness-badges">${seatBadges}</div>
+      </div>
+      <div class="harness-badges">${badges.join('')}</div>
+      ${seatRow}
+      ${dshExtras}
+      <div class="harness-actions">
+        <button type="button" class="btn btn--sm" data-harness-action="preview">预览改动</button>
+        <button type="button" class="btn btn--sm btn--primary" data-harness-action="apply"${readonlyAttrs}>一键装配</button>
+        <button type="button" class="btn btn--sm btn--danger-ghost" data-harness-action="uninstall"${readonlyAttrs}>卸载配置</button>
+      </div>
+    </article>`;
+  }
+
+  function harnessChangeElement(change) {
+    const item = harnessNode('div', 'harness-change');
+    const head = harnessNode('div', 'harness-change-head');
+    const path = harnessNode('code', 'harness-path', change && change.path !== null && change.path !== undefined ? change.path : '');
+    const actionKey = change && change.action ? String(change.action) : 'unchanged';
+    const tone = HARNESS_ACTION_TONES[actionKey] || '';
+    const actionBadge = harnessNode('span', `badge ${tone}`.trim(), HARNESS_ACTION_LABELS[actionKey] || actionKey);
+    const exists = harnessNode('span', 'harness-change-exists', change && change.exists ? '已存在' : '不存在');
+    head.append(path, actionBadge, exists);
+    item.append(head);
+
+    if (change && typeof change.summary === 'string' && change.summary.trim()) {
+      item.append(harnessNode('p', 'harness-change-summary', change.summary));
+    }
+    if (change && typeof change.backup === 'string' && change.backup.trim()) {
+      item.append(harnessNode('div', 'harness-change-meta', `自动备份：${change.backup}（以实际写入时间为准）`));
+    }
+    if (change && change.content !== null && change.content !== undefined) {
+      const wrap = harnessNode('div', 'harness-change-content');
+      const contentHead = harnessNode('div', 'harness-change-content-head');
+      contentHead.append(
+        harnessNode('span', 'harness-field-label', '将写入的片段'),
+        harnessCopyButton('复制代码片段'),
+      );
+      const pre = harnessNode('pre', 'code-block harness-change-pre', change.content);
+      wrap.append(contentHead, pre);
+      item.append(wrap);
+    }
+    const files = change && Array.isArray(change.files) ? change.files : [];
+    if (files.length) {
+      item.append(harnessNode('div', 'harness-field-label', `释放文件（${files.length}）`));
+      const list = harnessNode('ul', 'harness-files');
+      files.forEach((file) => list.append(harnessNode('li', '', file)));
+      item.append(list);
+    }
+    return item;
+  }
+
+  function harnessPreviewElement() {
+    const preview = harnessUi.preview;
+    if (!preview) return null;
+    const canWrite = harnessCanWrite();
+    const harnesses = harnessUi.status && Array.isArray(harnessUi.status.harnesses) ? harnessUi.status.harnesses : [];
+    const found = harnesses.find((entry) => entry && entry.harness === preview.harness);
+    const label = harnessLabel(found, preview.harness);
+    const seatName = preview.seat && HARNESS_SEAT_NAMES[preview.seat] ? HARNESS_SEAT_NAMES[preview.seat] : '';
+    const section = harnessNode('section', 'harness-preview');
+    section.setAttribute('aria-label', '改动预览');
+    const head = harnessNode('div', 'harness-preview-head');
+    const titleText = preview.kind === 'uninstalled'
+      ? `卸载结果：${label}${seatName ? ` · ${seatName}` : ''}`
+      : preview.kind === 'applied'
+        ? `装配结果：${label}${seatName ? ` · ${seatName}` : ''}`
+        : `预览：${label}${seatName ? ` · ${seatName}` : ''}`;
+    head.append(harnessNode('h3', 'harness-preview-title', titleText));
+    section.append(head);
+
+    if (preview.kind !== 'uninstalled') {
+      const changes = Array.isArray(preview.changes) ? preview.changes : [];
+      if (changes.length) {
+        const list = harnessNode('div', 'harness-change-list');
+        changes.forEach((change) => list.append(harnessChangeElement(change || {})));
+        section.append(list);
+      } else {
+        section.append(harnessNode('p', 'harness-empty', '没有需要变更的文件。'));
+      }
+    }
+
+    const steps = Array.isArray(preview.manualSteps) ? preview.manualSteps : [];
+    if (preview.harness === 'dsh_desktop' && preview.kind !== 'uninstalled') {
+      const plan = harnessPluginPlan(steps);
+      const planBox = harnessNode('div', `harness-plugin-plan${plan.devProtected || plan.degraded ? ' harness-plugin-plan--warn' : ''}`);
+      planBox.append(harnessNode('div', 'harness-plugin-plan-title', '插件自动安装动作'));
+      planBox.append(harnessNode('p', 'harness-plugin-plan-summary', harnessPluginPlanSummary(plan, preview.kind)));
+      if (preview.kind === 'applied') {
+        const harnesses = harnessUi.status && Array.isArray(harnessUi.status.harnesses) ? harnessUi.status.harnesses : [];
+        const dsh = harnesses.find((entry) => entry && entry.harness === 'dsh_desktop');
+        const statusText = harnessPluginStatusText(dsh && dsh.bridge);
+        if (statusText) planBox.append(harnessNode('p', 'harness-plugin-status', statusText));
+      }
+      section.append(planBox);
+    }
+    if (steps.length) {
+      const wrap = harnessNode('div', 'harness-manual');
+      const stepsLabel = preview.harness === 'dsh_desktop'
+        ? (preview.kind === 'uninstalled' ? '卸载步骤与提示' : '安装步骤与提示')
+        : '手动步骤';
+      wrap.append(harnessNode('div', 'harness-field-label', stepsLabel));
+      const list = harnessNode('ol', 'harness-steps');
+      steps.forEach((step) => {
+        const li = harnessNode('li', 'harness-step');
+        li.append(harnessNode('span', 'harness-step-text', step), harnessCopyButton('复制步骤'));
+        list.append(li);
+      });
+      wrap.append(list);
+      section.append(wrap);
+    }
+
+    if (preview.kind === 'preview') {
+      const foot = harnessNode('div', 'harness-preview-foot');
+      const confirm = harnessNode('button', 'btn btn--primary harness-confirm', '确认写入配置');
+      confirm.type = 'button';
+      confirm.setAttribute('data-harness-confirm', '');
+      if (!canWrite) {
+        confirm.disabled = true;
+        confirm.title = '请在桌面端主窗口内嵌模式下执行';
+      }
+      foot.append(confirm);
+      section.append(foot);
+    } else if (preview.kind === 'applied') {
+      const foot = harnessNode('div', 'harness-preview-foot');
+      const done = harnessNode('button', 'btn harness-confirm', '已完成');
+      done.type = 'button';
+      done.disabled = true;
+      foot.append(done);
+      section.append(foot);
+    }
+    return section;
+  }
+
+  function renderHarnessLoading() {
+    const dialog = $('#harness-dialog');
+    if (!dialog) return;
+    dialog.innerHTML = `<div class="harness-shell">
+      <div class="harness-head">
+        <div class="harness-head-copy">
+          <h2 id="harness-title">执行端装配</h2>
+          <p class="harness-sub">正在探测本机执行端与配置文件…</p>
+        </div>
+        <button type="button" class="icon-btn harness-close" data-harness-close aria-label="关闭" title="关闭（Esc）">${ICONS.close}</button>
+      </div>
+      <div class="harness-body">
+        <div class="harness-loading" role="status">正在探测执行端配置…</div>
+      </div>
+    </div>`;
+    bindHarnessEvents();
+  }
+
+  function renderHarnessError(error) {
+    const dialog = $('#harness-dialog');
+    if (!dialog || !dialog.open) return;
+    dialog.innerHTML = `<div class="harness-shell">
+      <div class="harness-head">
+        <div class="harness-head-copy">
+          <h2 id="harness-title">执行端装配</h2>
+          <p class="harness-sub">探测执行端状态失败</p>
+        </div>
+        <button type="button" class="icon-btn harness-close" data-harness-close aria-label="关闭" title="关闭（Esc）">${ICONS.close}</button>
+      </div>
+      <div class="harness-body">
+        <div class="danger-callout harness-load-error" role="alert"></div>
+        <div class="harness-actions">
+          <button type="button" class="btn btn--sm" data-harness-retry>重新探测</button>
+        </div>
+      </div>
+    </div>`;
+    const box = dialog.querySelector('.harness-load-error');
+    if (box) box.textContent = errorMessage(error);
+    bindHarnessEvents();
+  }
+
+  function renderHarnessDialog() {
+    const dialog = $('#harness-dialog');
+    if (!dialog || !dialog.open) return;
+    const status = harnessUi.status;
+    if (!status) return;
+    const canWrite = harnessCanWrite();
+    const seats = status.seats && typeof status.seats === 'object' ? status.seats : {};
+    const harnesses = Array.isArray(status.harnesses) ? status.harnesses.filter(Boolean) : [];
+    const byId = new Map(harnesses.map((item) => [item.harness, item]));
+    const ordered = HARNESS_ORDER.map((id) => byId.get(id)).filter(Boolean);
+    harnesses.forEach((item) => {
+      if (!HARNESS_ORDER.includes(item.harness)) ordered.push(item);
+    });
+
+    const selectedArchitect = HARNESS_ORDER.includes(seats.architect) ? seats.architect : 'antigravity';
+    const selectedTechLead = HARNESS_ORDER.includes(seats.tech_lead) ? seats.tech_lead : 'dsh_desktop';
+    const readOnlyCallout = canWrite ? '' : `<div class="warn-callout harness-readonly">
+      <strong>请在桌面端主窗口内嵌模式下执行一键写入</strong>
+      <span>当前为只读模式：可查看探测状态、预览改动并复制配置，写入与席位保存已禁用</span>
+    </div>`;
+    const cliMissing = status.cli_exists === false
+      ? '<div class="warn-callout harness-head-alert harness-cli-missing">未找到 agent-hub.exe，写入的 MCP 配置可能无法启动</div>'
+      : '';
+    const saveDisabled = canWrite ? '' : ' disabled title="请在桌面端主窗口内嵌模式下执行"';
+    const readOnlyNote = canWrite ? '' : '<span class="harness-readonly-note">只读模式：席位指派不会保存</span>';
+    const cardsHtml = ordered.map((item, index) => harnessCardHtml(item, index, seats, canWrite)).join('');
+
+    dialog.innerHTML = `<div class="harness-shell">
+      <div class="harness-head">
+        <div class="harness-head-copy">
+          <h2 id="harness-title">执行端装配</h2>
+          <p class="harness-sub">服务地址 <code data-harness-hub-url></code> · CLI <code data-harness-cli-path></code></p>
+          ${cliMissing}
+        </div>
+        <button type="button" class="icon-btn harness-close" data-harness-close aria-label="关闭" title="关闭（Esc）">${ICONS.close}</button>
+      </div>
+      <div class="harness-body">
+        <div class="danger-callout harness-config-invalid" hidden></div>
+        ${readOnlyCallout}
+        <section class="harness-seats" aria-label="席位指派">
+          <div class="harness-seat">
+            <label class="harness-seat-label" for="harness-seat-architect">审阅席（架构与审阅）</label>
+            <select class="select harness-seat-select" id="harness-seat-architect" data-harness-seat="architect">${harnessSeatOptionsHtml(selectedArchitect)}</select>
+          </div>
+          <div class="harness-seat">
+            <label class="harness-seat-label" for="harness-seat-tech-lead">交付席（编码与交付）</label>
+            <select class="select harness-seat-select" id="harness-seat-tech-lead" data-harness-seat="tech_lead">${harnessSeatOptionsHtml(selectedTechLead)}</select>
+          </div>
+          <div class="harness-save">
+            <button type="button" class="btn btn--primary harness-save-btn" data-harness-save${saveDisabled}>保存席位指派</button>
+            ${readOnlyNote}
+          </div>
+        </section>
+        <div class="harness-grid">${cardsHtml}</div>
+      </div>
+    </div>`;
+
+    const body = dialog.querySelector('.harness-body');
+    const previewNode = harnessPreviewElement();
+    if (body && previewNode) body.append(previewNode);
+
+    const hubNode = dialog.querySelector('[data-harness-hub-url]');
+    if (hubNode) hubNode.textContent = status.hub_url ? String(status.hub_url) : '—';
+    const cliNode = dialog.querySelector('[data-harness-cli-path]');
+    if (cliNode) cliNode.textContent = status.cli_path ? String(status.cli_path) : '—';
+
+    const invalidBox = dialog.querySelector('.harness-config-invalid');
+    if (invalidBox) {
+      const invalidItems = harnesses.filter((item) => item.config_invalid !== null && item.config_invalid !== undefined && String(item.config_invalid).trim() !== '');
+      if (invalidItems.length) {
+        invalidBox.hidden = false;
+        invalidItems.forEach((item) => {
+          const line = harnessNode('div', 'harness-config-invalid-line');
+          line.append(
+            harnessNode('span', 'harness-config-invalid-lead', '某执行端的现有配置文件无法解析，已停止对它写入：'),
+            harnessNode('code', 'harness-path', item.config_path ? item.config_path : '（未知路径）'),
+            harnessNode('span', 'harness-config-invalid-reason', item.config_invalid),
+          );
+          invalidBox.append(line);
+        });
+      }
+    }
+
+    const dshCard = dialog.querySelector('.harness-card[data-harness-id="dsh_desktop"]');
+    if (dshCard) {
+      const input = dshCard.querySelector('#harness-dsh-home');
+      if (input) {
+        input.value = harnessUi.dshDraft !== undefined
+          ? harnessUi.dshDraft
+          : (typeof seats.dsh_home === 'string' ? seats.dsh_home : '');
+      }
+      const dshItem = byId.get('dsh_desktop');
+      const bridge = dshItem && dshItem.bridge && typeof dshItem.bridge === 'object' ? dshItem.bridge : null;
+      const bridgeDir = bridge && typeof bridge.dir === 'string' ? bridge.dir : '';
+      const bridgeNode = dshCard.querySelector('[data-harness-bridge-dir]');
+      if (bridgeNode) bridgeNode.textContent = bridgeDir;
+      const pluginNode = dshCard.querySelector('[data-harness-plugin-cmd]');
+      if (pluginNode) {
+        const normalized = bridgeDir.replace(/\\/g, '/');
+        pluginNode.textContent = `plugin_manager(action="install_bundle", target="${normalized}")`;
+      }
+      const sseNode = dshCard.querySelector('[data-harness-sse-count]');
+      if (sseNode) {
+        const count = status.sse_subscribers;
+        sseNode.textContent = count === null || count === undefined ? '0' : String(count);
+      }
+    }
+
+    bindHarnessEvents();
+    updateHarnessBridgeBadge();
+  }
+
+  function harnessCopySource(button) {
+    const line = button.closest('.copy-line');
+    if (line) {
+      const code = line.querySelector('code');
+      if (code) return code.textContent;
+    }
+    const content = button.closest('.harness-change-content');
+    if (content) {
+      const pre = content.querySelector('pre');
+      if (pre) return pre.textContent;
+    }
+    const step = button.closest('.harness-step');
+    if (step) {
+      const text = step.querySelector('.harness-step-text');
+      if (text) return text.textContent;
+    }
+    return '';
+  }
+
+  async function copyHarnessValue(button) {
+    const value = harnessCopySource(button);
+    if (!value) {
+      toast('该字段为空，无法复制。', 'error');
+      return;
+    }
+    const ok = await copyText(value);
+    if (ok) toast('已复制。', 'success');
+    else toast('复制失败，请手动选择文本复制。', 'error');
+  }
+
+  function bindHarnessEvents() {
+    const dialog = $('#harness-dialog');
+    if (!dialog) return;
+    dialog.querySelectorAll('[data-harness-close]').forEach((button) => {
+      button.addEventListener('click', () => dialog.close());
+    });
+    const retry = dialog.querySelector('[data-harness-retry]');
+    if (retry) retry.addEventListener('click', () => openHarnessDialog());
+    const saveButton = dialog.querySelector('[data-harness-save]');
+    if (saveButton) saveButton.addEventListener('click', () => saveHarnessSeats(saveButton));
+    dialog.querySelectorAll('[data-harness-seat]').forEach((select) => {
+      select.addEventListener('change', () => {
+        if (!harnessCanWrite()) return;
+        saveHarnessSeats(select);
+      });
+    });
+    dialog.querySelectorAll('[data-harness-card-seat]').forEach((select) => {
+      select.addEventListener('change', () => {
+        const id = select.getAttribute('data-harness-card-seat') || '';
+        if (id) harnessUi.cardSeats[id] = select.value === 'tech_lead' ? 'tech_lead' : 'architect';
+      });
+    });
+    const reprobe = dialog.querySelector('[data-harness-reprobe]');
+    if (reprobe) reprobe.addEventListener('click', () => reprobeHarness(reprobe));
+    const dshInput = dialog.querySelector('#harness-dsh-home');
+    if (dshInput) {
+      dshInput.addEventListener('input', () => {
+        harnessUi.dshDraft = dshInput.value;
+      });
+    }
+    dialog.querySelectorAll('[data-harness-action]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const card = button.closest('[data-harness-id]');
+        const harnessId = card ? card.getAttribute('data-harness-id') || '' : '';
+        const action = button.getAttribute('data-harness-action') || '';
+        handleHarnessCardAction(harnessId, action, button);
+      });
+    });
+    const confirm = dialog.querySelector('[data-harness-confirm]');
+    if (confirm) confirm.addEventListener('click', () => confirmHarnessApply(confirm));
+    dialog.querySelectorAll('.harness-copy-btn').forEach((button) => {
+      button.addEventListener('click', () => {
+        copyHarnessValue(button);
+      });
+    });
+  }
+
+  async function openHarnessDialog() {
+    const dialog = $('#harness-dialog');
+    if (!dialog) return;
+    if (!dialog.open) dialog.showModal();
+    harnessUi.preview = null;
+    harnessUi.cardSeats = {};
+    harnessUi.dshDraft = undefined;
+    harnessUi.status = null;
+    const seq = ++harnessUi.seq;
+    renderHarnessLoading();
+    try {
+      const status = await harnessApi('/api/harness/status');
+      if (seq !== harnessUi.seq || !dialog.open) return;
+      harnessUi.status = status;
+      renderHarnessDialog();
+    } catch (error) {
+      if (seq !== harnessUi.seq || !dialog.open) return;
+      renderHarnessError(error);
+    }
+  }
+
+  async function loadHarnessPreview(harnessId, seat) {
+    const dialog = $('#harness-dialog');
+    const seq = harnessUi.seq;
+    const dshHome = harnessDshHomeValue();
+    const data = await harnessApi('/api/harness/preview', {
+      method: 'POST',
+      body: { harness: harnessId, seat, dsh_home: dshHome },
+    });
+    if (seq !== harnessUi.seq || !dialog || !dialog.open) return;
+    harnessUi.preview = {
+      kind: 'preview',
+      harness: harnessId,
+      seat,
+      dshHome,
+      changes: data && Array.isArray(data.changes) ? data.changes : [],
+      manualSteps: data && Array.isArray(data.manual_steps) ? data.manual_steps : [],
+    };
+    renderHarnessDialog();
+  }
+
+  function focusHarnessConfirm() {
+    const dialog = $('#harness-dialog');
+    if (!dialog || !dialog.open) return;
+    const confirm = dialog.querySelector('[data-harness-confirm]');
+    if (!confirm) return;
+    try {
+      confirm.scrollIntoView({ block: 'nearest' });
+    } catch (error) {
+      /* ignore scroll errors */
+    }
+    try {
+      confirm.focus({ preventScroll: true });
+    } catch (error) {
+      try {
+        confirm.focus();
+      } catch (innerError) {
+        /* ignore focus errors */
+      }
+    }
+  }
+
+  async function handleHarnessCardAction(harnessId, action, button) {
+    if (!harnessId || !button || button.disabled) return;
+    if (action === 'preview') {
+      const seat = harnessPreviewSeat(harnessId);
+      await withButtonTask(button, async () => {
+        await loadHarnessPreview(harnessId, seat);
+      });
+      return;
+    }
+    if (action === 'apply') {
+      if (!harnessCanWrite()) return;
+      const seat = harnessPreviewSeat(harnessId);
+      await withButtonTask(button, async () => {
+        await loadHarnessPreview(harnessId, seat);
+        focusHarnessConfirm();
+      });
+      return;
+    }
+    if (action === 'uninstall') {
+      if (!harnessCanWrite()) return;
+      await uninstallHarness(harnessId, button);
+    }
+  }
+
+  async function confirmHarnessApply(button) {
+    if (!harnessCanWrite()) return;
+    const preview = harnessUi.preview;
+    if (!preview || preview.kind !== 'preview') return;
+    const seq = harnessUi.seq;
+    await withButtonTask(button, async () => {
+      const result = await harnessApi('/api/harness/apply', {
+        method: 'POST',
+        body: { harness: preview.harness, seat: preview.seat, dsh_home: preview.dshHome },
+      });
+      if (seq !== harnessUi.seq) return;
+      const backups = result && Array.isArray(result.backups) ? result.backups : [];
+      if (result && result.status) harnessUi.status = result.status;
+      const steps = result && Array.isArray(result.manual_steps) ? result.manual_steps : [];
+      const plan = harnessPluginPlan(steps);
+      if (preview.harness === 'dsh_desktop' && (plan.devProtected || plan.degraded)) {
+        toast('装配完成，请查看下方插件安装提示', 'warn');
+      } else {
+        toast(`装配完成，已备份 ${backups.length} 个文件`, 'success');
+      }
+      if (steps.length) {
+        harnessUi.preview = {
+          ...preview,
+          kind: 'applied',
+          manualSteps: steps,
+        };
+      } else {
+        harnessUi.preview = null;
+      }
+      renderHarnessDialog();
+    });
+  }
+
+  async function uninstallHarness(harnessId, button) {
+    const harnesses = harnessUi.status && Array.isArray(harnessUi.status.harnesses) ? harnessUi.status.harnesses : [];
+    const item = harnesses.find((entry) => entry && entry.harness === harnessId);
+    const label = harnessLabel(item, harnessId);
+    const scopeText = harnessId === 'dsh_desktop'
+      ? '将先自动备份，再移除 MCP 配置、对应 Skill 与 DSH 桥接插件（开发态链接会保留）'
+      : '将先自动备份，再移除 MCP 配置与对应 Skill';
+    const confirmed = window.confirm(`确认卸载 ${label} 的 Agent Hub 配置？${scopeText}。`);
+    if (!confirmed) return;
+    const seat = harnessUninstallSeat(harnessId);
+    const dshHome = harnessDshHomeValue();
+    const seq = harnessUi.seq;
+    await withButtonTask(button, async () => {
+      const result = await harnessApi('/api/harness/uninstall', {
+        method: 'POST',
+        body: { harness: harnessId, seat, dsh_home: dshHome },
+      });
+      if (seq !== harnessUi.seq) return;
+      const backups = result && Array.isArray(result.backups) ? result.backups : [];
+      toast(`已卸载，已备份 ${backups.length} 个文件`, 'success');
+      if (result && result.status) harnessUi.status = result.status;
+      const steps = result && Array.isArray(result.manual_steps) ? result.manual_steps : [];
+      if (steps.length) {
+        harnessUi.preview = {
+          kind: 'uninstalled',
+          harness: harnessId,
+          seat,
+          dshHome,
+          changes: [],
+          manualSteps: steps,
+        };
+      } else {
+        harnessUi.preview = null;
+      }
+      renderHarnessDialog();
+    });
+  }
+
+  async function saveHarnessSeats(trigger) {
+    const dialog = $('#harness-dialog');
+    if (!dialog || !dialog.open || !harnessUi.status || !harnessCanWrite()) return;
+    const seats = harnessUi.status.seats && typeof harnessUi.status.seats === 'object' ? harnessUi.status.seats : {};
+    const architectSelect = dialog.querySelector('[data-harness-seat="architect"]');
+    const techLeadSelect = dialog.querySelector('[data-harness-seat="tech_lead"]');
+    const architect = architectSelect ? architectSelect.value : (HARNESS_ORDER.includes(seats.architect) ? seats.architect : 'antigravity');
+    const techLead = techLeadSelect ? techLeadSelect.value : (HARNESS_ORDER.includes(seats.tech_lead) ? seats.tech_lead : 'dsh_desktop');
+    const dshHome = harnessDshHomeValue();
+    const seq = harnessUi.seq;
+    await withButtonTask(trigger || null, async () => {
+      const result = await harnessApi('/api/harness/seats', {
+        method: 'PUT',
+        body: { architect, tech_lead: techLead, dsh_home: dshHome },
+      });
+      if (seq !== harnessUi.seq || !harnessUi.status) return;
+      if (result && result.seats) {
+        harnessUi.status.seats = { ...seats, ...result.seats };
+      }
+      harnessUi.dshDraft = undefined;
+      toast('席位指派已保存', 'success');
+      renderHarnessDialog();
+    });
+  }
+
+  async function reprobeHarness(button) {
+    const dialog = $('#harness-dialog');
+    const seq = harnessUi.seq;
+    const input = dialog ? dialog.querySelector('#harness-dsh-home') : null;
+    const raw = input ? input.value.trim() : '';
+    const query = raw ? `?dsh_home=${encodeURIComponent(raw)}` : '';
+    await withButtonTask(button, async () => {
+      const status = await harnessApi(`/api/harness/status${query}`);
+      if (seq !== harnessUi.seq || !dialog || !dialog.open) return;
+      harnessUi.dshDraft = raw;
+      harnessUi.status = status;
+      renderHarnessDialog();
+    });
+  }
+
+  function wireHarnessDialog() {
+    const button = $('#harness-btn');
+    if (button) button.addEventListener('click', openHarnessDialog);
+    const dialog = $('#harness-dialog');
+    if (!dialog) return;
+    dialogsOutsideClick(dialog);
+    dialog.addEventListener('close', () => {
+      harnessUi.seq += 1;
+      harnessUi.preview = null;
+      harnessUi.cardSeats = {};
+      harnessUi.dshDraft = undefined;
+      harnessUi.status = null;
+      dialog.innerHTML = '';
+    });
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 事件委托                                                            */
+  /* ------------------------------------------------------------------ */
+
+  function handleActionClick(event) {
+    const target = event.target instanceof Element ? event.target : null;
+    if (!target) return;
+    const trigger = target.closest('[data-action]');
+    if (!trigger) return;
+    if (trigger.disabled) return;
+    const action = trigger.dataset.action;
+    switch (action) {
+      case 'global-pause':
+        performGlobalControl(true);
+        break;
+      case 'global-resume':
+        performGlobalControl(false);
+        break;
+      case 'set-initiative-scope':
+        setInitiativeScope(trigger.dataset.scope);
+        break;
+      case 'toggle-initiative-sidebar':
+        toggleInitiativeSidebar();
+        break;
+      case 'set-workspace-view':
+        setWorkspaceView(trigger.dataset.view);
+        break;
+      case 'toggle-list-group':
+        toggleListGroup(Number(trigger.dataset.initiativeId));
+        break;
+      case 'toggle-done-column':
+        toggleCompletedPreview();
+        break;
+      case 'toggle-column':
+        toggleColumn(trigger.dataset.column);
+        break;
+      case 'filter-initiative': {
+        const raw = trigger.dataset.initiativeId;
+        setFilter(raw === 'all' ? null : Number(raw));
+        break;
+      }
+      case 'open-package': {
+        const id = Number(trigger.dataset.packageId);
+        if (Number.isFinite(id)) openPackage(id);
+        break;
+      }
+      case 'pause-package': {
+        const id = Number(trigger.dataset.packageId);
+        if (Number.isFinite(id)) performPackageControl(id, true, trigger);
+        break;
+      }
+      case 'resume-package': {
+        const id = Number(trigger.dataset.packageId);
+        if (Number.isFinite(id)) performPackageControl(id, false, trigger);
+        break;
+      }
+      case 'resolve-decision': {
+        const decision = findDecision(Number(trigger.dataset.decisionId));
+        const resolution = trigger.dataset.resolution;
+        if (decision && resolution) openResolveModal(decision, resolution);
+        break;
+      }
+      case 'add-package': {
+        const id = Number(trigger.dataset.initiativeId);
+        if (Number.isFinite(id)) openAddPackageModal(id);
+        break;
+      }
+      case 'complete-initiative': {
+        const id = Number(trigger.dataset.initiativeId);
+        if (Number.isFinite(id)) confirmCompleteInitiative(id);
+        break;
+      }
+      case 'cancel-initiative': {
+        const id = Number(trigger.dataset.initiativeId);
+        if (Number.isFinite(id)) confirmCancelInitiative(id);
+        break;
+      }
+      case 'cleanup-initiative': {
+        const id = Number(trigger.dataset.initiativeId);
+        if (Number.isFinite(id)) confirmCleanupInitiative(id);
+        break;
+      }
+      case 'edit-blueprint': {
+        const id = Number(trigger.dataset.initiativeId);
+        if (Number.isFinite(id)) openEditBlueprintModal(id);
+        break;
+      }
+      case 'lock-blueprint': {
+        const id = Number(trigger.dataset.initiativeId);
+        if (Number.isFinite(id)) confirmLockBlueprint(id);
+        break;
+      }
+      case 'close-drawer':
+        closeDrawer();
+        break;
+      case 'retry-detail':
+        retryDetail();
+        break;
+      case 'copy-session':
+        copySessionField(Number(trigger.dataset.sessionSeq), trigger.dataset.field);
+        break;
+      case 'drawer-tab':
+        setDrawerTab(trigger.dataset.tab);
+        break;
+      case 'close-help':
+        closeHelpDialog();
+        break;
+      case 'open-harness':
+        openHarnessDialog();
+        break;
+      case 'new-initiative':
+        openCreateInitiativeModal();
+        break;
+      case 'copy-onboarding-prompt':
+        withButtonTask(trigger, async () => {
+          const ok = await copyText(ONBOARDING_PROMPT);
+          if (ok) toast('已复制开场 Prompt。', 'success');
+          else toast('复制失败，请手动选择文本复制。', 'error');
+        });
+        break;
+      case 'refresh-onboarding':
+        onboarding.loaded = false;
+        onboarding.error = null;
+        loadOnboardingStatus();
+        break;
+      default:
+        break;
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 深链、快捷键、速查与 KPI 折叠                                        */
+  /* ------------------------------------------------------------------ */
+
+  function parseDeepLink(search) {
+    let params;
+    try {
+      params = new URLSearchParams(search || '');
+    } catch (error) {
+      return null;
+    }
+    const link = {};
+    const wp = Number(params.get('wp'));
+    if (Number.isFinite(wp) && wp > 0) {
+      link.wp = Math.trunc(wp);
+      const tab = String(params.get('tab') || '').toLowerCase();
+      if (DRAWER_TAB_KEYS.has(tab)) link.tab = tab;
+    }
+    const decision = Number(params.get('decision'));
+    if (Number.isFinite(decision) && decision > 0) link.decision = Math.trunc(decision);
+    const initiative = Number(params.get('initiative'));
+    if (Number.isInteger(initiative) && initiative > 0) link.initiative = initiative;
+    if (params.get('view') === 'harness') link.view = 'harness';
+    return Object.keys(link).length ? link : null;
+  }
+
+  function applyDeepLink(link) {
+    if (!link) return;
+    if (link.initiative) {
+      const target = findInitiative(link.initiative);
+      if (target) {
+        revealInitiative(target, true);
+        if (applyAutoViewForStatus(target.status)) renderBoard();
+      }
+      else toast(`深链指向的需求单 #${link.initiative} 不存在。`, 'error');
+    }
+    if (link.wp) {
+      const pkg = findPackage(link.wp);
+      if (pkg) {
+        // 所属需求单被范围或筛选挡住时，自动切到它所在分组并选中，保证看板可见；随后再打开详情抽屉。
+        const initiative = findInitiative(pkg.initiative_id);
+        revealInitiative(initiative, false);
+        if (initiative && applyAutoViewForStatus(initiative.status)) renderBoard();
+        openPackage(link.wp, link.tab || 'overview');
+      } else {
+        toast(`深链指向的工作包 #${link.wp} 不存在。`, 'error');
+      }
+    }
+    if (link.decision) {
+      const decision = findDecision(link.decision);
+      if (decision) {
+        state.inboxExpanded = true;
+        state.activeDecisionId = decision.id;
+        renderInbox();
+        const card = decisionCardElement(decision.id);
+        if (card) {
+          card.scrollIntoView({ block: 'center' });
+          card.focus({ preventScroll: true });
+        }
+      } else {
+        toast(`未找到待裁决单 #${link.decision}，可能已批复或不存在。`, 'error');
+      }
+    }
+    if (link.view === 'harness') openHarnessDialog();
+  }
+
+  function consumePendingDeepLink() {
+    const link = state.pendingDeepLink;
+    if (!link) return;
+    state.pendingDeepLink = null;
+    applyDeepLink(link);
+  }
+
+  function handlePanelDeepLink(raw) {
+    if (typeof raw !== 'string' || !raw) return;
+    let path = raw;
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.path === 'string') path = parsed.path;
+    } catch (error) {
+      /* plain path string */
+    }
+    if (path.charAt(0) !== '/') return;
+    const now = Date.now();
+    if (path === lastPanelLink.path && now - lastPanelLink.at < 1500) return;
+    lastPanelLink = { path, at: now };
+    const queryAt = path.indexOf('?');
+    const link = parseDeepLink(queryAt >= 0 ? path.slice(queryAt + 1) : '');
+    if (!link) return;
+    if (!state.booted) state.pendingDeepLink = link;
+    else applyDeepLink(link);
+  }
+
+  function wireDeepLinks() {
+    window.addEventListener('storage', (event) => {
+      if (event.key === DEEPLINK_STORAGE_KEY && event.newValue) handlePanelDeepLink(event.newValue);
+    });
+    try {
+      if (typeof BroadcastChannel === 'function') {
+        deepLinkChannel = new BroadcastChannel(DEEPLINK_CHANNEL_NAME);
+        deepLinkChannel.onmessage = (event) => {
+          if (typeof event.data === 'string') handlePanelDeepLink(event.data);
+        };
+      }
+    } catch (error) {
+      /* BroadcastChannel is optional; localStorage storage 事件同样能把深链送进主窗口 */
+    }
+    window.addEventListener('popstate', () => {
+      const link = parseDeepLink(window.location.search);
+      if (link) applyDeepLink(link);
+    });
+  }
+
+  function toggleHelpDialog() {
+    const dialog = $('#help-dialog');
+    if (!dialog) return;
+    if (dialog.open) dialog.close();
+    else dialog.showModal();
+  }
+
+  function closeHelpDialog() {
+    const dialog = $('#help-dialog');
+    if (dialog && dialog.open) dialog.close();
+  }
+
+  function applyKpiStrip() {
+    const strip = $('#kpi-strip');
+    const button = $('#kpi-toggle');
+    if (strip) strip.hidden = Boolean(state.kpiCollapsed);
+    if (button) {
+      button.setAttribute('aria-expanded', state.kpiCollapsed ? 'false' : 'true');
+      button.title = state.kpiCollapsed ? '展开 KPI 概览' : '折叠 KPI 概览';
+    }
+  }
+
+  function initKpiStrip() {
+    try {
+      state.kpiCollapsed = localStorage.getItem(KPI_STORAGE_KEY) === '1';
+    } catch (error) {
+      state.kpiCollapsed = false;
+    }
+    applyKpiStrip();
+  }
+
+  function toggleKpiStrip() {
+    state.kpiCollapsed = !state.kpiCollapsed;
+    try {
+      localStorage.setItem(KPI_STORAGE_KEY, state.kpiCollapsed ? '1' : '0');
+    } catch (error) {
+      /* preference still applies for this page */
+    }
+    applyKpiStrip();
+  }
+
+  // 启动画面的折纸蜂巢来自惰性 template；克隆时改写成唯一渐变 id，避免与顶栏标志撞 id。
+  function materializeBootMark() {
+    const template = $('#boot-mark-template');
+    if (!template) return;
+    const mark = template.content.firstElementChild;
+    if (!mark) return;
+    const clone = mark.cloneNode(true);
+    const gradient = clone.querySelector('linearGradient');
+    if (gradient) {
+      gradient.id = 'ah-origami-bg-boot';
+      for (const node of clone.querySelectorAll('[fill]')) {
+        const fill = node.getAttribute('fill');
+        if (fill && fill.includes('url(#ah-origami-bg)')) {
+          node.setAttribute('fill', fill.replace('url(#ah-origami-bg)', 'url(#ah-origami-bg-boot)'));
+        }
+      }
+    }
+    template.replaceWith(clone);
+  }
+
+  function isEditingTarget(target) {
+    return target instanceof Element && Boolean(target.closest('input, textarea, select, [contenteditable="true"], [contenteditable=""]'));
+  }
+
+  function isInteractiveTarget(target) {
+    return target instanceof Element && Boolean(target.closest('button, a, input, textarea, select, summary, [role="button"], [role="tab"], [contenteditable="true"], [contenteditable=""]'));
+  }
+
+  function moveActiveDecision(direction) {
+    if (!state.decisions.length) return;
+    let index = state.decisions.findIndex((item) => item.id === state.activeDecisionId);
+    if (index < 0) index = direction > 0 ? -1 : 0;
+    const next = (index + direction + state.decisions.length) % state.decisions.length;
+    state.activeDecisionId = state.decisions[next].id;
+    state.inboxExpanded = true;
+    renderInbox();
+    const card = decisionCardElement(state.activeDecisionId);
+    if (card) {
+      card.focus({ preventScroll: true });
+      card.scrollIntoView({ block: 'nearest' });
+    }
+  }
+
+  function focusRecommendedAction() {
+    if (!state.decisions.length) return false;
+    if (!findDecision(state.activeDecisionId)) state.activeDecisionId = state.decisions[0].id;
+    if (!state.inboxExpanded) {
+      state.inboxExpanded = true;
+      renderInbox();
+    }
+    const card = decisionCardElement(state.activeDecisionId);
+    if (!card) return false;
+    const preferred = card.querySelector('[data-recommended="true"]');
+    const fallback = card.querySelector('.decision-actions button[data-action="resolve-decision"]');
+    const target = preferred || fallback;
+    if (!target) return false;
+    target.focus({ preventScroll: true });
+    target.scrollIntoView({ block: 'nearest' });
+    return true;
+  }
+
+  function handleActionKeydown(event) {
+    if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return;
+    const target = event.target instanceof Element ? event.target : null;
+    if (!target) return;
+    if ((event.key === 'Enter' || event.key === ' ') && target.matches('.pkg-card[data-action="open-package"], .list-row[data-action="open-package"]')) {
+      event.preventDefault();
+      target.click();
+      return;
+    }
+    if (event.key === 'Escape' && isMobileSidebar() && state.sidebarMobileOpen) {
+      event.preventDefault();
+      closeSidebarDrawer();
+      return;
+    }
+    if (isEditingTarget(target)) return;
+
+    if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+      const tab = target.closest('.drawer-tab');
+      if (tab) {
+        const index = DRAWER_TABS.findIndex((item) => item.key === tab.dataset.tab);
+        if (index >= 0) {
+          const step = event.key === 'ArrowRight' ? 1 : -1;
+          const next = DRAWER_TABS[(index + step + DRAWER_TABS.length) % DRAWER_TABS.length];
+          event.preventDefault();
+          setDrawerTab(next.key);
+        }
+      }
+      return;
+    }
+
+    const anyDialog = document.querySelector('dialog[open]');
+    const helpDialog = $('#help-dialog');
+    const onlyHelpOpen = Boolean(helpDialog && helpDialog.open && anyDialog === helpDialog);
+    if (event.key === '?' || (event.key === '/' && event.shiftKey)) {
+      if (!anyDialog || onlyHelpOpen) {
+        event.preventDefault();
+        toggleHelpDialog();
+      }
+      return;
+    }
+    if (event.key === 'Escape') {
+      if (!anyDialog && state.inboxExpanded) {
+        state.inboxExpanded = false;
+        renderInbox();
+      }
+      return;
+    }
+    if (anyDialog) return;
+    if (event.key === 'j' || event.key === 'J') {
+      event.preventDefault();
+      moveActiveDecision(1);
+      return;
+    }
+    if (event.key === 'k' || event.key === 'K') {
+      event.preventDefault();
+      moveActiveDecision(-1);
+      return;
+    }
+    if (event.key === 'Enter') {
+      if (isInteractiveTarget(target)) return;
+      if (focusRecommendedAction()) event.preventDefault();
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 主题、对话框与启动                                                  */
+  /* ------------------------------------------------------------------ */
+
+  const THEME_KEY = 'agent-hub-theme';
+
+  function currentTheme() {
+    const explicit = document.documentElement.dataset.theme;
+    if (explicit === 'light' || explicit === 'dark') return explicit;
+    return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  }
+
+  function updateThemeButton() {
+    const button = $('#theme-btn');
+    if (!button) return;
+    const dark = currentTheme() === 'dark';
+    button.innerHTML = dark ? ICONS.sun : ICONS.moon;
+    const label = dark ? '切换到亮色主题' : '切换到暗色主题';
+    button.title = label;
+    button.setAttribute('aria-label', label);
+  }
+
+  function applyStoredTheme() {
+    let stored = null;
+    try {
+      stored = localStorage.getItem(THEME_KEY);
+    } catch (error) {
+      stored = null;
+    }
+    if (stored === 'light' || stored === 'dark') document.documentElement.dataset.theme = stored;
+    updateThemeButton();
+  }
+
+  function toggleTheme() {
+    const next = currentTheme() === 'dark' ? 'light' : 'dark';
+    document.documentElement.dataset.theme = next;
+    try {
+      localStorage.setItem(THEME_KEY, next);
+    } catch (error) {
+      /* theme still applies for this page */
+    }
+    updateThemeButton();
+  }
+
+  function dialogsOutsideClick(dialog) {
+    dialog.addEventListener('click', (event) => {
+      if (event.target !== dialog) return;
+      const rect = dialog.getBoundingClientRect();
+      const outside = event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom;
+      if (outside) dialog.close();
+    });
+  }
+
+  function wireDialogs() {
+    const drawer = $('#detail-drawer');
+    const modal = $('#modal');
+    dialogsOutsideClick(modal);
+    dialogsOutsideClick(drawer);
+    const help = $('#help-dialog');
+    if (help) dialogsOutsideClick(help);
+    drawer.addEventListener('close', () => {
+      drawer.dataset.packageId = '';
+      drawer.dataset.tab = '';
+      if (state.selectedPackageId !== null) {
+        state.selectedPackageId = null;
+        state.detail = null;
+        state.detailTab = 'overview';
+        detailSeq += 1;
+        renderBoard();
+      }
+    });
+  }
+
+  // 切回窗口时的兜底刷新：SSE 漏事件或休眠后徽标可能过期，10 秒内不重复。
+  function autoRefreshOnReturn() {
+    if (!state.booted) return;
+    const now = Date.now();
+    if (now - lastAutoRefreshAt < FOCUS_REFRESH_MIN_INTERVAL) return;
+    lastAutoRefreshAt = now;
+    refreshAll();
+  }
+
+  function wireStaticControls() {
+    $('#refresh-btn').addEventListener('click', () => {
+      const button = $('#refresh-btn');
+      button.setAttribute('aria-busy', 'true');
+      refreshAll({ manual: true });
+    });
+    $('#theme-btn').addEventListener('click', toggleTheme);
+    $('#new-initiative-btn').addEventListener('click', openCreateInitiativeModal);
+    $('#help-btn').addEventListener('click', toggleHelpDialog);
+    $('#kpi-toggle').addEventListener('click', toggleKpiStrip);
+    $('#inbox-toggle').addEventListener('click', () => setInboxExpanded(!state.inboxExpanded));
+    $('#boot-retry').addEventListener('click', () => withButtonTask($('#boot-retry'), retryBoot));
+    $('#sync-retry-btn').addEventListener('click', () => withButtonTask($('#sync-retry-btn'), async () => {
+      await refreshAll({ manual: true });
+    }));
+    wireInitiativeSidebar();
+
+    const media = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+    if (media && typeof media.addEventListener === 'function') {
+      media.addEventListener('change', () => {
+        if (!document.documentElement.dataset.theme) updateThemeButton();
+      });
+    }
+
+    window.addEventListener('online', () => {
+      if (!sse.source) {
+        if (sse.timer) {
+          clearTimeout(sse.timer);
+          sse.timer = null;
+        }
+        sse.attempt = 0;
+        connectSse();
+      }
+    });
+
+    window.addEventListener('storage', (event) => {
+      if (event.key !== THEME_KEY) return;
+      if (event.newValue === 'light' || event.newValue === 'dark') {
+        document.documentElement.dataset.theme = event.newValue;
+        updateThemeButton();
+      }
+    });
+
+    // 回到前台立即对账并记下时间戳，紧随其后的 focus 不再重复刷新。
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden || !state.booted) return;
+      lastAutoRefreshAt = Date.now();
+      refreshAll();
+    });
+    window.addEventListener('focus', autoRefreshOnReturn);
+  }
+
+  function start() {
+    materializeBootMark();
+    initKpiStrip();
+    initSidebarState();
+    applyStoredTheme();
+    state.pendingDeepLink = parseDeepLink(window.location.search);
+    wireDialogs();
+    wireHarnessDialog();
+    wireDeepLinks();
+    wireStaticControls();
+    document.addEventListener('click', handleActionClick);
+    document.addEventListener('keydown', handleActionKeydown);
+    loadInitial();
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', start, { once: true });
+  } else {
+    start();
+  }
+})();
