@@ -107,7 +107,7 @@
   const DEEPLINK_STORAGE_KEY = 'agent-hub-deeplink';
   const DEEPLINK_CHANNEL_NAME = 'agent-hub-deeplink';
   const KPI_STORAGE_KEY = 'agent-hub-kpi-collapsed';
-  const AUTO_COLLAPSE_EMPTY_KEY = 'agent-hub.autoCollapseEmpty';
+  const AUTO_COLLAPSE_EMPTY_KEY = 'agent-hub.autoCollapseEmpty.v2';
   const ONBOARDING_PROMPT = '请以审阅席身份读取 hub-architect 技能：先向我确认目标、目标仓库、基准分支与验收标准，再创建需求单并写出蓝图（目标、架构约束、可检查的验收准则）；锁定蓝图后拆 WBS、建工作包并进入调度。每一步先给我确认清单。';
 
   const EVENT_META = {
@@ -228,11 +228,19 @@
     lock: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>',
     sun: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M4.6 4.6 6 6M18 18l1.4 1.4M2.5 12h2M19.5 12h2M4.6 19.4 6 18M18 6l1.4-1.4"/></svg>',
     moon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 14.2A8.5 8.5 0 0 1 9.8 3.5a8.5 8.5 0 1 0 10.7 10.7Z"/></svg>',
+    more: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="6" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="18" cy="12" r="1.6"/></svg>',
+    refresh: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.48-4.58"/><path d="M4.5 4.5v4h4"/><path d="M4 13a8 8 0 0 0 14.48 4.58"/><path d="M19.5 19.5v-4h-4"/></svg>',
+    doc: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z"/><path d="M14 3v5h5"/><path d="M9 13h6M9 17h4"/></svg>',
+    folder: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>',
+    branch: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="2.2"/><circle cx="18" cy="6" r="2.2"/><circle cx="6" cy="18" r="2.2"/><path d="M6 8.2v7.6M18 8.2c0 4-4 5.8-12 5.8"/></svg>',
+    code: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 9-4 3 4 3M16 9l4 3-4 3M13.5 6l-3 12"/></svg>',
   };
 
   const state = {
     status: null,
     initiatives: [],
+    initiativeDetails: {},
+    initiativeDetailsLoading: {},
     packages: [],
     decisions: [],
     filter: null,
@@ -246,10 +254,12 @@
     completedExpanded: false,
     collapsedColumns: new Set(),
     expandedColumns: new Set(),
-    autoCollapseEmpty: true,
+    autoCollapseEmpty: false,
     usagePanelOpen: false,
     initiativeMoreOpen: false,
     selectedPackageId: null,
+    selectedInitiativeDetailId: null,
+    blueprintRawMode: false,
     detail: null,
     booted: false,
     lastLoadedAt: 0,
@@ -318,6 +328,159 @@
 
   function hasText(value) {
     return typeof value === 'string' && value.trim() !== '';
+  }
+
+  // 零外部依赖、严格先转义防 XSS 的 Markdown 渲染器（支持标题、嵌套列表、表格、引用、行内代码/代码块、粗斜体与安全链接）。
+  function renderInlineMarkdown(raw) {
+    const codeSlots = [];
+    let text = esc(raw).replace(/`([^`\n]+)`/g, (_m, code) => {
+      const idx = codeSlots.push(`<code class="md-inline-code">${code}</code>`) - 1;
+      return `\u0000CODE${idx}\u0000`;
+    });
+    text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_m, label, url) => `<a class="md-link" href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`);
+    text = text.replace(/\*\*([^*\n]+?)\*\*/g, '<strong>$1</strong>');
+    text = text.replace(/__([^_\n]+?)__/g, '<strong>$1</strong>');
+    text = text.replace(/(^|[\s(（【])\*([^*\n]+?)\*(?=[\s).,，。；：！？】]|$)/g, '$1<em>$2</em>');
+    return text.replace(/\u0000CODE(\d+)\u0000/g, (_m, idx) => codeSlots[Number(idx)] || '');
+  }
+
+  function renderMarkdown(source) {
+    if (!hasText(source)) return '';
+    const normalized = String(source).replace(/\r\n?/g, '\n');
+    const fences = [];
+    const prepared = normalized.replace(/```([A-Za-z0-9_+-]*)\n([\s\S]*?)```/g, (_m, lang, body) => {
+      const idx = fences.push({ lang: String(lang || '').trim(), body: String(body || '').replace(/\n$/, '') }) - 1;
+      return `\n\u0000FENCE${idx}\u0000\n`;
+    });
+    const lines = prepared.split('\n');
+    const out = [];
+    let i = 0;
+
+    function isTableSep(line) {
+      return /^\s*\|?(\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/.test(line);
+    }
+    function splitTableCells(line) {
+      const trimmed = line.trim().replace(/^\|/, '').replace(/\|$/, '');
+      return trimmed.split('|').map((cell) => cell.trim());
+    }
+    function matchListLine(line) {
+      const ol = line.match(/^(\s*)(\d+)\.\s+(.*)$/);
+      if (ol) return { indent: ol[1].replace(/\t/g, '  ').length, type: 'ol', text: ol[3] };
+      const ul = line.match(/^(\s*)[-*+]\s+(.*)$/);
+      if (ul) return { indent: ul[1].replace(/\t/g, '  ').length, type: 'ul', text: ul[2] };
+      return null;
+    }
+
+    while (i < lines.length) {
+      const line = lines[i];
+      const trimmed = line.trim();
+      if (!trimmed) {
+        i += 1;
+        continue;
+      }
+      const fenceMatch = trimmed.match(/^\u0000FENCE(\d+)\u0000$/);
+      if (fenceMatch) {
+        const block = fences[Number(fenceMatch[1])];
+        const langAttr = block && block.lang ? ` data-lang="${esc(block.lang)}"` : '';
+        out.push(`<pre class="md-code-block"${langAttr}><code>${esc(block ? block.body : '')}</code></pre>`);
+        i += 1;
+        continue;
+      }
+      const heading = trimmed.match(/^(#{1,4})\s+(.+)$/);
+      if (heading) {
+        const level = heading[1].length;
+        out.push(`<h${level + 2} class="md-h md-h${level}">${renderInlineMarkdown(heading[2])}</h${level + 2}>`);
+        i += 1;
+        continue;
+      }
+      if (/^([-*_]){3,}$/.test(trimmed)) {
+        out.push('<hr class="md-hr">');
+        i += 1;
+        continue;
+      }
+      if (trimmed.startsWith('>')) {
+        const quoteLines = [];
+        while (i < lines.length && lines[i].trim().startsWith('>')) {
+          quoteLines.push(lines[i].trim().replace(/^>\s?/, ''));
+          i += 1;
+        }
+        out.push(`<blockquote class="md-quote">${quoteLines.map(renderInlineMarkdown).join('<br>')}</blockquote>`);
+        continue;
+      }
+      if (trimmed.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+        const headers = splitTableCells(line);
+        i += 2;
+        const rows = [];
+        while (i < lines.length && lines[i].trim() && lines[i].includes('|')) {
+          rows.push(splitTableCells(lines[i]));
+          i += 1;
+        }
+        out.push(`<div class="md-table-wrap"><table class="md-table"><thead><tr>${headers.map((h) => `<th>${renderInlineMarkdown(h)}</th>`).join('')}</tr></thead><tbody>${rows.map((r) => `<tr>${headers.map((_h, idx) => `<td>${renderInlineMarkdown(r[idx] || '')}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`);
+        continue;
+      }
+      const firstList = matchListLine(line);
+      if (firstList) {
+        const rootType = firstList.type;
+        const rootIndent = firstList.indent;
+        const items = [];
+        while (i < lines.length) {
+          const cur = lines[i];
+          if (!cur.trim()) {
+            if (i + 1 < lines.length && matchListLine(lines[i + 1])) {
+              i += 1;
+              continue;
+            }
+            break;
+          }
+          const m = matchListLine(cur);
+          if (m) {
+            if (m.indent > rootIndent && items.length) {
+              items[items.length - 1].sub.push(m);
+            } else if (m.type === rootType || m.indent <= rootIndent) {
+              if (m.type !== rootType && m.indent <= rootIndent) break;
+              items.push({ text: m.text, sub: [] });
+            }
+            i += 1;
+          } else if (items.length && /^\s{2,}\S/.test(cur)) {
+            if (items[items.length - 1].sub.length) {
+              items[items.length - 1].sub[items[items.length - 1].sub.length - 1].text += ` ${cur.trim()}`;
+            } else {
+              items[items.length - 1].text += ` ${cur.trim()}`;
+            }
+            i += 1;
+          } else {
+            break;
+          }
+        }
+        const itemsHtml = items.map((item) => {
+          let subHtml = '';
+          if (item.sub.length) {
+            const subTag = item.sub[0].type;
+            subHtml = `<${subTag} class="md-list md-list--sub">${item.sub.map((s) => `<li>${renderInlineMarkdown(s.text)}</li>`).join('')}</${subTag}>`;
+          }
+          return `<li>${renderInlineMarkdown(item.text)}${subHtml}</li>`;
+        }).join('');
+        out.push(`<${rootType} class="md-list">${itemsHtml}</${rootType}>`);
+        continue;
+      }
+      const paraLines = [];
+      while (i < lines.length) {
+        const cur = lines[i];
+        const t = cur.trim();
+        if (!t || /^\u0000FENCE\d+\u0000$/.test(t) || /^(#{1,4})\s+/.test(t) || /^([-*_]){3,}$/.test(t) || t.startsWith('>') || matchListLine(cur)) {
+          break;
+        }
+        if (t.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1])) break;
+        paraLines.push(t);
+        i += 1;
+      }
+      if (paraLines.length) {
+        out.push(`<p class="md-p">${paraLines.map(renderInlineMarkdown).join('<br>')}</p>`);
+      } else {
+        i += 1;
+      }
+    }
+    return `<div class="md-prose">${out.join('')}</div>`;
   }
 
   const numberFormat = new Intl.NumberFormat('zh-CN');
@@ -466,7 +629,40 @@
   }
 
   function findInitiative(id) {
-    return state.initiatives.find((item) => item.id === id) || null;
+    const base = state.initiatives.find((item) => item.id === id) || null;
+    if (!base) return null;
+    const cached = state.initiativeDetails[id];
+    if (cached && cached.blueprint_version === base.blueprint_version && cached.blueprint_markdown !== undefined) {
+      return { ...base, blueprint_markdown: cached.blueprint_markdown };
+    }
+    return base;
+  }
+
+  async function ensureInitiativeDetail(initiativeId, { force = false } = {}) {
+    const id = Number(initiativeId);
+    if (!Number.isFinite(id) || id <= 0) return null;
+    const base = state.initiatives.find((item) => item.id === id);
+    const cached = state.initiativeDetails[id];
+    if (!force && cached && (!base || cached.blueprint_version === base.blueprint_version) && cached.blueprint_markdown !== undefined) {
+      return cached;
+    }
+    if (state.initiativeDetailsLoading[id]) return state.initiativeDetailsLoading[id];
+    const pending = api(`/api/initiatives/${encodeURIComponent(String(id))}`)
+      .then((detail) => {
+        if (detail && typeof detail === 'object') {
+          state.initiativeDetails[id] = detail;
+        }
+        return detail;
+      })
+      .catch(() => null)
+      .finally(() => {
+        delete state.initiativeDetailsLoading[id];
+        if (state.selectedInitiativeDetailId === id || (state.selectedPackageId !== null && (findPackage(state.selectedPackageId)?.initiative_id === id))) {
+          renderDrawer();
+        }
+      });
+    state.initiativeDetailsLoading[id] = pending;
+    return pending;
   }
 
   function findPackage(id) {
@@ -803,13 +999,15 @@
 
   function closeDrawer() {
     const dialog = $('#detail-drawer');
-    const hadSelection = state.selectedPackageId !== null;
+    const hadSelection = state.selectedPackageId !== null || state.selectedInitiativeDetailId !== null;
     state.selectedPackageId = null;
+    state.selectedInitiativeDetailId = null;
     state.detail = null;
     state.detailTab = 'overview';
     detailSeq += 1;
     if (dialog) {
       dialog.dataset.packageId = '';
+      dialog.dataset.initiativeId = '';
       if (dialog.open) dialog.close();
     }
     if (hadSelection) renderBoard();
@@ -883,6 +1081,10 @@
 
   async function refreshDetail(packageId) {
     const seq = ++detailSeq;
+    const pkg = findPackage(packageId);
+    if (pkg && pkg.initiative_id) {
+      ensureInitiativeDetail(pkg.initiative_id);
+    }
     try {
       const [timeline, sessionsResponse, handoffs] = await Promise.all([
         api(`/api/work-packages/${packageId}/timeline`),
@@ -974,10 +1176,10 @@
       ? Number(decisionCounts.open_architect)
       : 0;
     $('#stat-decisions-value').textContent = formatNumber(openHuman);
-    const decisionNoteParts = [`待主人拍板 ${formatNumber(openHuman)}`];
-    if (openArchitect > 0) decisionNoteParts.push(`审阅席处置中 ${formatNumber(openArchitect)}`);
-    if (decisionCounts.resolved) decisionNoteParts.push(`已批复 ${formatNumber(decisionCounts.resolved)}`);
-    $('#stat-decisions-note').textContent = decisionNoteParts.join(' · ');
+    const decisionNoteParts = [];
+    if (openArchitect > 0) decisionNoteParts.push(`审阅席 ${formatNumber(openArchitect)}`);
+    if (decisionCounts.resolved) decisionNoteParts.push(`已批 ${formatNumber(decisionCounts.resolved)}`);
+    $('#stat-decisions-note').textContent = decisionNoteParts.length ? decisionNoteParts.join(' · ') : '无待批';
 
     const openInitiatives = state.initiatives.filter((item) => item.status === 'ACTIVE' || item.status === 'PAUSED');
     const openIds = new Set(openInitiatives.map((item) => item.id));
@@ -993,7 +1195,7 @@
       const fill = meter.querySelector('span');
       if (fill) fill.style.width = `${capacity > 0 ? Math.min(100, (occupied / capacity) * 100) : 0}%`;
     }
-    $('#stat-occupancy-note').textContent = `未结需求单并发上限合计 ${formatNumber(capacity)}`;
+    $('#stat-occupancy-note').textContent = `并发上限 ${formatNumber(capacity)}`;
     renderBridgeBadge();
   }
 
@@ -1405,11 +1607,8 @@
     const selected = state.filter === null;
     const label = scopeLabel();
     host.innerHTML = `<button type="button" class="sidebar-summary-btn${selected ? ' is-selected' : ''}" data-action="filter-initiative" data-initiative-id="all" aria-pressed="${selected}" title="显示「${esc(label)}」分组内全部需求单">
-      <span class="sidebar-summary-main">
-        <span class="sidebar-summary-kicker">当前分组</span>
-        <span class="sidebar-summary-label">${esc(label)} · 全部需求单</span>
-      </span>
-      <span class="sidebar-summary-meta"><span class="sidebar-summary-count"><strong>${formatNumber(scoped.length)}</strong> 个</span><span class="mono">${formatNumber(done)}/${formatNumber(total)}</span></span>
+      <span class="sidebar-summary-label">全部${esc(label)}</span>
+      <span class="sidebar-summary-meta"><span class="sidebar-summary-count"><strong>${formatNumber(scoped.length)}</strong> 个</span><span class="sidebar-summary-sep" aria-hidden="true">·</span><span class="mono">${formatNumber(done)}/${formatNumber(total)}</span></span>
     </button>`;
   }
 
@@ -1431,7 +1630,7 @@
       const percent = Math.max(0, Math.min(100, progress.percent));
       const usage = usageOfInitiative(initiative.id);
       const tokenLine = usage
-        ? `<span class="initiative-item-tokens" title="累计消耗 ${esc(formatNumber(usage.total && usage.total.total_tokens))} Token（非当前上下文水位）· 审阅席 ${esc(formatNumber(usageSeatSummary(usage, 'architect').total_tokens))} · 交付席 ${esc(formatNumber(usageSeatSummary(usage, 'lead').total_tokens))} · 缓存命中率 ${esc(formatCacheRate(usage.total))}">累计 ${esc(formatTokenCompact(usage.total && usage.total.total_tokens))} Token · 审阅 ${esc(formatTokenCompact(usageSeatSummary(usage, 'architect').total_tokens))} / 交付 ${esc(formatTokenCompact(usageSeatSummary(usage, 'lead').total_tokens))}</span>`
+        ? `<span class="initiative-item-tokens" title="累计消耗 ${esc(formatNumber(usage.total && usage.total.total_tokens))} Token（非当前上下文水位）· 审阅席 ${esc(formatNumber(usageSeatSummary(usage, 'architect').total_tokens))} · 交付席 ${esc(formatNumber(usageSeatSummary(usage, 'lead').total_tokens))} · 缓存命中率 ${esc(formatCacheRate(usage.total))}">${esc(formatTokenCompact(usage.total && usage.total.total_tokens))} Token</span>`
         : '';
       return `<button type="button" class="initiative-item${selected ? ' is-selected' : ''} initiative-item--${statusKey}" data-action="filter-initiative" data-initiative-id="${initiative.id}" aria-pressed="${selected}" title="${esc(initiative.title)} · ${statusText} · ${esc(initiative.repo_path || '')}">
         <span class="initiative-item-line">
@@ -1485,20 +1684,25 @@
     const decisionCount = state.decisions.length;
     const hasHuman = state.decisions.some((d) => decisionTier(d) === 'HUMAN');
     const decisionTone = decisionCount === 0 ? 'clear' : (hasHuman ? 'alert' : 'warn');
-    const decisionLabel = decisionCount === 0 ? '✓ 0 待裁决' : `⚠ ${formatNumber(decisionCount)} 待裁决`;
+    const decisionIcon = decisionCount === 0 ? ICONS.check : ICONS.warning;
+    const decisionLabel = decisionCount === 0 ? '0 待裁决' : `${formatNumber(decisionCount)} 待裁决`;
     toolbar.innerHTML = `
       <div class="initiative-row initiative-row--top">
         <div class="initiative-identity">
           <span class="code-tag">${esc(initiative.code)}</span>
-          <strong class="initiative-title" title="${esc(initiative.title)}">${esc(initiative.title)}</strong>
+          <button type="button" class="initiative-title-btn" data-action="open-initiative-detail" data-initiative-id="${initiative.id}" title="点击查看需求说明、目标、项目路径与蓝图文档：${esc(initiative.title)}">
+            <strong class="initiative-title">${esc(initiative.title)}</strong>
+          </button>
           ${tokenPill(initiative.status)}
         </div>
         <div class="initiative-actions">
+          <button type="button" class="btn btn--sm initiative-doc-btn" data-action="open-initiative-detail" data-initiative-id="${initiative.id}" title="查看需求说明、项目仓库与完整蓝图文档">${ICONS.doc}<span>需求蓝图</span></button>
           <button type="button" class="btn btn--sm btn--primary" data-action="add-package" data-initiative-id="${initiative.id}" ${activeStatus ? '' : 'disabled'} title="${activeStatus ? '向该需求单添加工作包' : esc(reasonInactive)}">+ 添加工作包</button>
           <button type="button" class="btn btn--sm" data-action="complete-initiative" data-initiative-id="${initiative.id}" ${activeStatus ? '' : 'disabled'} title="${activeStatus ? '收口需求单' : esc(reasonInactive)}">收口完成</button>
           <div class="initiative-more-wrap">
-            <button type="button" class="btn btn--sm initiative-more-btn" data-action="toggle-initiative-more" aria-haspopup="menu" aria-expanded="${state.initiativeMoreOpen ? 'true' : 'false'}" title="更多需求单操作">⋯</button>
+            <button type="button" class="icon-btn initiative-more-btn" data-action="toggle-initiative-more" aria-haspopup="menu" aria-expanded="${state.initiativeMoreOpen ? 'true' : 'false'}" aria-label="更多需求单操作" title="更多需求单操作">${ICONS.more}</button>
             <div class="initiative-more-menu" role="menu"${state.initiativeMoreOpen ? '' : ' hidden'}>
+              <button type="button" class="initiative-more-item" role="menuitem" data-action="open-initiative-detail" data-initiative-id="${initiative.id}">查看需求详情与蓝图</button>
               <button type="button" class="initiative-more-item initiative-more-item--danger" role="menuitem" data-action="cancel-initiative" data-initiative-id="${initiative.id}" ${canCancel ? '' : 'disabled'} title="${canCancel ? '取消需求单' : '需求单已到终态'}">取消需求单</button>
               <button type="button" class="initiative-more-item" role="menuitem" data-action="cleanup-initiative" data-initiative-id="${initiative.id}" title="兜底清理残留 worktree / 临时分支">兜底清理</button>
             </div>
@@ -1507,13 +1711,13 @@
       </div>
       <div class="initiative-row initiative-row--meta">
         <div class="initiative-facts">
-          <span class="initiative-fact initiative-fact--repo" title="${esc(initiative.repo_path)}"><span class="mono">${esc(repoShortName(initiative.repo_path))}</span></span>
+          <button type="button" class="initiative-fact initiative-fact--repo initiative-fact--btn" data-action="copy-text" data-copy="${esc(initiative.repo_path || '')}" title="点击复制完整仓库路径：${esc(initiative.repo_path || '')}">${ICONS.folder}<span class="mono">${esc(initiative.repo_path || repoShortName(initiative.repo_path))}</span></button>
           <span class="initiative-fact-sep" aria-hidden="true">·</span>
-          <span class="initiative-fact" title="${esc(initiative.base_branch)} → ${esc(initiative.integration_branch)}"><span class="mono">${esc(initiative.base_branch)} → ${esc(initiative.integration_branch)}</span></span>
+          <span class="initiative-fact" title="${esc(initiative.base_branch)} → ${esc(initiative.integration_branch)}">${ICONS.branch}<span class="mono">${esc(initiative.base_branch)} → ${esc(initiative.integration_branch)}</span></span>
           <span class="initiative-fact-sep" aria-hidden="true">·</span>
           <span class="initiative-fact">并发 <strong>${formatNumber(initiative.max_concurrency)}</strong></span>
           <span class="initiative-fact-sep" aria-hidden="true">·</span>
-          <span class="initiative-fact">蓝图 <strong>v${formatNumber(initiative.blueprint_version)}</strong> · ${esc(lockLabel)}</span>
+          <button type="button" class="initiative-fact initiative-fact--btn" data-action="open-initiative-detail" data-initiative-id="${initiative.id}" title="点击查看完整蓝图正文">蓝图 <strong>v${formatNumber(initiative.blueprint_version)}</strong> · ${esc(lockLabel)}</button>
         </div>
         <div class="initiative-telemetry">
           <div class="usage-capsule">
@@ -1524,11 +1728,11 @@
               <span class="usage-capsule-split mono">审 ${esc(formatTokenCompact(archSummary.total_tokens || 0))} / 交 ${esc(formatTokenCompact(leadSummary.total_tokens || 0))}</span>
               <span class="usage-capsule-sep" aria-hidden="true">·</span>
               <span class="usage-capsule-hit mono">命中 ${esc(formatCacheRate(usage ? totalSummary : null))}</span>
-              <span class="usage-capsule-caret" aria-hidden="true">${state.usagePanelOpen ? '▴' : '▾'}</span>
+              <span class="usage-capsule-caret" aria-hidden="true">${ICONS.chevronDown}</span>
             </button>
-            <button type="button" class="usage-capsule-sync" data-action="sync-architect-usage" data-initiative-id="${initiative.id}"${busy ? ' disabled aria-busy="true"' : ''} title="同步审阅席 Token（只读扫描 Antigravity 日志）" aria-label="同步审阅席 Token">↻</button>
+            <button type="button" class="usage-capsule-sync" data-action="sync-architect-usage" data-initiative-id="${initiative.id}"${busy ? ' disabled aria-busy="true"' : ''} title="同步审阅席 Token（只读扫描 Antigravity 日志）" aria-label="同步审阅席 Token">${ICONS.refresh}</button>
           </div>
-          <button type="button" class="decision-capsule decision-capsule--${decisionTone}" data-action="toggle-inbox-from-pill" aria-expanded="${state.inboxExpanded ? 'true' : 'false'}" title="${decisionCount === 0 ? '五类红线均无待批事项，点击仍可展开查看' : '点击展开或收起待裁决收件箱'}">${decisionLabel}</button>
+          <button type="button" class="decision-capsule decision-capsule--${decisionTone}" data-action="toggle-inbox-from-pill" aria-expanded="${state.inboxExpanded ? 'true' : 'false'}" title="${decisionCount === 0 ? '五类红线均无待批事项，点击仍可展开查看' : '点击展开或收起待裁决收件箱'}"><span class="decision-capsule-icon" aria-hidden="true">${decisionIcon}</span><span>${decisionLabel}</span></button>
         </div>
       </div>
       ${renderInitiativeUsagePanel(initiative)}`;
@@ -2142,9 +2346,9 @@
   function initAutoCollapseEmpty() {
     try {
       const stored = localStorage.getItem(AUTO_COLLAPSE_EMPTY_KEY);
-      state.autoCollapseEmpty = stored === null ? true : stored === '1';
+      state.autoCollapseEmpty = stored === '1';
     } catch (error) {
-      state.autoCollapseEmpty = true;
+      state.autoCollapseEmpty = false;
     }
   }
 
@@ -2377,6 +2581,11 @@
       ? `<span class="risk-badge">${ICONS.warning}高风险${pkg.high_risk_released ? ' · 已放行' : ''}</span>`
       : '';
 
+    const showInitiativeCode = state.filter === null;
+    const footerHtml = showInitiativeCode || control
+      ? `<div class="pkg-foot">${showInitiativeCode ? `<span class="pkg-initiative" title="所属需求单">${esc(initiative ? initiative.code : `#${pkg.initiative_id}`)}</span>` : '<span class="pkg-foot-spacer"></span>'}${control}</div>`
+      : '';
+
     return `<article class="pkg-card ${pkg.is_high_risk ? 'pkg-card--risk' : ''} ${selected ? 'is-selected' : ''}" data-action="open-package" data-package-id="${pkg.id}" tabindex="0" aria-label="打开工作包 ${esc(pkg.code)}：${esc(pkg.title)}">
       <div class="pkg-top">
         <span class="pkg-code">${esc(pkg.code)}</span>
@@ -2390,10 +2599,7 @@
         <span class="pkg-stat ${pkg.conflict_retries ? 'is-warn' : ''}">冲突重试 <strong>${formatNumber(pkg.conflict_retries || 0)}</strong></span>
       </div>
       <div class="pkg-deps">${dependencyHtml}</div>
-      <div class="pkg-foot">
-        <span class="pkg-initiative" title="所属需求单">${esc(initiative ? initiative.code : `#${pkg.initiative_id}`)}</span>
-        ${control}
-      </div>
+      ${footerHtml}
     </article>`;
   }
 
@@ -2404,6 +2610,15 @@
   function renderDrawer() {
     const dialog = $('#detail-drawer');
     if (!dialog) return;
+    if (state.selectedInitiativeDetailId !== null && state.selectedPackageId === null) {
+      const initiative = findInitiative(state.selectedInitiativeDetailId);
+      if (!initiative) {
+        closeDrawer();
+        return;
+      }
+      renderInitiativeDrawer(dialog, initiative);
+      return;
+    }
     const packageId = state.selectedPackageId;
     if (packageId === null) return;
     const pkg = findPackage(packageId);
@@ -2413,6 +2628,9 @@
     }
     const activeTab = DRAWER_TAB_KEYS.has(state.detailTab) ? state.detailTab : 'overview';
     const initiative = findInitiative(pkg.initiative_id);
+    if (activeTab === 'blueprint' && initiative && initiative.blueprint_markdown === undefined) {
+      ensureInitiativeDetail(initiative.id);
+    }
     const previous = $('#drawer-body');
     const sameView = dialog.open
       && dialog.dataset.packageId === String(packageId)
@@ -2432,7 +2650,83 @@
 
     dialog.innerHTML = `${renderDrawerHeader(pkg, initiative)}${renderDrawerTabs(activeTab)}<div class="drawer-body" id="drawer-body" role="tabpanel" aria-labelledby="drawer-tab-${activeTab}" tabindex="-1">${bodyContent}</div>`;
     dialog.dataset.packageId = String(packageId);
+    dialog.dataset.initiativeId = '';
     dialog.dataset.tab = activeTab;
+    const next = $('#drawer-body');
+    if (next) next.scrollTop = previousScroll;
+  }
+
+  function renderInitiativeDrawer(dialog, initiative) {
+    const previous = $('#drawer-body');
+    const sameView = dialog.open && dialog.dataset.initiativeId === String(initiative.id) && !dialog.dataset.packageId;
+    const previousScroll = sameView && previous ? previous.scrollTop : 0;
+    const pkgs = state.packages.filter((p) => p.initiative_id === initiative.id);
+    const doneCount = pkgs.filter((p) => p.status === 'DONE' || p.status === 'CANCELLED').length;
+    const devCount = pkgs.filter((p) => p.status === 'IN_DEV' || p.status === 'GATE_CHECKING').length;
+    const reviewCount = pkgs.filter((p) => p.status === 'IN_REVIEW' || p.status === 'MERGING').length;
+    const usage = usageOfInitiative(initiative.id);
+    const totalSummary = usage && usage.total ? usage.total : EMPTY_USAGE_SUMMARY;
+    const wpRows = pkgs.length
+      ? pkgs.map((p) => `<button type="button" class="init-wp-row" data-action="open-package" data-package-id="${p.id}">
+          <span class="mono init-wp-code">${esc(p.code)}</span>
+          ${statusPill(p.status)}
+          <span class="init-wp-title">${esc(p.title)}</span>
+          <span class="mono init-wp-time">${esc(formatTime(p.updated_at, true))}</span>
+        </button>`).join('')
+      : '<p class="empty-note">尚未创建工作包。</p>';
+
+    dialog.innerHTML = `<header class="drawer-head">
+      <div class="drawer-heading">
+        <span class="eyebrow">需求单详情</span>
+        <h2 id="drawer-title" class="drawer-title"><span class="mono">${esc(initiative.code)}</span> ${esc(initiative.title)}</h2>
+        <div class="drawer-meta">
+          ${tokenPill(initiative.status)}
+          <span class="badge ${initiative.blueprint_locked ? 'badge--accent' : 'badge--warn'}">蓝图 v${formatNumber(initiative.blueprint_version)} · ${initiative.blueprint_locked ? '已锁定' : '未锁定'}</span>
+          <span>创建于 ${esc(formatTime(initiative.created_at))}</span>
+        </div>
+      </div>
+      <button type="button" class="icon-btn drawer-close" data-action="close-drawer" aria-label="关闭需求详情" title="关闭（Esc）">${ICONS.close}</button>
+    </header>
+    <div class="drawer-body" id="drawer-body" tabindex="-1">
+      <section class="detail-section" aria-label="需求元信息">
+        <div class="init-meta-grid">
+          <div class="init-meta-item init-meta-item--wide">
+            <span class="field-label">项目仓库地址 repo_path</span>
+            <div class="init-meta-value-row">
+              <code class="init-meta-code">${esc(initiative.repo_path || '未设置')}</code>
+              ${hasText(initiative.repo_path) ? `<button type="button" class="copy-btn" data-action="copy-text" data-copy="${esc(initiative.repo_path)}" aria-label="复制项目路径" title="复制项目路径">${ICONS.copy}</button>` : ''}
+            </div>
+          </div>
+          <div class="init-meta-item">
+            <span class="field-label">分支流向</span>
+            <code class="init-meta-code">${esc(initiative.base_branch)} → ${esc(initiative.integration_branch)}</code>
+          </div>
+          <div class="init-meta-item">
+            <span class="field-label">并发上限 / 进度</span>
+            <span class="init-meta-strong">并发 ${formatNumber(initiative.max_concurrency)} · 完成 ${doneCount}/${pkgs.length}${devCount ? ` · 开发 ${devCount}` : ''}${reviewCount ? ` · 审阅 ${reviewCount}` : ''}</span>
+          </div>
+          <div class="init-meta-item">
+            <span class="field-label">累计消耗（双席）</span>
+            <span class="init-meta-strong mono">${esc(formatTokenCompact(totalSummary.total_tokens || 0))} Token · 命中 ${esc(formatCacheRate(usage ? totalSummary : null))}</span>
+          </div>
+          <div class="init-meta-item">
+            <span class="field-label">最近更新</span>
+            <span class="init-meta-strong mono">${esc(formatTime(initiative.updated_at))}</span>
+          </div>
+        </div>
+      </section>
+      ${renderBlueprintSection(initiative)}
+      <section class="detail-section" aria-label="关联工作包">
+        <div class="detail-section-head">
+          <h3>关联工作包</h3>
+          <span class="detail-count">${pkgs.length} 个</span>
+        </div>
+        <div class="init-wp-list">${wpRows}</div>
+      </section>
+    </div>`;
+    dialog.dataset.packageId = '';
+    dialog.dataset.initiativeId = String(initiative.id);
+    dialog.dataset.tab = '';
     const next = $('#drawer-body');
     if (next) next.scrollTop = previousScroll;
   }
@@ -2550,13 +2844,13 @@
   }
 
   function renderOverviewSection(pkg, initiative) {
-    const boundary = (value) => (hasText(value) ? `<p>${esc(value)}</p>` : '<p class="empty-note">未填写。</p>');
+    const boundary = (value) => (hasText(value) ? renderMarkdown(value) : '<p class="empty-note">未填写。</p>');
     const verify = hasText(pkg.verify_cmd)
       ? `<code class="inline-code">${esc(pkg.verify_cmd)}</code>`
       : '<span class="empty-note">未配置 verify_cmd。</span>';
     const riskText = pkg.is_high_risk ? (pkg.high_risk_released ? '是 · 已放行' : '是 · 未放行') : '否';
     return `<section class="detail-section" aria-label="工作包概况">
-      <p class="detail-description">${hasText(pkg.description) ? esc(pkg.description) : '<span class="empty-note">未填写描述。</span>'}</p>
+      <div class="detail-description">${hasText(pkg.description) ? renderMarkdown(pkg.description) : '<p class="empty-note">未填写描述。</p>'}</div>
       <dl class="fact-grid">
         <div class="fact-item"><dt>推进轮</dt><dd>${formatNumber(pkg.review_round || 0)}</dd></div>
         <div class="fact-item"><dt>门禁失败</dt><dd>${formatNumber(pkg.gate_failures || 0)}</dd></div>
@@ -2584,10 +2878,12 @@
         <p class="empty-note">未找到所属需求单，无法展示蓝图。</p>
       </section>`;
     }
+    const loading = Boolean(state.initiativeDetailsLoading[initiative.id]) && initiative.blueprint_markdown === undefined;
     const locked = Boolean(initiative.blueprint_locked);
     const active = initiative.status === 'ACTIVE';
     const canEdit = !locked && active;
-    const canLock = canEdit && hasText(initiative.blueprint_markdown);
+    const hasBp = hasText(initiative.blueprint_markdown);
+    const canLock = canEdit && hasBp;
     let actions = '';
     if (!locked) {
       const disabledAttr = canEdit ? '' : 'disabled';
@@ -2600,16 +2896,29 @@
         <button type="button" class="btn btn--sm" data-action="lock-blueprint" data-initiative-id="${initiative.id}" ${canLock ? '' : 'disabled'} title="${esc(lockTitle)}">${ICONS.lock}锁定蓝图</button>
       </div>`;
     }
+    let bodyHtml;
+    if (loading) {
+      bodyHtml = '<div class="detail-skeleton" aria-label="正在加载蓝图正文"><span></span><span></span><span></span></div>';
+    } else if (hasBp) {
+      bodyHtml = state.blueprintRawMode
+        ? `<pre class="blueprint-text">${esc(initiative.blueprint_markdown)}</pre>`
+        : `<div class="blueprint-rendered">${renderMarkdown(initiative.blueprint_markdown)}</div>`;
+    } else {
+      bodyHtml = '<div class="blueprint-empty">（蓝图正文为空）</div>';
+    }
+    const bpTools = hasBp
+      ? `<button type="button" class="btn btn--xs btn--ghost push-right" data-action="toggle-blueprint-raw" title="切换 Markdown 渲染 / 源码视图">${ICONS.code}<span>${state.blueprintRawMode ? '渲染视图' : '查看源码'}</span></button>
+         <button type="button" class="btn btn--xs btn--ghost" data-action="copy-blueprint" data-initiative-id="${initiative.id}" title="复制蓝图 Markdown 原文">${ICONS.copy}<span>复制</span></button>`
+      : `<span class="badge push-right">${esc(initiativeStatusLabel(initiative.status))}</span>`;
     return `<section class="detail-section" aria-label="所属需求单蓝图">
       <div class="detail-section-head">
-        <h3>所属需求单蓝图</h3>
+        <h3>需求蓝图</h3>
         <span class="badge ${locked ? 'badge--accent' : 'badge--warn'}">${locked ? '已锁定 · 只读' : '未锁定 · 可修订'}</span>
         <span class="detail-count">${esc(initiative.code)} · v${formatNumber(initiative.blueprint_version)}</span>
-        <span class="badge push-right">${esc(initiativeStatusLabel(initiative.status))}</span>
+        ${bpTools}
       </div>
-      <pre class="blueprint-text">${hasText(initiative.blueprint_markdown) ? esc(initiative.blueprint_markdown) : '（蓝图正文为空）'}</pre>
+      ${bodyHtml}
       ${actions}
-      ${locked ? '<p class="form-hint">蓝图已锁定；此后只能经主人对 BLUEPRINT_BOUNDARY 裁决单的「在线编辑新蓝图」操作修订。</p>' : '<p class="form-hint">锁定前可由审阅席修订蓝图；锁定后进入调度，且只能经主人裁决修订。</p>'}
     </section>`;
   }
 
@@ -2631,7 +2940,7 @@
   function renderTimelineItem(event) {
     const meta = EVENT_META[event.event_type] || [event.event_type || '事件', 'neutral'];
     const sessionText = hasText(event.session_id)
-      ? `<span class="mono" title="${esc(event.session_id)}">session ${esc(shortenMiddle(event.session_id, 30))}</span>`
+      ? `<span class="tl-kv" title="会话 ${esc(event.session_id)}"><b>会话</b><code>${esc(shortenMiddle(event.session_id, 18))}</code></span>`
       : '';
     let payload;
     try {
@@ -2639,23 +2948,22 @@
     } catch (error) {
       payload = String(event.payload);
     }
-    return `<article class="timeline-item tone--${meta[1]}">
+    const bodyHtml = renderTimelineBody(event);
+    const hasRichBody = hasText(bodyHtml);
+    return `<article class="timeline-item timeline-item--compact tone--${meta[1]}">
       <div class="timeline-rail" aria-hidden="true"><span class="timeline-dot"></span></div>
-      <div class="timeline-card">
-        <header class="timeline-head">
+      <div class="timeline-card timeline-card--compact">
+        <header class="timeline-head timeline-head--compact">
           <div class="timeline-title-line">
-            <strong class="timeline-label">${esc(meta[0])}</strong>
-            <span class="event-code">${esc(event.event_type)}</span>
+            <strong class="timeline-label" title="${esc(event.event_type)}">${esc(meta[0])}</strong>
+            <span class="actor-pill actor-pill--${esc(event.actor || 'system')}">${esc(actorLabel(event.actor))}</span>
+            ${sessionText}
+            <span class="detail-count">#${esc(event.id)}</span>
           </div>
-          <time class="timeline-time" datetime="${esc(isoTime(event.created_at))}">${esc(formatTime(event.created_at))}</time>
+          <time class="timeline-time" datetime="${esc(isoTime(event.created_at))}" title="${esc(formatTime(event.created_at))}">${esc(formatTime(event.created_at, true))}</time>
         </header>
-        <div class="timeline-meta">
-          <span class="actor-pill actor-pill--${esc(event.actor || 'system')}">${esc(actorLabel(event.actor))}</span>
-          ${sessionText}
-          <span class="detail-count">#${esc(event.id)}</span>
-        </div>
-        <div class="event-body">${renderTimelineBody(event)}</div>
-        <details class="raw-payload"><summary>原始载荷</summary><pre class="code-block">${esc(payload)}</pre></details>
+        ${hasRichBody ? `<div class="event-body event-body--compact">${bodyHtml}</div>` : ''}
+        <details class="raw-payload raw-payload--compact"><summary>原始载荷</summary><pre class="code-block">${esc(payload)}</pre></details>
       </div>
     </article>`;
   }
@@ -2869,8 +3177,20 @@
   function renderGenericPayload(payload) {
     const entries = Object.entries(payload).filter(([key]) => key !== 'from' && key !== 'to');
     if (!entries.length) return '';
-    const fields = entries.map(([key, value]) => eventField(PAYLOAD_LABELS[key] || key, renderPayloadValue(key, value)));
-    return `<div class="event-fields">${fields.join('')}</div>`;
+    const inlineKvs = [];
+    const blockFields = [];
+    for (const [key, value] of entries) {
+      const label = PAYLOAD_LABELS[key] || key;
+      const isLong = (typeof value === 'string' && (value.length > 90 || value.includes('\n')))
+        || (typeof value === 'object' && value !== null && !Array.isArray(value))
+        || (Array.isArray(value) && value.length > 4);
+      if (isLong) {
+        blockFields.push(eventField(label, renderPayloadValue(key, value)));
+      } else {
+        inlineKvs.push(`<span class="tl-kv"><b>${esc(label)}</b><span>${renderPayloadValue(key, value)}</span></span>`);
+      }
+    }
+    return `${inlineKvs.length ? `<div class="tl-kv-strip">${inlineKvs.join('')}</div>` : ''}${blockFields.length ? `<div class="event-fields">${blockFields.join('')}</div>` : ''}`;
   }
 
   function renderSessionsSection(detail) {
@@ -2964,7 +3284,7 @@
   }
 
   function handoffField(label, value) {
-    return `<div class="handoff-field"><span class="field-label">${esc(label)}</span>${hasText(value) ? `<p>${esc(value)}</p>` : '<p class="empty-note">未填写。</p>'}</div>`;
+    return `<div class="handoff-field"><span class="field-label">${esc(label)}</span>${hasText(value) ? renderMarkdown(value) : '<p class="empty-note">未填写。</p>'}</div>`;
   }
 
   function renderHandoffCard(handoff, open) {
@@ -3350,6 +3670,32 @@
     }
   }
 
+  function openInitiativeDetail(initiativeId) {
+    const initiative = findInitiative(initiativeId);
+    if (!initiative) {
+      toast('找不到该需求单，数据可能已刷新。', 'error');
+      return;
+    }
+    state.selectedPackageId = null;
+    state.selectedInitiativeDetailId = initiative.id;
+    state.detail = null;
+    state.initiativeMoreOpen = false;
+    renderInitiativeToolbar();
+    renderDrawer();
+    ensureInitiativeDetail(initiative.id);
+    if (!usageOfInitiative(initiative.id)) {
+      refreshUsage(initiative.id).then(() => {
+        if (state.selectedInitiativeDetailId === initiative.id) renderDrawer();
+      });
+    }
+    const dialog = $('#detail-drawer');
+    if (dialog && !dialog.open) {
+      dialog.showModal();
+      const body = $('#drawer-body');
+      if (body) body.scrollTop = 0;
+    }
+  }
+
   function openPackage(packageId, tab = null) {
     const pkg = findPackage(packageId);
     if (!pkg) {
@@ -3359,6 +3705,7 @@
     if (state.selectedPackageId !== packageId) state.detail = null;
     if (tab && DRAWER_TAB_KEYS.has(tab)) state.detailTab = tab;
     else if (state.selectedPackageId !== packageId) state.detailTab = 'overview';
+    state.selectedInitiativeDetailId = null;
     state.selectedPackageId = packageId;
     renderBoard();
     renderDrawer();
@@ -3621,7 +3968,8 @@
   /* 操作：蓝图编辑 / 锁定                                               */
   /* ------------------------------------------------------------------ */
 
-  function openEditBlueprintModal(initiativeId) {
+  async function openEditBlueprintModal(initiativeId) {
+    await ensureInitiativeDetail(initiativeId);
     const initiative = findInitiative(initiativeId);
     if (!initiative) return;
     if (initiative.blueprint_locked) {
@@ -3651,7 +3999,8 @@
     });
   }
 
-  function confirmLockBlueprint(initiativeId) {
+  async function confirmLockBlueprint(initiativeId) {
+    await ensureInitiativeDetail(initiativeId);
     const initiative = findInitiative(initiativeId);
     if (!initiative) return;
     if (initiative.blueprint_locked) {
@@ -3983,14 +4332,13 @@
   function harnessPoolChipHtml(id, state) {
     const checked = state.techLeads.includes(id);
     const runner = HARNESS_AUTO_HARNESSES.has(id);
-    const tag = runner ? '自动抢单' : 'MCP';
     const title = runner
-      ? `${harnessLabelById(id)}：托管器通过桥接 Worker 自动抢单`
-      : `${harnessLabelById(id)}：仅 MCP + Skill 接入，不后台自动抢单`;
+      ? `${harnessLabelById(id)}：带桥接自动抢单`
+      : `${harnessLabelById(id)}：仅 MCP + Skill，不后台自动抢单`;
     return `<label class="harness-pool-chip${checked ? ' is-selected' : ''}" title="${esc(title)}">
       <input type="checkbox" class="harness-pool-check" data-harness-pool="${esc(id)}" value="${esc(id)}" ${checked ? 'checked' : ''}>
       <span class="harness-pool-name">${esc(harnessLabelById(id))}</span>
-      <span class="harness-pool-tag">${tag}</span>
+      ${runner ? '' : '<span class="harness-pool-tag">MCP</span>'}
     </label>`;
   }
 
@@ -3999,11 +4347,11 @@
     const manualChips = HARNESS_MANUAL_ORDER.map((id) => harnessPoolChipHtml(id, state)).join('');
     return `<div class="harness-pool-groups">
       <div class="harness-pool-group harness-pool-group--auto">
-        <span class="harness-pool-group-label">自动交付执行池（DSH Desktop / Pi Agent / Codex CLI / Claude Code，全部带桥接自动抢单）</span>
+        <span class="harness-pool-group-label" title="自动交付执行池（DSH Desktop / Pi Agent / Codex CLI / Claude Code，全部带桥接自动抢单）">自动交付池</span>
         <div class="harness-pool" role="group" aria-label="自动交付执行池">${autoChips}</div>
       </div>
       <div class="harness-pool-group harness-pool-group--manual">
-        <span class="harness-pool-group-label">手动 MCP 接入（Antigravity，仅 MCP 不自动抢单）</span>
+        <span class="harness-pool-group-label" title="手动 MCP 接入（Antigravity，仅 MCP 不自动抢单）">手动 MCP</span>
         <div class="harness-pool" role="group" aria-label="手动 MCP 接入">${manualChips}</div>
       </div>
     </div>`;
@@ -4013,17 +4361,9 @@
     const runners = HARNESS_AUTO_ORDER.filter((id) => state.techLeads.includes(id));
     const mcpOnly = state.techLeads.filter((id) => !HARNESS_AUTO_HARNESSES.has(id));
     const parts = [];
-    if (runners.length) {
-      parts.push(`${runners.map((id) => harnessLabelById(id)).join(' + ')} 自动抢单`);
-    }
-    if (mcpOnly.length) {
-      parts.push(`${mcpOnly.map((id) => harnessLabelById(id)).join(' / ')} 以 MCP + Skill 接入（不后台抢单）`);
-    }
-    let mode;
-    if (runners.length > 1) mode = `并发执行池（${runners.length} 个 Runner 可同时抢单）`;
-    else if (runners.length === 1) mode = `单交付席串行（${harnessLabelById(runners[0])}）`;
-    else mode = '仅 MCP + Skill 接入';
-    return `${mode} · ${parts.join(' · ')} · 工作包由首个认领的交付席独占（claimed_harness）`;
+    if (runners.length) parts.push(`${runners.map((id) => harnessLabelById(id)).join(' + ')} 自动抢单`);
+    if (mcpOnly.length) parts.push(`${mcpOnly.map((id) => harnessLabelById(id)).join(' / ')} 手动 MCP`);
+    return `${parts.join(' · ')}（先抢先得）`;
   }
 
   function harnessBridgeClientKind(client) {
@@ -4672,49 +5012,52 @@
     if (!seatBadges.length) seatBadges.push('<span class="badge">未指派</span>');
 
     const badges = [];
-    if (item.client_detected) badges.push('<span class="badge badge--ok">客户端已检测</span>');
-    else badges.push('<span class="badge">未检测到客户端</span>');
+    const okParts = [];
+    if (item.client_detected) okParts.push('客户端已检测');
+    else badges.push('<span class="badge">未检测到</span>');
     if (item.config_invalid !== null && item.config_invalid !== undefined && String(item.config_invalid).trim() !== '') {
-      badges.push(`<span class="badge badge--danger" title="${esc(String(item.config_invalid))}">配置文件损坏</span>`);
+      badges.push(`<span class="badge badge--danger" title="${esc(String(item.config_invalid))}">配置损坏</span>`);
     }
     const mcp = item.mcp && typeof item.mcp === 'object' ? item.mcp : null;
-    if (mcp && mcp.configured) badges.push('<span class="badge badge--ok">MCP 已接入</span>');
+    if (mcp && mcp.configured) okParts.push('MCP 已接入');
     if (mcp && mcp.url_mismatch) {
       const configuredUrl = mcp.configured_url === null || mcp.configured_url === undefined ? '' : String(mcp.configured_url);
       badges.push(`<span class="badge badge--warn" title="${esc(`已配置：${configuredUrl}`)}">端口不匹配</span>`);
     }
     const installedSkills = Array.isArray(item.skills) ? item.skills.filter((skill) => skill && skill.installed) : [];
     if (installedSkills.length) {
-      const installedNames = installedSkills.map((skill) => String(skill.skill || '')).filter(Boolean).join('、');
-      badges.push(`<span class="badge badge--ok" title="${esc(installedNames)}">Skill 已安装</span>`);
-    }
-    if (id === 'dsh_desktop' && item.bridge && item.bridge.released) {
-      badges.push('<span class="badge badge--ok">Bridge 已释放</span>');
+      okParts.push(`Skill(${installedSkills.map((skill) => String(skill.skill || '')).filter(Boolean).join('/')})`);
     }
     if (id === 'dsh_desktop' && item.bridge && typeof item.bridge === 'object') {
-      if (item.bridge.plugin_installed) badges.push('<span class="badge badge--ok">插件已安装</span>');
+      if (item.bridge.released) okParts.push('Bridge 已释放');
+      if (item.bridge.plugin_installed) okParts.push('插件已安装');
       else badges.push('<span class="badge">插件未安装</span>');
       if (item.bridge.plugin_installed && !item.bridge.plugin_enabled) {
         badges.push('<span class="badge badge--warn">插件未启用</span>');
       }
-      if (item.bridge.is_dev_link) badges.push('<span class="badge badge--warn">开发态已保护</span>');
+      if (item.bridge.is_dev_link) badges.push('<span class="badge badge--warn" title="开发态已保护">开发态</span>');
+      if (okParts.length) badges.unshift(`<span class="badge badge--ok" title="${esc(okParts.join(' · '))}">已装配</span>`);
       badges.push(harnessBridgeBadgeHtml('dsh_bridge'));
-    }
-    if (id === 'pi_agent' && item.extension && typeof item.extension === 'object') {
-      if (item.extension.released) badges.push('<span class="badge badge--ok">扩展已释放</span>');
+    } else if (id === 'pi_agent' && item.extension && typeof item.extension === 'object') {
+      if (item.extension.released) okParts.push('扩展已释放');
       else if (item.extension.installed) badges.push('<span class="badge badge--warn">扩展需更新</span>');
       else badges.push('<span class="badge">扩展未释放</span>');
+      if (okParts.length) badges.unshift(`<span class="badge badge--ok" title="${esc(okParts.join(' · '))}">已装配</span>`);
       badges.push(harnessBridgeBadgeHtml('pi_bridge'));
-    }
-    if ((id === 'codex_cli' || id === 'claude_code') && item.worker && typeof item.worker === 'object') {
+    } else if ((id === 'codex_cli' || id === 'claude_code') && item.worker && typeof item.worker === 'object') {
       const bridgeName = id === 'codex_cli' ? 'codex-hub-bridge' : 'claude-hub-bridge';
-      if (item.worker.released) badges.push(`<span class="badge badge--ok">${bridgeName} 已释放</span>`);
-      else if (item.worker.installed) badges.push(`<span class="badge badge--warn">${bridgeName} 需更新</span>`);
-      else badges.push(`<span class="badge">${bridgeName} 未释放</span>`);
+      if (item.worker.released) okParts.push(`${bridgeName} 已释放`);
+      else if (item.worker.installed) badges.push('<span class="badge badge--warn">桥接需更新</span>');
+      else badges.push('<span class="badge">桥接未释放</span>');
+      if (okParts.length) badges.unshift(`<span class="badge badge--ok" title="${esc(okParts.join(' · '))}">已装配</span>`);
       badges.push(harnessBridgeBadgeHtml(id === 'codex_cli' ? 'codex_bridge' : 'claude_bridge'));
+    } else {
+      if (okParts.length) badges.unshift(`<span class="badge badge--ok" title="${esc(okParts.join(' · '))}">已装配</span>`);
     }
-    if (HARNESS_RUNNER_IDS.includes(id)) badges.push(harnessRunnerStatusBadgeHtml(id));
-    if (id === 'antigravity') badges.push('<span class="badge badge--warn">仅 MCP · 不自动抢单</span>');
+    if (HARNESS_RUNNER_IDS.includes(id) && state.techLeads.includes(id)) {
+      badges.push(harnessRunnerStatusBadgeHtml(id));
+    }
+    if (id === 'antigravity') badges.push('<span class="badge" title="仅 MCP · 不自动抢单">仅 MCP</span>');
 
     let detailHtml;
     if (id === 'dsh_desktop') detailHtml = harnessDshDetailHtml(item, seats);
@@ -4916,9 +5259,9 @@
 
     const seatState = harnessSeatsState();
     const dirty = harnessDraftDirty(seatState) || harnessRunnerDirty();
-    const readOnlyCallout = canWrite ? '' : `<div class="warn-callout harness-readonly">
-      <strong>请在桌面端主窗口内嵌模式下执行一键写入</strong>
-      <span>当前为只读模式：可查看探测状态、托管状态与日志、预览改动并复制配置；一键写入、席位保存、托管参数修改与暂停/重启按钮均已禁用</span>
+    const readOnlyCallout = canWrite ? '' : `<div class="warn-callout harness-readonly harness-readonly--compact">
+      <strong>只读模式</strong>
+      <span>当前在浏览器中打开，写入/保存/托管启停已禁用；请在桌面端主窗口操作。</span>
     </div>`;
     const cliMissing = status.cli_exists === false
       ? '<div class="warn-callout harness-head-alert harness-cli-missing">未找到 agent-hub.exe，写入的 MCP 配置可能无法启动</div>'
@@ -4942,20 +5285,19 @@
         <section class="harness-seats harness-orchestration" aria-label="席位编排">
           <div class="harness-orchestration-main">
             <div class="harness-seat harness-seat--architect">
-              <label class="harness-seat-label" for="harness-seat-architect">审阅席（单选）</label>
+              <label class="harness-seat-label" for="harness-seat-architect">审阅席</label>
               <select class="select harness-seat-select" id="harness-seat-architect" data-harness-seat="architect">${harnessSeatOptionsHtml(seatState.architect)}</select>
             </div>
             <div class="harness-seat harness-seat--pool">
-              <span class="harness-seat-label" id="harness-pool-label">交付席执行池（自动交付 + 手动 MCP，至少 1 个）</span>
+              <span class="harness-seat-label" id="harness-pool-label">交付席执行池</span>
               ${harnessPoolChipsHtml(seatState)}
             </div>
             <div class="harness-save">
               <button type="button" class="btn btn--primary harness-save-btn" data-harness-save${saveDisabled}>保存席位指派</button>
-              ${readOnlyNote}
-              <span class="harness-save-state" data-harness-save-state>${dirty ? '有未保存改动' : '已与保存的编排一致'}</span>
+              <span class="harness-save-state" data-harness-save-state>${canWrite ? (dirty ? '有未保存改动' : '已同步') : '只读模式'}</span>
             </div>
           </div>
-          <p class="harness-strategy" data-harness-strategy>并发策略：${esc(harnessPoolStrategyText(seatState))}</p>
+          <p class="harness-strategy" data-harness-strategy title="工作包由首个认领的交付席独占（claimed_harness）">${esc(harnessPoolStrategyText(seatState))}</p>
         </section>
         <div class="harness-list">${rowsHtml}</div>
         <datalist id="harness-effort-list">${HARNESS_EFFORT_OPTIONS.map((option) => `<option value="${esc(option)}"></option>`).join('')}</datalist>
@@ -5029,7 +5371,7 @@
     const node = dialog.querySelector('[data-harness-save-state]');
     if (!node) return;
     const dirty = harnessDraftDirty(harnessSeatsState()) || harnessRunnerDirty();
-    node.textContent = dirty ? '有未保存改动' : '已与保存的编排一致';
+    node.textContent = harnessCanWrite() ? (dirty ? '有未保存改动' : '已同步') : '只读模式';
   }
 
   async function refreshHarnessRunners() {
@@ -5579,6 +5921,31 @@
       case 'open-package': {
         const id = Number(trigger.dataset.packageId);
         if (Number.isFinite(id)) openPackage(id);
+        break;
+      }
+      case 'open-initiative-detail': {
+        const id = Number(trigger.dataset.initiativeId);
+        if (Number.isFinite(id)) openInitiativeDetail(id);
+        break;
+      }
+      case 'copy-text': {
+        const text = trigger.dataset.copy || '';
+        if (text) {
+          copyText(text).then((ok) => toast(ok ? '已复制到剪贴板。' : '复制失败，请手动复制。', ok ? 'success' : 'error'));
+        }
+        break;
+      }
+      case 'toggle-blueprint-raw':
+        state.blueprintRawMode = !state.blueprintRawMode;
+        renderDrawer();
+        break;
+      case 'copy-blueprint': {
+        const id = Number(trigger.dataset.initiativeId);
+        const init = findInitiative(id);
+        const md = init && init.blueprint_markdown ? init.blueprint_markdown : '';
+        if (md) {
+          copyText(md).then((ok) => toast(ok ? '已复制蓝图 Markdown 原文。' : '复制失败，请手动复制。', ok ? 'success' : 'error'));
+        }
         break;
       }
       case 'pause-package': {

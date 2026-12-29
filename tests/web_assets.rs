@@ -1607,12 +1607,10 @@ fn v050_harness_dialog_follows_approved_prototype_and_multi_delivery_pool() {
         "data-harness-pool=\"${esc(id)}\"",
         "type=\"checkbox\"",
         "harness-pool-tag",
-        "'自动抢单'",
-        "'MCP'",
+        "自动抢单",
+        "MCP",
         "harness-strategy",
         "data-harness-strategy",
-        "并发执行池（${runners.length} 个 Runner 可同时抢单）",
-        "单交付席串行",
         "claimed_harness",
         "交付席执行池至少保留 1 个执行端。",
         "data-harness-save-state",
@@ -2221,5 +2219,92 @@ fn v060_docs_cover_hosted_runner_codex_claude_four_end_and_macos() {
             && !MACOS_DOC.contains("/Users/")
             && !MACOS_DOC.contains("/home/"),
         "docs/MACOS-PACKAGING.md must not leak machine-local user paths"
+    );
+}
+
+#[test]
+fn ui_ux_audit_fixes_blueprint_markdown_timeline_initiative_detail_and_controls() {
+    // 1. 蓝图按需拉取 GET /api/initiatives/:id，避免列表裁剪 blueprint_markdown 导致永远为空。
+    for needle in [
+        "async function ensureInitiativeDetail(",
+        "api(`/api/initiatives/${encodeURIComponent(String(id))}`)",
+        "state.initiativeDetails[id]",
+        "toggle-blueprint-raw",
+        "copy-blueprint",
+    ] {
+        assert!(
+            APP_JS.contains(needle),
+            "app.js missing blueprint detail fetch contract: {needle}"
+        );
+    }
+
+    // 2. 零依赖安全 Markdown 渲染器应用于工作包概况、蓝图与接力单。
+    for needle in [
+        "function renderInlineMarkdown(",
+        "function renderMarkdown(",
+        "renderMarkdown(pkg.description)",
+        "renderMarkdown(initiative.blueprint_markdown)",
+        "class=\"md-prose\"",
+    ] {
+        assert!(
+            APP_JS.contains(needle),
+            "app.js missing Markdown renderer contract: {needle}"
+        );
+    }
+
+    // 3. 空列默认不自动压缩成竖排窄条（仅手动开关生效）。
+    assert!(
+        APP_JS.contains("autoCollapseEmpty: false,"),
+        "app.js must default autoCollapseEmpty to false so empty board columns stay readable"
+    );
+    assert!(
+        APP_JS.contains("state.autoCollapseEmpty = stored === '1';"),
+        "initAutoCollapseEmpty must only collapse empty columns when explicitly enabled"
+    );
+
+    // 4. 新增需求单详情抽屉，完整展示需求说明/蓝图、完整项目路径与关联工作包。
+    for needle in [
+        "function openInitiativeDetail(",
+        "function renderInitiativeDrawer(",
+        "open-initiative-detail",
+        "项目仓库地址 repo_path",
+        "init-meta-grid",
+        "init-wp-row",
+    ] {
+        assert!(
+            APP_JS.contains(needle),
+            "app.js missing initiative detail drawer contract: {needle}"
+        );
+    }
+
+    // 5. 高密度紧凑时间轴（横排 KV 徽标流）与统一 32px/30px/28px 图标控件规范。
+    for needle in [
+        "timeline-item--compact",
+        "tl-kv-strip",
+        "tl-kv",
+        "topbar-sep",
+        "topbar-ctrl",
+        "topbar-icon",
+        "md-prose",
+        "init-meta-grid",
+    ] {
+        assert!(
+            STYLES_CSS.contains(needle),
+            "styles.css missing UI/UX audit style rule: {needle}"
+        );
+    }
+    assert!(
+        INDEX_HTML.contains("topbar-sep") && INDEX_HTML.contains("topbar-icon"),
+        "index.html must apply unified topbar control groups and SVG icons"
+    );
+
+    // 6. 侧边栏分组汇总统计保持单行横向排布，避免被 app.css 的 flex-direction: column 拆成三行。
+    assert!(
+        APP_JS.contains("sidebar-summary-sep"),
+        "app.js must render inline separator inside sidebar-summary-meta"
+    );
+    assert!(
+        STYLES_CSS.contains(".sidebar-summary-meta") && STYLES_CSS.contains("flex-direction: row;"),
+        "styles.css must override .sidebar-summary-meta to horizontal row layout"
     );
 }
