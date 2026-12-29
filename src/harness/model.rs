@@ -1,5 +1,6 @@
 //! Harness identifiers, seat roles and user preferences.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -40,7 +41,7 @@ impl HarnessId {
             HarnessId::Antigravity => "Antigravity",
             HarnessId::DshDesktop => "DSH Desktop",
             HarnessId::ClaudeCode => "Claude Code",
-            HarnessId::CodexCli => "Codex CLI",
+            HarnessId::CodexCli => "Codex（Desktop / CLI）",
             HarnessId::PiAgent => "Pi Agent",
         }
     }
@@ -98,6 +99,67 @@ impl SeatRole {
     }
 }
 
+/// Runtime parameters for a managed CLI runner, grouped by harness in
+/// `harness-prefs.json`. Every field is optional so older preferences files
+/// keep parsing unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RunnerConfig {
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub thinking_effort: Option<String>,
+    #[serde(default)]
+    pub permission_mode: Option<String>,
+    #[serde(default)]
+    pub paused: bool,
+}
+
+impl RunnerConfig {
+    /// Trim optional values (blank becomes unset) and reject control
+    /// characters or overlong values.
+    pub fn normalized(&self) -> Result<Self, String> {
+        Ok(Self {
+            model: normalize_runner_value("model", self.model.as_deref(), 128)?,
+            thinking_effort: normalize_runner_value(
+                "thinking_effort",
+                self.thinking_effort.as_deref(),
+                64,
+            )?,
+            permission_mode: normalize_runner_value(
+                "permission_mode",
+                self.permission_mode.as_deref(),
+                64,
+            )?,
+            paused: self.paused,
+        })
+    }
+}
+
+fn normalize_runner_value(
+    field: &str,
+    value: Option<&str>,
+    max_len: usize,
+) -> Result<Option<String>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(format!(
+            "runner_configs.{field} must not contain control characters"
+        ));
+    }
+    if trimmed.chars().count() > max_len {
+        return Err(format!(
+            "runner_configs.{field} must be at most {max_len} characters"
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
 /// Persisted seat-to-harness assignment.
 ///
 /// `tech_leads` is the ordered delivery-seat pool (at least one harness,
@@ -114,6 +176,14 @@ pub struct SeatPrefs {
     pub tech_leads: Vec<HarnessId>,
     pub dsh_home: Option<PathBuf>,
     pub pi_agent_dir: Option<PathBuf>,
+    /// Explicit Codex home override (`CODEX_HOME` and `<home>/.codex` are
+    /// resolved by [`crate::harness::env::HarnessEnv`]).
+    pub codex_home: Option<PathBuf>,
+    /// Explicit Claude config directory override (`CLAUDE_CONFIG_DIR` and
+    /// `<home>/.claude` are resolved by [`crate::harness::env::HarnessEnv`]).
+    pub claude_config_dir: Option<PathBuf>,
+    /// Per-harness managed-runner parameters.
+    pub runner_configs: BTreeMap<HarnessId, RunnerConfig>,
 }
 
 impl Default for SeatPrefs {
@@ -124,6 +194,9 @@ impl Default for SeatPrefs {
             tech_leads: vec![HarnessId::DshDesktop],
             dsh_home: None,
             pi_agent_dir: None,
+            codex_home: None,
+            claude_config_dir: None,
+            runner_configs: BTreeMap::new(),
         }
     }
 }
@@ -152,7 +225,25 @@ impl SeatPrefs {
             tech_leads: normalized,
             dsh_home,
             pi_agent_dir,
+            codex_home: None,
+            claude_config_dir: None,
+            runner_configs: BTreeMap::new(),
         })
+    }
+
+    /// Trim and validate every per-harness runner configuration, naming the
+    /// offending harness in validation errors.
+    pub fn normalize_runner_configs(
+        configs: BTreeMap<HarnessId, RunnerConfig>,
+    ) -> Result<BTreeMap<HarnessId, RunnerConfig>, String> {
+        let mut normalized = BTreeMap::new();
+        for (id, config) in configs {
+            let config = config
+                .normalized()
+                .map_err(|error| format!("{}: {error}", id.as_str()))?;
+            normalized.insert(id, config);
+        }
+        Ok(normalized)
     }
 
     /// Drop duplicate harness ids while preserving their first-seen order.
@@ -192,8 +283,12 @@ impl Serialize for SeatPrefs {
         use serde::ser::SerializeStruct;
         let tech_leads = self.effective_tech_leads();
         let tech_lead = self.effective_tech_lead();
-        let field_count =
-            3 + usize::from(self.dsh_home.is_some()) + usize::from(self.pi_agent_dir.is_some());
+        let field_count = 3
+            + usize::from(self.dsh_home.is_some())
+            + usize::from(self.pi_agent_dir.is_some())
+            + usize::from(self.codex_home.is_some())
+            + usize::from(self.claude_config_dir.is_some())
+            + usize::from(!self.runner_configs.is_empty());
         let mut state = serializer.serialize_struct("SeatPrefs", field_count)?;
         state.serialize_field("architect", &self.architect)?;
         state.serialize_field("tech_lead", &tech_lead)?;
@@ -203,6 +298,15 @@ impl Serialize for SeatPrefs {
         }
         if let Some(pi_agent_dir) = &self.pi_agent_dir {
             state.serialize_field("pi_agent_dir", pi_agent_dir)?;
+        }
+        if let Some(codex_home) = &self.codex_home {
+            state.serialize_field("codex_home", codex_home)?;
+        }
+        if let Some(claude_config_dir) = &self.claude_config_dir {
+            state.serialize_field("claude_config_dir", claude_config_dir)?;
+        }
+        if !self.runner_configs.is_empty() {
+            state.serialize_field("runner_configs", &self.runner_configs)?;
         }
         state.end()
     }
@@ -220,6 +324,12 @@ struct SeatPrefsWire {
     dsh_home: Option<PathBuf>,
     #[serde(default)]
     pi_agent_dir: Option<PathBuf>,
+    #[serde(default)]
+    codex_home: Option<PathBuf>,
+    #[serde(default)]
+    claude_config_dir: Option<PathBuf>,
+    #[serde(default)]
+    runner_configs: Option<BTreeMap<HarnessId, RunnerConfig>>,
 }
 
 impl<'de> Deserialize<'de> for SeatPrefs {
@@ -252,6 +362,9 @@ impl<'de> Deserialize<'de> for SeatPrefs {
             tech_leads,
             dsh_home: wire.dsh_home,
             pi_agent_dir: wire.pi_agent_dir,
+            codex_home: wire.codex_home,
+            claude_config_dir: wire.claude_config_dir,
+            runner_configs: wire.runner_configs.unwrap_or_default(),
         })
     }
 }

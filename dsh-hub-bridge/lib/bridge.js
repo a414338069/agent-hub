@@ -118,6 +118,10 @@ export class HubBridge {
     this._sseGeneration = 0
     this._sseAbort = null
     this.sessionActivity = new Map()
+    this.usageStepThrottleMs = Number.isFinite(config.usageStepThrottleMs)
+      ? Math.max(0, config.usageStepThrottleMs)
+      : 30_000
+    this.usageStepLastReportedAt = new Map()
     this._disposeActivity = null
     this._disposeTurnEnd = null
 
@@ -191,6 +195,7 @@ export class HubBridge {
     }
     this._disposeTurnEnd = null
     this.sessionActivity.clear()
+    this.usageStepLastReportedAt.clear()
     this.watchdog.stop()
     this._stopPromise = (async () => {
       await Promise.allSettled([...this.queues.values(), ...this._runs])
@@ -776,6 +781,7 @@ export class HubBridge {
     this.rotation.promptedSessions?.delete?.(sessionId)
     this.rotation.archivedSessions?.delete?.(sessionId)
     this.usage.forget(sessionId)
+    this.usageStepLastReportedAt.delete(sessionId)
     this.sessionActivity.delete(sessionId)
     this.sessions.forget(sessionId)
   }
@@ -888,11 +894,17 @@ export class HubBridge {
   }
 
   async #onSessionEventForUsage(session, event) {
-    if (!event || event.type !== 'turn/end') return
+    if (!event || (event.type !== 'turn/end' && event.type !== 'step/end')) return
     const sessionId = session?.id ?? event.sessionId
     if (!sessionId) return
     const workPackageId = this.sessionBindings.get(sessionId)
     if (workPackageId === undefined) return
+    const now = Date.now()
+    if (event.type === 'step/end') {
+      const last = this.usageStepLastReportedAt.get(sessionId) ?? 0
+      if (now - last < this.usageStepThrottleMs) return
+    }
+    this.usageStepLastReportedAt.set(sessionId, now)
     try {
       await this.#runExclusive(workPackageId, async () => {
         if (this.signal.aborted) return
@@ -909,12 +921,12 @@ export class HubBridge {
           sessionId,
           session,
           agent: this.sessions.getAgent(sessionId),
-          boundary: 'turn/end',
+          boundary: event.type,
           signal: this.signal,
         })
       })
     } catch (error) {
-      this.#logWarning(`usage report at turn/end failed for session ${sessionId}`, error)
+      this.#logWarning(`usage report at ${event.type} failed for session ${sessionId}`, error)
     }
   }
 

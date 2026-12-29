@@ -549,6 +549,8 @@ async fn status_reports_sse_subscribers_by_client_and_releases_slots_on_disconne
     let kinds = [
         "dsh_bridge",
         "pi_bridge",
+        "codex_bridge",
+        "claude_bridge",
         "dashboard",
         "panel",
         "wait",
@@ -564,8 +566,8 @@ async fn status_reports_sse_subscribers_by_client_and_releases_slots_on_disconne
         .expect("sse_subscribers_by_client object");
     assert_eq!(
         empty.len(),
-        7,
-        "all seven client kinds must always be present"
+        9,
+        "all nine client kinds must always be present"
     );
     for kind in kinds {
         assert_eq!(empty.get(kind), Some(&json!(0)), "{kind} must start at 0");
@@ -574,6 +576,8 @@ async fn status_reports_sse_subscribers_by_client_and_releases_slots_on_disconne
     // Known kinds, mixed-case spelling, an unknown value and a missing value.
     let bridge = open_sse(http, "/api/events?client=dsh_bridge", None).await;
     let pi_bridge = open_sse(http, "/api/events?client=pi_bridge", None).await;
+    let codex_bridge = open_sse(http, "/api/events?client=codex_bridge", None).await;
+    let claude_bridge = open_sse(http, "/api/events?client=claude_bridge", None).await;
     let dashboard = open_sse(http, "/api/events?client=Dashboard", None).await;
     let panel = open_sse(http, "/api/events?client=panel", None).await;
     let wait = open_sse(http, "/api/events?client=wait", None).await;
@@ -584,17 +588,25 @@ async fn status_reports_sse_subscribers_by_client_and_releases_slots_on_disconne
     let (status, connected) = http.get("/api/status").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        connected["sse_subscribers"], 8,
+        connected["sse_subscribers"], 10,
         "total must stay compatible"
     );
     let by_client = connected["sse_subscribers_by_client"]
         .as_object()
         .expect("by-client counts while connected");
-    assert_eq!(by_client.len(), 7);
+    assert_eq!(by_client.len(), 9);
     assert_eq!(by_client["dsh_bridge"], 1);
     assert_eq!(
         by_client["pi_bridge"], 1,
         "pi_bridge is its own SSE client kind"
+    );
+    assert_eq!(
+        by_client["codex_bridge"], 1,
+        "codex_bridge is its own SSE client kind"
+    );
+    assert_eq!(
+        by_client["claude_bridge"], 1,
+        "claude_bridge is its own SSE client kind"
     );
     assert_eq!(
         by_client["dashboard"], 1,
@@ -612,7 +624,7 @@ async fn status_reports_sse_subscribers_by_client_and_releases_slots_on_disconne
             .values()
             .map(|count| count.as_u64().unwrap())
             .sum::<u64>(),
-        8
+        10
     );
     assert_eq!(
         connected["sse_subscribers"].as_u64(),
@@ -622,7 +634,7 @@ async fn status_reports_sse_subscribers_by_client_and_releases_slots_on_disconne
                 .map(|count| count.as_u64().unwrap())
                 .sum::<u64>()
         ),
-        "sse_subscribers must equal the sum of the seven client kinds: {connected}"
+        "sse_subscribers must equal the sum of the nine client kinds: {connected}"
     );
 
     drop(bridge);
@@ -632,9 +644,11 @@ async fn status_reports_sse_subscribers_by_client_and_releases_slots_on_disconne
     loop {
         let (status, partial) = http.get("/api/status").await;
         assert_eq!(status, StatusCode::OK);
-        if partial["sse_subscribers"] == 5
+        if partial["sse_subscribers"] == 7
             && partial["sse_subscribers_by_client"]["dsh_bridge"] == 0
             && partial["sse_subscribers_by_client"]["pi_bridge"] == 0
+            && partial["sse_subscribers_by_client"]["codex_bridge"] == 1
+            && partial["sse_subscribers_by_client"]["claude_bridge"] == 1
             && partial["sse_subscribers_by_client"]["other"] == 1
         {
             let partial_sum = partial["sse_subscribers_by_client"]
@@ -646,7 +660,7 @@ async fn status_reports_sse_subscribers_by_client_and_releases_slots_on_disconne
             assert_eq!(
                 partial["sse_subscribers"].as_u64(),
                 Some(partial_sum),
-                "sse_subscribers must equal the sum of the seven client kinds: {partial}"
+                "sse_subscribers must equal the sum of the nine client kinds: {partial}"
             );
             break;
         }
@@ -662,6 +676,8 @@ async fn status_reports_sse_subscribers_by_client_and_releases_slots_on_disconne
     drop(wait);
     drop(desktop);
     drop(missing);
+    drop(codex_bridge);
+    drop(claude_bridge);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
         let (status, after) = http.get("/api/status").await;
@@ -670,7 +686,7 @@ async fn status_reports_sse_subscribers_by_client_and_releases_slots_on_disconne
             .as_object()
             .expect("by-client counts after disconnect");
         if after["sse_subscribers"] == 0
-            && counts.len() == 7
+            && counts.len() == 9
             && counts.values().all(|count| count == 0)
         {
             let after_sum = counts
@@ -680,7 +696,7 @@ async fn status_reports_sse_subscribers_by_client_and_releases_slots_on_disconne
             assert_eq!(
                 after["sse_subscribers"].as_u64(),
                 Some(after_sum),
-                "sse_subscribers must equal the sum of the seven client kinds: {after}"
+                "sse_subscribers must equal the sum of the nine client kinds: {after}"
             );
             break;
         }

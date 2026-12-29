@@ -67,6 +67,34 @@ try {
             Source = $file.FullName
         }
     }
+    $codexBridgeRoot = Join-Path $repo 'codex-hub-bridge'
+    foreach ($relative in @('package.json', 'README.md', 'worker.mjs')) {
+        $payload += [pscustomobject]@{
+            RelativePath = Join-Path 'codex-hub-bridge' $relative
+            Source = Join-Path $codexBridgeRoot $relative
+        }
+    }
+    $codexBridgeLib = Join-Path $codexBridgeRoot 'lib'
+    foreach ($file in Get-ChildItem -LiteralPath $codexBridgeLib -File -Filter '*.js' | Sort-Object Name) {
+        $payload += [pscustomobject]@{
+            RelativePath = Join-Path 'codex-hub-bridge\lib' $file.Name
+            Source = $file.FullName
+        }
+    }
+    $claudeBridgeRoot = Join-Path $repo 'claude-hub-bridge'
+    foreach ($relative in @('package.json', 'README.md', 'worker.mjs')) {
+        $payload += [pscustomobject]@{
+            RelativePath = Join-Path 'claude-hub-bridge' $relative
+            Source = Join-Path $claudeBridgeRoot $relative
+        }
+    }
+    $claudeBridgeLib = Join-Path $claudeBridgeRoot 'lib'
+    foreach ($file in Get-ChildItem -LiteralPath $claudeBridgeLib -File -Filter '*.js' | Sort-Object Name) {
+        $payload += [pscustomobject]@{
+            RelativePath = Join-Path 'claude-hub-bridge\lib' $file.Name
+            Source = $file.FullName
+        }
+    }
 
     foreach ($entry in $payload) {
         if (-not (Test-Path -LiteralPath $entry.Source -PathType Leaf)) {
@@ -84,6 +112,14 @@ try {
         $piExcludedPath = Join-Path $resolvedOutDir "pi-hub-bridge\$excluded"
         if (Test-Path -LiteralPath $piExcludedPath) {
             throw "refusing to package into $resolvedOutDir because excluded payload exists at $piExcludedPath"
+        }
+        $codexExcludedPath = Join-Path $resolvedOutDir "codex-hub-bridge\$excluded"
+        if (Test-Path -LiteralPath $codexExcludedPath) {
+            throw "refusing to package into $resolvedOutDir because excluded payload exists at $codexExcludedPath"
+        }
+        $claudeExcludedPath = Join-Path $resolvedOutDir "claude-hub-bridge\$excluded"
+        if (Test-Path -LiteralPath $claudeExcludedPath) {
+            throw "refusing to package into $resolvedOutDir because excluded payload exists at $claudeExcludedPath"
         }
     }
     foreach ($entry in $payload) {

@@ -202,3 +202,83 @@ test('exact four-bucket usage folds chunks/messages by (turn, step), reports at 
     await ctx.dispose()
   }
 })
+
+test('step/end reports mid-turn usage respecting throttle window while turn/end reports immediately', async () => {
+  const initiative = makeInitiative({ id: 2 })
+  const pkg = makeWorkPackage({ id: 2, code: 'WP-STEP-USAGE', initiative_id: 2 })
+  const server = await startMockHub({ initiatives: [initiative], packages: [pkg] })
+  const ctx = createFakeCordis()
+  const bridge = createBridge({
+    ctx,
+    config: {
+      baseUrl: server.url,
+      usageStepThrottleMs: 10_000,
+      handoffTokenThreshold: 400_000,
+      handoffRoundThreshold: 9,
+      reconnectBaseDelayMs: 5,
+      reconnectMaxDelayMs: 20,
+      heartbeatIntervalMs: 1000,
+    },
+    runtime: { logger: silentLogger() },
+  })
+  registerHubTools({ ctx, bridge, defineTool: TEST_DEFINE_TOOL })
+  bridge.start()
+  try {
+    await waitFor(() => ctx.followups.length === 1)
+    await waitFor(() => server.sseConnections.length === 1)
+    const sessionId = ctx.followups[0].sessionId
+    const agent = ctx.liveAgent(sessionId)
+    const events = [
+      {
+        seq: 0,
+        type: 'request/header',
+        data: { header: { config: { provider: 'deepseek', model: 'deepseek-chat' } } },
+      },
+      {
+        seq: 1,
+        type: 'assistant/message',
+        data: {
+          turn: 1,
+          step: 1,
+          usage: { inputTokens: 100, outputTokens: 20, cacheReadTokens: 300, cacheWriteTokens: 0 },
+          message: { source: { provider: 'deepseek', model: 'deepseek-chat' } },
+        },
+      },
+    ]
+    installEvents(agent, events)
+
+    // First step/end reports immediately.
+    await ctx.emit('session/event', agent.session, { type: 'step/end', turn: 1, step: 1 })
+    assert.equal(server.requests.filter((item) => item.path === '/api/usage/report').length, 1)
+    assert.equal([...server.usageRows.values()][0].input_tokens, 100)
+
+    // Second step/end within throttle window is skipped.
+    events.push({
+      seq: 2,
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        step: 2,
+        usage: { inputTokens: 50, outputTokens: 10, cacheReadTokens: 200, cacheWriteTokens: 0 },
+        message: { source: { provider: 'deepseek', model: 'deepseek-chat' } },
+      },
+    })
+    installEvents(agent, events)
+    await ctx.emit('session/event', agent.session, { type: 'step/end', turn: 1, step: 2 })
+    assert.equal(server.requests.filter((item) => item.path === '/api/usage/report').length, 1)
+
+    // turn/end bypasses throttle and reports latest folded totals immediately.
+    await ctx.emit('session/event', agent.session, {
+      type: 'turn/end',
+      turn: 1,
+      reason: { kind: 'completed' },
+    })
+    assert.equal(server.requests.filter((item) => item.path === '/api/usage/report').length, 2)
+    assert.equal([...server.usageRows.values()][0].input_tokens, 150)
+    assert.equal([...server.usageRows.values()][0].cache_read_tokens, 500)
+  } finally {
+    await bridge.stop()
+    await server.close()
+    await ctx.dispose()
+  }
+})

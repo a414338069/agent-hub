@@ -7,9 +7,11 @@ use serde_json::{Value, json};
 use support::*;
 use tokio::time::{Instant, sleep, timeout};
 
-const CLIENT_KINDS: [&str; 7] = [
+const CLIENT_KINDS: [&str; 9] = [
     "dsh_bridge",
     "pi_bridge",
+    "codex_bridge",
+    "claude_bridge",
     "dashboard",
     "panel",
     "wait",
@@ -176,8 +178,8 @@ fn sum_of(by_client: &Value) -> u64 {
         .unwrap_or_else(|| panic!("sse_subscribers_by_client must be an object: {by_client}"));
     assert_eq!(
         object.len(),
-        7,
-        "sse_subscribers_by_client must carry all seven kinds: {by_client}"
+        9,
+        "sse_subscribers_by_client must carry all nine kinds: {by_client}"
     );
     object
         .values()
@@ -215,7 +217,7 @@ fn assert_snapshot_invariants(frame: &RawBlock) -> Value {
     let sum = sum_of(by_client);
     assert_eq!(
         total, sum,
-        "sse_subscribers must equal the sum of the seven kinds: {data}"
+        "sse_subscribers must equal the sum of the nine kinds: {data}"
     );
     value
 }
@@ -465,12 +467,14 @@ async fn other_wait_and_dsh_bridge_streams_never_receive_subscribers_changed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn desktop_client_counts_as_desktop_and_total_equals_sum_of_seven_kinds() {
+async fn desktop_client_counts_as_desktop_and_total_equals_sum_of_nine_kinds() {
     let server = TestServer::start().await;
     let http = &server.http;
 
     let _bridge = RawSse::open(http, "/api/events?client=dsh_bridge").await;
     let _pi_bridge = RawSse::open(http, "/api/events?client=pi_bridge").await;
+    let _codex_bridge = RawSse::open(http, "/api/events?client=codex_bridge").await;
+    let _claude_bridge = RawSse::open(http, "/api/events?client=claude_bridge").await;
     let mut dashboard = RawSse::open(http, "/api/events?client=dashboard").await;
     let _panel = RawSse::open(http, "/api/events?client=panel").await;
     let _wait = RawSse::open(http, "/api/events?client=wait").await;
@@ -479,7 +483,7 @@ async fn desktop_client_counts_as_desktop_and_total_equals_sum_of_seven_kinds() 
 
     let status = wait_status(http, |status| {
         let by_client = &status["sse_subscribers_by_client"];
-        CLIENT_KINDS.iter().all(|kind| by_client[*kind] == 1) && status["sse_subscribers"] == 7
+        CLIENT_KINDS.iter().all(|kind| by_client[*kind] == 1) && status["sse_subscribers"] == 9
     })
     .await;
     assert_eq!(
@@ -490,10 +494,18 @@ async fn desktop_client_counts_as_desktop_and_total_equals_sum_of_seven_kinds() 
         status["sse_subscribers_by_client"]["pi_bridge"], 1,
         "pi_bridge must be counted separately from dsh_bridge: {status}"
     );
-    assert_eq!(status["sse_subscribers"], 7, "status: {status}");
+    assert_eq!(
+        status["sse_subscribers_by_client"]["codex_bridge"], 1,
+        "codex_bridge must be counted as its own kind: {status}"
+    );
+    assert_eq!(
+        status["sse_subscribers_by_client"]["claude_bridge"], 1,
+        "claude_bridge must be counted as its own kind: {status}"
+    );
+    assert_eq!(status["sse_subscribers"], 9, "status: {status}");
     assert_eq!(
         sum_of(&status["sse_subscribers_by_client"]),
-        7,
+        9,
         "status: {status}"
     );
 
@@ -504,10 +516,10 @@ async fn desktop_client_counts_as_desktop_and_total_equals_sum_of_seven_kinds() 
         status["sse_subscribers_by_client"]["desktop"] == 0
     })
     .await;
-    assert_eq!(after["sse_subscribers"], 6, "status: {after}");
+    assert_eq!(after["sse_subscribers"], 8, "status: {after}");
     assert_eq!(
         sum_of(&after["sse_subscribers_by_client"]),
-        6,
+        8,
         "status: {after}"
     );
 }

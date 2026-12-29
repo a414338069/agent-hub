@@ -62,35 +62,35 @@ fn bridge_runtime_manifest_matches_actual_files_and_embeds_usage_js() {
 }
 
 #[test]
-fn release_version_is_unified_at_050() {
+fn release_version_is_unified_at_060() {
     let cargo = read_relative("Cargo.toml");
     assert!(
         cargo
             .lines()
-            .any(|line| line.trim() == "version = \"0.5.0\"")
+            .any(|line| line.trim() == "version = \"0.6.0\"")
     );
     assert!(
         !cargo
             .lines()
-            .any(|line| line.trim() == "version = \"0.4.0\"")
+            .any(|line| line.trim() == "version = \"0.5.0\"")
     );
 
     let lock = read_relative("Cargo.lock");
     let lock = lock.replace("\r\n", "\n");
     assert!(
-        lock.contains("name = \"agent-hub\"\nversion = \"0.5.0\""),
-        "Cargo.lock root package version must be 0.5.0"
+        lock.contains("name = \"agent-hub\"\nversion = \"0.6.0\""),
+        "Cargo.lock root package version must be 0.6.0"
     );
 
     let package: serde_json::Value =
         serde_json::from_str(&read_relative("dsh-hub-bridge/package.json"))
             .expect("package.json must be valid JSON");
-    assert_eq!(package["version"], "0.5.0");
+    assert_eq!(package["version"], "0.6.0");
     assert_eq!(package["engines"]["dsh"], "^0.4.0-alpha.1");
 
     let installer = read_relative("scripts/agent-hub.iss");
-    assert!(installer.contains("#define MyAppVersion \"0.5.0\""));
-    assert!(!installer.contains("\"0.4.0\""));
+    assert!(installer.contains("#define MyAppVersion \"0.6.0\""));
+    assert!(!installer.contains("\"0.5.0\""));
 }
 
 #[test]

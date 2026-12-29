@@ -635,7 +635,7 @@ fn parse_step(value: &Value) -> ParsedStep {
         .and_then(Value::as_array);
     if let Some(raw_calls) = raw_calls {
         for call in raw_calls {
-            let name = call
+            let raw_name = call
                 .get("name")
                 .and_then(Value::as_str)
                 .or_else(|| call.get("tool_name").and_then(Value::as_str))
@@ -644,19 +644,20 @@ fn parse_step(value: &Value) -> ParsedStep {
                         .and_then(Value::as_str)
                 })
                 .unwrap_or("");
-            if name.is_empty() {
+            if raw_name.is_empty() {
                 continue;
             }
-            let args = call
+            let raw_args = call
                 .get("args")
                 .or_else(|| call.get("arguments"))
                 .or_else(|| call.get("input"))
                 .map(parse_args)
                 .unwrap_or(Value::Null);
-            tool_calls.push(ParsedToolCall {
-                name: name.to_owned(),
-                args,
-            });
+            let (name, args) = unwrap_lazy_mcp_call(raw_name, raw_args);
+            if name.is_empty() {
+                continue;
+            }
+            tool_calls.push(ParsedToolCall { name, args });
         }
     }
     ParsedStep {
@@ -664,6 +665,45 @@ fn parse_step(value: &Value) -> ParsedStep {
         usage,
         tool_calls,
     }
+}
+
+fn unwrap_json_string(value: &Value) -> Option<String> {
+    let text = value.as_str()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if let Ok(inner) = serde_json::from_str::<String>(text) {
+        let trimmed = inner.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    Some(text.to_owned())
+}
+
+/// Unwrap Antigravity's lazy-loaded MCP wrapper (`call_mcp_tool`) whose
+/// `ToolName` may be double-JSON-encoded (`"\"hub_lock_blueprint\""`) and whose
+/// `Arguments` may be a JSON string.
+fn unwrap_lazy_mcp_call(name: &str, args: Value) -> (String, Value) {
+    if name == "call_mcp_tool" || name.ends_with("_call_mcp_tool") {
+        if let Value::Object(ref object) = args {
+            let inner_name = object
+                .get("ToolName")
+                .or_else(|| object.get("tool_name"))
+                .or_else(|| object.get("toolName"))
+                .and_then(unwrap_json_string);
+            if let Some(inner_name) = inner_name {
+                let inner_args = object
+                    .get("Arguments")
+                    .or_else(|| object.get("arguments"))
+                    .or_else(|| object.get("args"))
+                    .map(parse_args)
+                    .unwrap_or(Value::Null);
+                return (inner_name, inner_args);
+            }
+        }
+    }
+    (name.to_owned(), args)
 }
 
 fn parse_args(value: &Value) -> Value {
@@ -741,9 +781,11 @@ fn json_i64(value: &Value) -> Option<i64> {
     if let Some(number) = value.as_i64() {
         return Some(number);
     }
-    value
-        .as_str()
-        .and_then(|text| text.trim().parse::<i64>().ok())
+    let text = value.as_str()?.trim();
+    if let Ok(number) = text.parse::<i64>() {
+        return Some(number);
+    }
+    text.trim_matches('"').trim().parse::<i64>().ok()
 }
 
 /// True when the tool name contains a `hub_` segment at a boundary. Handles
@@ -1387,5 +1429,93 @@ mod tests {
         assert!(!is_hub_tool("github_search"));
         assert!(!is_hub_tool("generate_image"));
         assert_eq!(attributed_tool("github_search"), None);
+    }
+
+    #[test]
+    fn sync_architect_usage_unwraps_antigravity_lazy_call_mcp_tool() {
+        let (dir, mut hub, initiative, package) = fixture();
+        let brain_root = dir.path().join("brain");
+        let lock_args = json!({ "id": initiative.id }).to_string();
+        let review_args = json!({
+            "work_package_id": package.id,
+            "decision": "approve",
+        })
+        .to_string();
+
+        write_transcript(
+            &brain_root,
+            "conv-lazy-mcp",
+            &[
+                json!({
+                    "step_index": 0,
+                    "type": "PLANNER_RESPONSE",
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 120,
+                    "cache_read_tokens": 480,
+                    "output_tokens": 30,
+                    "tool_calls": [{
+                        "name": "call_mcp_tool",
+                        "args": {
+                            "ServerName": "\"agent-hub\"",
+                            "ToolName": "\"hub_lock_blueprint\"",
+                            "Arguments": lock_args,
+                        },
+                    }],
+                }),
+                json!({
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 200,
+                    "cache_read_tokens": 800,
+                    "output_tokens": 40,
+                    "tool_calls": [{
+                        "name": "call_mcp_tool",
+                        "args": {
+                            "ServerName": "\"agent-hub\"",
+                            "ToolName": "\"hub_review_work_package\"",
+                            "Arguments": review_args,
+                        },
+                    }],
+                }),
+                json!({
+                    "step_index": 2,
+                    "type": "PLANNER_RESPONSE",
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 50,
+                    "output_tokens": 10,
+                    "tool_calls": [{
+                        "name": "call_mcp_tool",
+                        "args": {
+                            "ServerName": "\"other-mcp\"",
+                            "ToolName": "\"search_docs\"",
+                            "Arguments": "{\"q\":\"x\"}",
+                        },
+                    }],
+                }),
+            ],
+        );
+
+        let result = hub
+            .sync_architect_usage_at(initiative.id, None, &brain_root)
+            .expect("sync lazy mcp transcript");
+        assert!(result.collected);
+        assert_eq!(result.matched_conversations, vec!["conv-lazy-mcp".to_owned()]);
+        assert_eq!(result.total.input_tokens, 370);
+        assert_eq!(result.total.output_tokens, 80);
+        assert_eq!(result.total.cache_read_tokens, 1280);
+        assert_eq!(result.total.turns_count, 3);
+        assert_eq!(result.total.context_peak_tokens, 1000);
+
+        let usage = hub.initiative_usage(initiative.id).expect("usage");
+        let wp = &usage.by_work_package[0];
+        assert_eq!(wp.architect.input_tokens, 200);
+        assert_eq!(wp.architect.output_tokens, 40);
+        assert_eq!(wp.architect.cache_read_tokens, 800);
+        assert_eq!(wp.architect.turns_count, 1);
+        assert_eq!(usage.initiative_overhead.input_tokens, 170);
+        assert_eq!(usage.initiative_overhead.output_tokens, 40);
+        assert_eq!(usage.initiative_overhead.cache_read_tokens, 480);
+        assert_eq!(usage.initiative_overhead.turns_count, 2);
     }
 }

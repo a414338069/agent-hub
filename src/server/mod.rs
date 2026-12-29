@@ -10,6 +10,7 @@ mod handlers;
 mod harness;
 mod input;
 mod operations;
+mod runners;
 mod state;
 mod web;
 
@@ -150,9 +151,16 @@ pub fn router(state: AppState) -> Router {
         .route("/api/status", get(handlers::status))
         .route("/api/harness/status", get(harness::status))
         .route("/api/harness/preview", post(harness::preview))
-        .route("/api/harness/seats", put(harness::save_seats))
+        .route(
+            "/api/harness/seats",
+            get(harness::get_seats).put(harness::save_seats),
+        )
         .route("/api/harness/apply", post(harness::apply))
         .route("/api/harness/uninstall", post(harness::uninstall))
+        .route("/api/runners/status", get(runners::status))
+        .route("/api/runners/{id}/logs", get(runners::logs))
+        .route("/api/runners/{id}/restart", post(runners::restart))
+        .route("/api/runners/{id}/toggle", post(runners::toggle))
         .route("/api/events", get(events::events))
         .layer(CompressionLayer::new().gzip(true).br(true));
 

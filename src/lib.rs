@@ -18,6 +18,7 @@ mod hub;
 pub mod mcp;
 pub mod model;
 pub mod notifier;
+pub mod runner;
 pub mod server;
 
 pub use config::HubConfig;

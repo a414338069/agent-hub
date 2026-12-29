@@ -60,6 +60,24 @@ try {
         'pi-hub-bridge\lib\rpc-client.js'
         'pi-hub-bridge\lib\sse.js'
         'pi-hub-bridge\lib\usage.js'
+        'codex-hub-bridge\package.json'
+        'codex-hub-bridge\README.md'
+        'codex-hub-bridge\worker.mjs'
+        'codex-hub-bridge\lib\codex-runner.js'
+        'codex-hub-bridge\lib\config.js'
+        'codex-hub-bridge\lib\http.js'
+        'codex-hub-bridge\lib\messages.js'
+        'codex-hub-bridge\lib\sse.js'
+        'codex-hub-bridge\lib\usage.js'
+        'claude-hub-bridge\package.json'
+        'claude-hub-bridge\README.md'
+        'claude-hub-bridge\worker.mjs'
+        'claude-hub-bridge\lib\claude-runner.js'
+        'claude-hub-bridge\lib\config.js'
+        'claude-hub-bridge\lib\http.js'
+        'claude-hub-bridge\lib\messages.js'
+        'claude-hub-bridge\lib\sse.js'
+        'claude-hub-bridge\lib\usage.js'
     )
     foreach ($relative in $requiredPayload) {
         $required = Join-Path $resolvedStage $relative
@@ -75,6 +93,14 @@ try {
         $piExcludedPath = Join-Path $resolvedStage "pi-hub-bridge\$excluded"
         if (Test-Path -LiteralPath $piExcludedPath) {
             throw "stage contains excluded Pi bridge directory: $piExcludedPath"
+        }
+        $codexExcludedPath = Join-Path $resolvedStage "codex-hub-bridge\$excluded"
+        if (Test-Path -LiteralPath $codexExcludedPath) {
+            throw "stage contains excluded Codex bridge directory: $codexExcludedPath"
+        }
+        $claudeExcludedPath = Join-Path $resolvedStage "claude-hub-bridge\$excluded"
+        if (Test-Path -LiteralPath $claudeExcludedPath) {
+            throw "stage contains excluded Claude bridge directory: $claudeExcludedPath"
         }
     }
     $issPath = Join-Path $PSScriptRoot 'agent-hub.iss'

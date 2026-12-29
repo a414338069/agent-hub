@@ -126,6 +126,11 @@ impl RunningService {
     /// with the owned `AppState` when this method returns.
     pub async fn shutdown(mut self) {
         let _ = self.cancel.send(true);
+        // Stop managed workers and wait for every process tree first: their
+        // SSE connections close here, letting the HTTP server drain promptly.
+        if let Some(state) = self._state.as_ref() {
+            state.shutdown_runners().await;
+        }
         if let Some(sender) = self.shutdown.take() {
             let _ = sender.send(());
         }
@@ -221,6 +226,11 @@ async fn start_embedded(
             config.db_path.display()
         ))
     })?;
+    // `--smoke` must never launch external workers; every other embedded
+    // desktop run enables the managed CLI runner supervisor.
+    if !config.smoke {
+        state.start_runners();
+    }
     let initial_snapshot = snapshot_from_state(&state)
         .await
         .map_err(RuntimeError::Initialize)?;
@@ -977,5 +987,79 @@ mod tests {
             "a failed bind/probe must not create or migrate a database"
         );
         server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn smoke_mode_disables_the_managed_runner_supervisor() {
+        let temp = tempfile::tempdir().unwrap();
+        let port = free_port();
+        let (_, callback) = recording_callback();
+        let db = temp.path().join("smoke.db");
+        let worktrees = temp.path().join("smoke-worktrees");
+        let config = DesktopConfig::parse_args_in_dir(
+            [
+                "--port".to_owned(),
+                port.to_string(),
+                "--db".to_owned(),
+                db.to_string_lossy().into_owned(),
+                "--worktree-root".to_owned(),
+                worktrees.to_string_lossy().into_owned(),
+                "--smoke".to_owned(),
+            ],
+            temp.path(),
+        )
+        .unwrap();
+        assert!(config.smoke);
+        config.ensure_directories().unwrap();
+        let service = start(config, callback)
+            .await
+            .expect("start embedded smoke service");
+        let token = service
+            .desktop_write_token
+            .clone()
+            .expect("embedded service exposes its desktop write token");
+        let client = http_client();
+
+        let response = client
+            .get(format!("{}/api/runners/status", service.base_url))
+            .send()
+            .await
+            .expect("GET /api/runners/status");
+        assert_eq!(response.status().as_u16(), 200);
+        let status: Value = response.json().await.expect("runners status JSON");
+        assert_eq!(status["enabled"], json!(false), "{status}");
+        let runners = status["runners"].as_array().expect("runners array");
+        assert_eq!(runners.len(), 3);
+        for runner in runners {
+            assert_eq!(runner["status"], json!("stopped"), "{runner}");
+            assert!(runner["pid"].is_null(), "{runner}");
+            assert_eq!(runner["restart_count"], json!(0), "{runner}");
+        }
+
+        // Manual writes are rejected while `--smoke` keeps the supervisor off.
+        for action in ["restart", "toggle"] {
+            let response = client
+                .post(format!("{}/api/runners/pi_agent/{action}", service.base_url))
+                .header("Origin", &service.base_url)
+                .header("X-Agent-Hub-Desktop-Token", &token)
+                .send()
+                .await
+                .expect("POST runner action");
+            assert_eq!(response.status().as_u16(), 409, "{action}");
+            let body: Value = response.json().await.expect("runner action error JSON");
+            assert_eq!(body["error"]["code"], json!("runners_disabled"));
+        }
+
+        let response = client
+            .get(format!("{}/api/runners/pi_agent/logs", service.base_url))
+            .send()
+            .await
+            .expect("GET /api/runners/pi_agent/logs");
+        assert_eq!(response.status().as_u16(), 200);
+        let logs: Value = response.json().await.expect("runner logs JSON");
+        assert_eq!(logs["count"], json!(0));
+        assert!(logs["logs"].as_array().expect("logs array").is_empty());
+
+        service.shutdown().await;
     }
 }

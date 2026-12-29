@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, broadcast, watch};
@@ -11,6 +11,7 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, broadcast, watch};
 use super::ApiError;
 use crate::config::{ConfigOverrides, RuntimeConfigPatch};
 use crate::harness::HarnessEnv;
+use crate::runner::{RunnerSettings, RunnerSupervisor, RunnerSupervisorConfig};
 use crate::{Decision, Hub, HubConfig, HubError, Notifier, TimelineEvent, git_ops::GitPhaseEngine};
 
 /// Object-safe view of the injected Git phase engine used by the HTTP layer.
@@ -110,11 +111,13 @@ pub struct EventBus {
 
 /// Client kinds that may open `GET /api/events?client=<kind>`. Missing or
 /// unknown values normalize to `Other`; the per-client status object always
-/// carries all seven keys.
+/// carries all nine keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SseClientKind {
     DshBridge,
     PiBridge,
+    CodexBridge,
+    ClaudeBridge,
     Dashboard,
     Panel,
     Wait,
@@ -123,9 +126,11 @@ pub enum SseClientKind {
 }
 
 impl SseClientKind {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::DshBridge,
         Self::PiBridge,
+        Self::CodexBridge,
+        Self::ClaudeBridge,
         Self::Dashboard,
         Self::Panel,
         Self::Wait,
@@ -137,6 +142,8 @@ impl SseClientKind {
         match self {
             Self::DshBridge => "dsh_bridge",
             Self::PiBridge => "pi_bridge",
+            Self::CodexBridge => "codex_bridge",
+            Self::ClaudeBridge => "claude_bridge",
             Self::Dashboard => "dashboard",
             Self::Panel => "panel",
             Self::Wait => "wait",
@@ -161,6 +168,8 @@ impl SseClientKind {
         match raw.trim().to_ascii_lowercase().as_str() {
             "dsh_bridge" => Self::DshBridge,
             "pi_bridge" => Self::PiBridge,
+            "codex_bridge" => Self::CodexBridge,
+            "claude_bridge" => Self::ClaudeBridge,
             "dashboard" => Self::Dashboard,
             "panel" => Self::Panel,
             "wait" => Self::Wait,
@@ -212,7 +221,7 @@ impl SseClientCounts {
             .sum()
     }
 
-    /// Recompute the seven-kind breakdown, publish it to snapshot watchers and
+    /// Recompute the nine-kind breakdown, publish it to snapshot watchers and
     /// return it. The total is derived from the same read, so
     /// `sse_subscribers` always equals the sum of `sse_subscribers_by_client`.
     fn publish_snapshot(&self) -> SubscriberSnapshot {
@@ -290,14 +299,14 @@ impl EventBus {
         )
     }
 
-    /// Number of live SSE subscribers across all seven client kinds. It always
+    /// Number of live SSE subscribers across all nine client kinds. It always
     /// equals the sum of [`Self::subscriber_count_by_client`] and the
     /// `sse_subscribers` field of [`Self::subscribe_snapshot`].
     pub fn subscriber_count(&self) -> usize {
         self.clients.total()
     }
 
-    /// Live SSE subscriber count per normalized client kind. All seven keys are
+    /// Live SSE subscriber count per normalized client kind. All nine keys are
     /// always present, including zero counters.
     pub fn subscriber_count_by_client(&self) -> SseSubscribersByClient {
         self.clients.counts_by_client()
@@ -325,6 +334,7 @@ struct StateInner {
     events: EventBus,
     git: SharedGitEngine,
     repo_locks: Mutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>,
+    runners: OnceLock<Arc<RunnerSupervisor>>,
     options: ServerOptions,
     db_path: PathBuf,
 }
@@ -373,6 +383,7 @@ impl AppState {
                 events,
                 git,
                 repo_locks: Mutex::new(HashMap::new()),
+                runners: OnceLock::new(),
                 options,
                 db_path,
             }),
@@ -583,6 +594,54 @@ impl AppState {
             explicit_dsh_home,
         )
     }
+
+    /// Enable the managed CLI runner supervisor for this state. Called by the
+    /// embedded desktop runtime (never in `--smoke` mode); idempotent.
+    pub fn start_runners(&self) -> bool {
+        self.start_runners_with(RunnerSettings::default())
+    }
+
+    /// Same as [`Self::start_runners`] with explicit timings (used by tests
+    /// to exercise the real backoff state machine quickly).
+    pub fn start_runners_with(&self, settings: RunnerSettings) -> bool {
+        if let Some(existing) = self.inner.runners.get() {
+            return existing.is_enabled();
+        }
+        let config = RunnerSupervisorConfig {
+            hub_url: self.inner.options.hub_url.clone(),
+            db_path: self.inner.db_path.clone(),
+            harness_env: self.inner.options.harness_env.clone(),
+            settings,
+        };
+        let supervisor = RunnerSupervisor::start(config);
+        let enabled = supervisor.is_enabled();
+        let _ = self.inner.runners.set(Arc::new(supervisor));
+        enabled
+    }
+
+    /// The active managed-runner supervisor, if the host enabled it.
+    pub fn runner_supervisor(&self) -> Option<Arc<RunnerSupervisor>> {
+        self.inner.runners.get().cloned()
+    }
+
+    /// Converge managed runners after seat preferences, harness apply or
+    /// harness uninstall changed on disk. No-op when runners are disabled.
+    pub async fn reconcile_runners(&self) {
+        if let Some(supervisor) = self.runner_supervisor()
+            && let Err(error) = supervisor.reconcile().await
+        {
+            eprintln!("runner supervisor reconcile failed: {error}");
+        }
+    }
+
+    /// Gracefully stop every managed worker and wait until the whole process
+    /// trees are reclaimed. Idempotent; also triggered by the supervisor's
+    /// `Drop` when the state is dropped without an explicit call.
+    pub async fn shutdown_runners(&self) {
+        if let Some(supervisor) = self.runner_supervisor() {
+            supervisor.shutdown().await;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -627,8 +686,8 @@ mod tests {
         let empty = bus.subscriber_count_by_client();
         assert_eq!(
             empty.len(),
-            7,
-            "all seven client kinds must always be present"
+            9,
+            "all nine client kinds must always be present"
         );
         for kind in SseClientKind::ALL {
             assert_eq!(empty.get(kind.as_str()), Some(&0));
@@ -649,6 +708,16 @@ mod tests {
         );
         assert_eq!(SseClientKind::PiBridge.as_str(), "pi_bridge");
         assert_eq!(
+            SseClientKind::normalize(Some(" CODEX_BRIDGE ")),
+            SseClientKind::CodexBridge
+        );
+        assert_eq!(SseClientKind::CodexBridge.as_str(), "codex_bridge");
+        assert_eq!(
+            SseClientKind::normalize(Some("claude_bridge")),
+            SseClientKind::ClaudeBridge
+        );
+        assert_eq!(SseClientKind::ClaudeBridge.as_str(), "claude_bridge");
+        assert_eq!(
             SseClientKind::normalize(Some("mystery-client")),
             SseClientKind::Other
         );
@@ -663,7 +732,14 @@ mod tests {
         assert_eq!(counts["dsh_bridge"], 1);
         assert_eq!(counts["dashboard"], 1);
         assert_eq!(counts["other"], 1);
-        for unused in ["panel", "wait", "desktop", "pi_bridge"] {
+        for unused in [
+            "panel",
+            "wait",
+            "desktop",
+            "pi_bridge",
+            "codex_bridge",
+            "claude_bridge",
+        ] {
             assert_eq!(counts[unused], 0, "{unused} must stay zero");
         }
         assert_eq!(counts.values().sum::<usize>(), 3);
@@ -680,8 +756,45 @@ mod tests {
         drop(unknown_receiver);
         assert_eq!(bus.subscriber_count(), 0);
         let after = bus.subscriber_count_by_client();
-        assert_eq!(after.len(), 7);
+        assert_eq!(after.len(), 9);
         assert!(after.values().all(|count| *count == 0), "{after:?}");
+    }
+
+    #[test]
+    fn codex_and_claude_bridge_clients_are_tracked_separately() {
+        let bus = EventBus::new(8);
+        let (codex_guard, codex_receiver) = bus.subscribe_as(SseClientKind::CodexBridge);
+        let (claude_guard, claude_receiver) = bus.subscribe_as(SseClientKind::ClaudeBridge);
+        let counts = bus.subscriber_count_by_client();
+        assert_eq!(counts.len(), 9);
+        assert_eq!(counts["codex_bridge"], 1);
+        assert_eq!(counts["claude_bridge"], 1);
+        assert_eq!(counts["dsh_bridge"], 0);
+        assert_eq!(counts["pi_bridge"], 0);
+        assert_eq!(bus.subscriber_count(), 2);
+        assert_eq!(
+            SseClientKind::normalize(Some("codex_bridge")),
+            SseClientKind::CodexBridge
+        );
+        assert_eq!(
+            SseClientKind::normalize(Some("claude_bridge")),
+            SseClientKind::ClaudeBridge
+        );
+
+        drop(codex_guard);
+        drop(codex_receiver);
+        assert_eq!(bus.subscriber_count(), 1);
+        assert_eq!(bus.subscriber_count_by_client()["codex_bridge"], 0);
+        assert_eq!(bus.subscriber_count_by_client()["claude_bridge"], 1);
+
+        drop(claude_guard);
+        drop(claude_receiver);
+        assert_eq!(bus.subscriber_count(), 0);
+        assert!(
+            bus.subscriber_count_by_client()
+                .values()
+                .all(|count| *count == 0)
+        );
     }
 
     #[test]
@@ -689,9 +802,11 @@ mod tests {
         let bus = EventBus::new(8);
         let (pi_guard, pi_receiver) = bus.subscribe_as(SseClientKind::PiBridge);
         let counts = bus.subscriber_count_by_client();
-        assert_eq!(counts.len(), 7);
+        assert_eq!(counts.len(), 9);
         assert_eq!(counts["pi_bridge"], 1);
         assert_eq!(counts["dsh_bridge"], 0);
+        assert_eq!(counts["codex_bridge"], 0);
+        assert_eq!(counts["claude_bridge"], 0);
         assert_eq!(counts["other"], 0);
         assert_eq!(bus.subscriber_count(), 1);
         assert_eq!(
@@ -712,7 +827,7 @@ mod tests {
 
         let initial = snapshots.borrow_and_update().clone();
         assert_eq!(initial.sse_subscribers, 0);
-        assert_eq!(initial.sse_subscribers_by_client.len(), 7);
+        assert_eq!(initial.sse_subscribers_by_client.len(), 9);
         assert!(
             initial
                 .sse_subscribers_by_client
@@ -743,6 +858,8 @@ mod tests {
         assert_eq!(connected.sse_subscribers_by_client["dsh_bridge"], 1);
         for unused in [
             "pi_bridge",
+            "codex_bridge",
+            "claude_bridge",
             "dashboard",
             "panel",
             "wait",

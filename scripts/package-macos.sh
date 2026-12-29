@@ -176,7 +176,9 @@ mkdir -p \
   "$APP_DIR/Contents/MacOS" \
   "$APP_DIR/Contents/Resources/skills/hub-architect" \
   "$APP_DIR/Contents/Resources/skills/hub-tech-lead" \
-  "$APP_DIR/Contents/Resources/dsh-hub-bridge/lib"
+  "$APP_DIR/Contents/Resources/dsh-hub-bridge/lib" \
+  "$APP_DIR/Contents/Resources/codex-hub-bridge/lib" \
+  "$APP_DIR/Contents/Resources/claude-hub-bridge/lib"
 
 echo "==> Assembling $APP_DIR"
 cp "$DESKTOP_BIN" "$APP_DIR/Contents/MacOS/agent-hub-desktop"
@@ -199,6 +201,50 @@ done
 # Sanity check: ensure test/ and test-kit/ are never shipped.
 if [[ -e "$BRIDGE_DST/test" || -e "$BRIDGE_DST/test-kit" ]]; then
   echo "error: test/ or test-kit/ unexpectedly present in bundle" >&2
+  exit 1
+fi
+
+CODEX_BRIDGE_SRC="$REPO_ROOT/codex-hub-bridge"
+CODEX_BRIDGE_DST="$APP_DIR/Contents/Resources/codex-hub-bridge"
+for rel in package.json README.md worker.mjs; do
+  cp "$CODEX_BRIDGE_SRC/$rel" "$CODEX_BRIDGE_DST/$rel"
+done
+for js_file in "$CODEX_BRIDGE_SRC"/lib/*.js; do
+  cp "$js_file" "$CODEX_BRIDGE_DST/lib/"
+done
+
+# Sanity check: the pure Codex bridge runtime (9 files) ships without tests.
+for rel in package.json README.md worker.mjs \
+  lib/config.js lib/http.js lib/sse.js lib/messages.js lib/codex-runner.js lib/usage.js; do
+  if [[ ! -f "$CODEX_BRIDGE_DST/$rel" ]]; then
+    echo "error: codex-hub-bridge payload is missing $rel" >&2
+    exit 1
+  fi
+done
+if [[ -e "$CODEX_BRIDGE_DST/test" || -e "$CODEX_BRIDGE_DST/test-kit" ]]; then
+  echo "error: codex-hub-bridge test/ or test-kit/ unexpectedly present in bundle" >&2
+  exit 1
+fi
+
+CLAUDE_BRIDGE_SRC="$REPO_ROOT/claude-hub-bridge"
+CLAUDE_BRIDGE_DST="$APP_DIR/Contents/Resources/claude-hub-bridge"
+for rel in package.json README.md worker.mjs; do
+  cp "$CLAUDE_BRIDGE_SRC/$rel" "$CLAUDE_BRIDGE_DST/$rel"
+done
+for js_file in "$CLAUDE_BRIDGE_SRC"/lib/*.js; do
+  cp "$js_file" "$CLAUDE_BRIDGE_DST/lib/"
+done
+
+# Sanity check: the pure Claude bridge runtime (9 files) ships without tests.
+for rel in package.json README.md worker.mjs \
+  lib/config.js lib/http.js lib/sse.js lib/messages.js lib/claude-runner.js lib/usage.js; do
+  if [[ ! -f "$CLAUDE_BRIDGE_DST/$rel" ]]; then
+    echo "error: claude-hub-bridge payload is missing $rel" >&2
+    exit 1
+  fi
+done
+if [[ -e "$CLAUDE_BRIDGE_DST/test" || -e "$CLAUDE_BRIDGE_DST/test-kit" ]]; then
+  echo "error: claude-hub-bridge test/ or test-kit/ unexpectedly present in bundle" >&2
   exit 1
 fi
 

@@ -1,0 +1,19 @@
+{
+  "name": "claude-hub-bridge",
+  "version": "0.6.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "Zero-dependency Claude Code delivery-seat bridge worker for Agent Hub.",
+  "files": [
+    "worker.mjs",
+    "lib",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}

@@ -107,6 +107,7 @@
   const DEEPLINK_STORAGE_KEY = 'agent-hub-deeplink';
   const DEEPLINK_CHANNEL_NAME = 'agent-hub-deeplink';
   const KPI_STORAGE_KEY = 'agent-hub-kpi-collapsed';
+  const AUTO_COLLAPSE_EMPTY_KEY = 'agent-hub.autoCollapseEmpty';
   const ONBOARDING_PROMPT = '请以审阅席身份读取 hub-architect 技能：先向我确认目标、目标仓库、基准分支与验收标准，再创建需求单并写出蓝图（目标、架构约束、可检查的验收准则）；锁定蓝图后拆 WBS、建工作包并进入调度。每一步先给我确认清单。';
 
   const EVENT_META = {
@@ -203,6 +204,14 @@
   ];
   const COMPLETED_PREVIEW_LIMIT = 5;
   const COLLAPSED_COLUMN_WIDTH = '46px';
+
+  // 四端桥接徽标（WP-V06-06）：/api/status 的 sse_subscribers_by_client 分端计数。
+  const BRIDGE_ENDS = [
+    { client: 'dsh_bridge', short: 'DSH', seat: 'dsh_desktop' },
+    { client: 'pi_bridge', short: 'Pi', seat: 'pi_agent' },
+    { client: 'codex_bridge', short: 'Codex', seat: 'codex_cli' },
+    { client: 'claude_bridge', short: 'Claude', seat: 'claude_code' },
+  ];
   const SIDEBAR_COLLAPSED_KEY = 'agent-hub-sidebar-collapsed';
   // 回到窗口时的兜底刷新最小间隔：SSE 漏事件或休眠后徽标可能过期，但不连刷。
   const FOCUS_REFRESH_MIN_INTERVAL = 10000;
@@ -236,6 +245,10 @@
     groupExpanded: {},
     completedExpanded: false,
     collapsedColumns: new Set(),
+    expandedColumns: new Set(),
+    autoCollapseEmpty: true,
+    usagePanelOpen: false,
+    initiativeMoreOpen: false,
     selectedPackageId: null,
     detail: null,
     booted: false,
@@ -250,6 +263,7 @@
     detailTab: 'overview',
     kpiCollapsed: false,
     pendingDeepLink: null,
+    deliverySeats: null,
   };
 
   const onboarding = {
@@ -407,6 +421,13 @@
     const rate = Number(summary.cache_hit_rate);
     if (!Number.isFinite(rate)) return '—';
     return `${(rate * 100).toFixed(1)}%`;
+  }
+
+  function repoShortName(repoPath) {
+    const raw = String(repoPath || '').trim().replace(/[\\/]+$/, '');
+    if (!raw) return '—';
+    const parts = raw.split(/[\\/]/).filter(Boolean);
+    return parts.length ? parts[parts.length - 1] : raw;
   }
 
   function usageBucketsText(summary) {
@@ -976,33 +997,54 @@
     renderBridgeBadge();
   }
 
-  function bridgeClientKind(summary, client) {
-    if (!summary || typeof summary !== 'object') return 'unknown';
+  function bridgeClientCount(summary, client) {
+    if (!summary || typeof summary !== 'object') return null;
     const byClient = summary.sse_subscribers_by_client;
     if (!byClient || typeof byClient !== 'object'
       || !Object.prototype.hasOwnProperty.call(byClient, client)) {
-      return 'unknown';
+      return null;
     }
     const raw = byClient[client];
-    if (raw === null || raw === undefined || raw === '') return 'unknown';
+    if (raw === null || raw === undefined || raw === '') return null;
     const count = Number(raw);
-    if (!Number.isFinite(count)) return 'unknown';
+    if (!Number.isFinite(count)) return null;
+    return Math.max(0, Math.trunc(count));
+  }
+
+  function bridgeClientKind(summary, client) {
+    const count = bridgeClientCount(summary, client);
+    if (count === null) return 'unknown';
     return count > 0 ? 'online' : 'offline';
   }
 
   function bridgeBadgeKind(summary) {
-    const dsh = bridgeClientKind(summary, 'dsh_bridge');
-    const pi = bridgeClientKind(summary, 'pi_bridge');
-    if (dsh === 'online' || pi === 'online') return 'online';
-    if (dsh === 'offline' || pi === 'offline') return 'offline';
+    const kinds = BRIDGE_ENDS.map((end) => bridgeClientKind(summary, end.client));
+    if (kinds.includes('online')) return 'online';
+    if (kinds.includes('offline')) return 'offline';
     return 'unknown';
   }
 
   function bridgeBadgeDetail(summary) {
-    const dsh = bridgeClientKind(summary, 'dsh_bridge');
-    const pi = bridgeClientKind(summary, 'pi_bridge');
+    const ends = BRIDGE_ENDS.map((end) => {
+      const count = bridgeClientCount(summary, end.client);
+      return {
+        ...end,
+        count,
+        kind: count === null ? 'unknown' : (count > 0 ? 'online' : 'offline'),
+      };
+    });
+    const dsh = ends[0].kind;
+    const pi = ends[1].kind;
+    const codex = ends[2].kind;
+    const claude = ends[3].kind;
     const label = (kind) => (kind === 'online' ? '在线' : kind === 'offline' ? '离线' : '未知');
-    return { dsh, pi, text: `DSH ${label(dsh)} · Pi ${label(pi)}` };
+    return { ends, dsh, pi, codex, claude, text: `DSH ${label(dsh)} · Pi ${label(pi)} · Codex ${label(codex)} · Claude ${label(claude)}` };
+  }
+
+  function bridgeEndTitle(end) {
+    const label = end.kind === 'online' ? '在线' : end.kind === 'offline' ? '离线' : '未知';
+    if (end.count === null) return `${end.short} 桥接未知`;
+    return `${end.short} 桥接${label}（${formatNumber(end.count)} 个连接）`;
   }
 
   function renderBridgeBadge() {
@@ -1014,18 +1056,87 @@
     badge.className = `bridge-badge bridge-badge--${kind}`;
     badge.dataset.dshBridge = detail.dsh;
     badge.dataset.piBridge = detail.pi;
+    badge.dataset.codexBridge = detail.codex;
+    badge.dataset.claudeBridge = detail.claude;
     if (label) label.textContent = detail.text;
     updateHarnessBridgeBadge();
-    const byClient = state.status && state.status.sse_subscribers_by_client && typeof state.status.sse_subscribers_by_client === 'object'
-      ? state.status.sse_subscribers_by_client
-      : null;
-    const counts = [];
-    if (byClient && detail.dsh !== 'unknown') counts.push(`DSH 连接 ${formatNumber(Number(byClient.dsh_bridge))} 个`);
-    if (byClient && detail.pi !== 'unknown') counts.push(`Pi 连接 ${formatNumber(Number(byClient.pi_bridge))} 个`);
-    const statusText = `DSH 桥接${detail.dsh === 'online' ? '在线' : detail.dsh === 'offline' ? '离线' : '未知'} · Pi 桥接${detail.pi === 'online' ? '在线' : detail.pi === 'offline' ? '离线' : '未知'}`;
+    const selected = new Set(
+      state.deliverySeats && Array.isArray(state.deliverySeats.tech_leads)
+        ? state.deliverySeats.tech_leads
+        : [],
+    );
+    const visible = detail.ends.filter((end) => selected.has(end.seat) || end.kind === 'online');
+    const items = $('#bridge-badge-items');
+    if (items) {
+      items.innerHTML = visible.map((end) => `<span class="bridge-end bridge-end--${end.kind}" data-bridge-end="${esc(end.client)}" data-bridge-kind="${end.kind}"><span class="bridge-end-dot" aria-hidden="true"></span><span class="bridge-end-name">${esc(end.short)}</span><span class="bridge-end-count">${end.count === null ? '—' : esc(formatNumber(end.count))}</span></span>`).join('');
+    }
+    badge.classList.toggle('has-chips', visible.length > 0);
+    const counts = detail.ends.filter((end) => end.count !== null).map((end) => `${end.short} 连接 ${formatNumber(end.count)} 个`);
+    const statusText = detail.ends.map((end) => `${end.short} 桥接${end.kind === 'online' ? '在线' : end.kind === 'offline' ? '离线' : '未知'}`).join(' · ');
     badge.title = kind === 'unknown'
       ? `${statusText}：当前服务端未返回按客户端统计（sse_subscribers_by_client）`
       : `${statusText}${counts.length ? ` · ${counts.join('，')}` : ''}`;
+  }
+
+  function updateDeliverySeatsFromStatus(status) {
+    const seats = status && status.seats && typeof status.seats === 'object' ? status.seats : null;
+    if (!seats) return;
+    const leads = Array.isArray(seats.tech_leads)
+      ? seats.tech_leads
+      : (seats.tech_lead ? [seats.tech_lead] : []);
+    if (!leads.length) return;
+    state.deliverySeats = { tech_leads: leads.slice() };
+    renderBridgeBadge();
+  }
+
+  async function loadDeliverySeats() {
+    try {
+      const payload = await harnessApi('/api/harness/seats');
+      if (payload && payload.seats) updateDeliverySeatsFromStatus(payload);
+    } catch (error) {
+      /* 顶部徽标回退为仅展示当前在线端 */
+    }
+  }
+
+  /* 悬浮窗模式（WP-V06-06）：panel.html 复用 app.js，只渲染四端在线连接数，不启动主看板逻辑。 */
+  function panelBridgeEndHtml(end) {
+    const countText = end.count === null ? '—' : formatNumber(end.count);
+    return `<span class="panel-bridge-end panel-bridge-end--${end.kind}" data-panel-bridge="${esc(end.client)}" data-bridge-kind="${end.kind}" title="${esc(bridgeEndTitle(end))}"><span class="panel-bridge-end-dot" aria-hidden="true"></span><span class="panel-bridge-end-name">${esc(end.short)}</span><span class="panel-bridge-end-count">${esc(countText)}</span></span>`;
+  }
+
+  function renderPanelBridgeBadge(summary, failed) {
+    const cluster = $('#panel-bridge-cluster');
+    if (!cluster) return;
+    const detail = bridgeBadgeDetail(summary);
+    cluster.innerHTML = detail.ends.map((end) => panelBridgeEndHtml(end)).join('');
+    cluster.title = failed
+      ? '读取四端桥接连接数失败：正在重试'
+      : detail.ends.map((end) => bridgeEndTitle(end)).join(' · ');
+  }
+
+  function startPanelBridgeBadge() {
+    const cluster = $('#panel-bridge-cluster');
+    if (!cluster) return;
+    renderPanelBridgeBadge(null, false);
+    let polling = false;
+    async function refresh() {
+      if (polling || document.hidden) return;
+      polling = true;
+      try {
+        const status = await harnessApi('/api/status');
+        if (document.getElementById('panel-bridge-cluster')) renderPanelBridgeBadge(status, false);
+      } catch (error) {
+        if (document.getElementById('panel-bridge-cluster')) renderPanelBridgeBadge(null, true);
+      } finally {
+        polling = false;
+      }
+    }
+    refresh();
+    setInterval(refresh, 5000);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) refresh();
+    });
+    window.addEventListener('focus', refresh);
   }
 
   /* 需求单范围：进行中 = ACTIVE + PAUSED，已结束 = COMPLETED + CANCELLED。 */
@@ -1366,26 +1477,59 @@
     const canCancel = initiative.status === 'ACTIVE' || initiative.status === 'PAUSED';
     const lockLabel = initiative.blueprint_locked ? '已锁定' : '未锁定';
     const reasonInactive = activeStatus ? '' : '需求单不是 ACTIVE 状态';
+    const usage = usageOfInitiative(initiative.id);
+    const totalSummary = usage && usage.total ? usage.total : EMPTY_USAGE_SUMMARY;
+    const archSummary = usageSeatSummary(usage, 'architect');
+    const leadSummary = usageSeatSummary(usage, 'lead');
+    const busy = Boolean(state.usageSyncBusy[initiative.id]);
+    const decisionCount = state.decisions.length;
+    const hasHuman = state.decisions.some((d) => decisionTier(d) === 'HUMAN');
+    const decisionTone = decisionCount === 0 ? 'clear' : (hasHuman ? 'alert' : 'warn');
+    const decisionLabel = decisionCount === 0 ? '✓ 0 待裁决' : `⚠ ${formatNumber(decisionCount)} 待裁决`;
     toolbar.innerHTML = `
-      <div class="initiative-toolbar-main">
+      <div class="initiative-row initiative-row--top">
         <div class="initiative-identity">
           <span class="code-tag">${esc(initiative.code)}</span>
-          <strong class="initiative-title">${esc(initiative.title)}</strong>
+          <strong class="initiative-title" title="${esc(initiative.title)}">${esc(initiative.title)}</strong>
           ${tokenPill(initiative.status)}
         </div>
-        <div class="initiative-facts">
-          <span class="initiative-fact" title="${esc(initiative.repo_path)}">仓库 <span class="mono">${esc(shortenMiddle(initiative.repo_path, 48))}</span></span>
-          <span class="initiative-fact">基准分支 <span class="mono">${esc(initiative.base_branch)}</span></span>
-          <span class="initiative-fact">集成分支 <span class="mono">${esc(initiative.integration_branch)}</span></span>
-          <span class="initiative-fact">并发上限 <strong>${formatNumber(initiative.max_concurrency)}</strong></span>
-          <span class="initiative-fact">蓝图 <strong>v${formatNumber(initiative.blueprint_version)}</strong> · ${esc(lockLabel)}</span>
+        <div class="initiative-actions">
+          <button type="button" class="btn btn--sm btn--primary" data-action="add-package" data-initiative-id="${initiative.id}" ${activeStatus ? '' : 'disabled'} title="${activeStatus ? '向该需求单添加工作包' : esc(reasonInactive)}">+ 添加工作包</button>
+          <button type="button" class="btn btn--sm" data-action="complete-initiative" data-initiative-id="${initiative.id}" ${activeStatus ? '' : 'disabled'} title="${activeStatus ? '收口需求单' : esc(reasonInactive)}">收口完成</button>
+          <div class="initiative-more-wrap">
+            <button type="button" class="btn btn--sm initiative-more-btn" data-action="toggle-initiative-more" aria-haspopup="menu" aria-expanded="${state.initiativeMoreOpen ? 'true' : 'false'}" title="更多需求单操作">⋯</button>
+            <div class="initiative-more-menu" role="menu"${state.initiativeMoreOpen ? '' : ' hidden'}>
+              <button type="button" class="initiative-more-item initiative-more-item--danger" role="menuitem" data-action="cancel-initiative" data-initiative-id="${initiative.id}" ${canCancel ? '' : 'disabled'} title="${canCancel ? '取消需求单' : '需求单已到终态'}">取消需求单</button>
+              <button type="button" class="initiative-more-item" role="menuitem" data-action="cleanup-initiative" data-initiative-id="${initiative.id}" title="兜底清理残留 worktree / 临时分支">兜底清理</button>
+            </div>
+          </div>
         </div>
       </div>
-      <div class="initiative-actions">
-        <button type="button" class="btn btn--sm btn--primary" data-action="add-package" data-initiative-id="${initiative.id}" ${activeStatus ? '' : 'disabled'} title="${activeStatus ? '向该需求单添加工作包' : esc(reasonInactive)}">+ 添加工作包</button>
-        <button type="button" class="btn btn--sm" data-action="complete-initiative" data-initiative-id="${initiative.id}" ${activeStatus ? '' : 'disabled'} title="${activeStatus ? '收口需求单' : esc(reasonInactive)}">收口完成</button>
-        <button type="button" class="btn btn--sm btn--danger-ghost" data-action="cancel-initiative" data-initiative-id="${initiative.id}" ${canCancel ? '' : 'disabled'} title="${canCancel ? '取消需求单' : '需求单已到终态'}">取消需求单</button>
-        <button type="button" class="btn btn--sm" data-action="cleanup-initiative" data-initiative-id="${initiative.id}" title="兜底清理残留 worktree / 临时分支">兜底清理</button>
+      <div class="initiative-row initiative-row--meta">
+        <div class="initiative-facts">
+          <span class="initiative-fact initiative-fact--repo" title="${esc(initiative.repo_path)}"><span class="mono">${esc(repoShortName(initiative.repo_path))}</span></span>
+          <span class="initiative-fact-sep" aria-hidden="true">·</span>
+          <span class="initiative-fact" title="${esc(initiative.base_branch)} → ${esc(initiative.integration_branch)}"><span class="mono">${esc(initiative.base_branch)} → ${esc(initiative.integration_branch)}</span></span>
+          <span class="initiative-fact-sep" aria-hidden="true">·</span>
+          <span class="initiative-fact">并发 <strong>${formatNumber(initiative.max_concurrency)}</strong></span>
+          <span class="initiative-fact-sep" aria-hidden="true">·</span>
+          <span class="initiative-fact">蓝图 <strong>v${formatNumber(initiative.blueprint_version)}</strong> · ${esc(lockLabel)}</span>
+        </div>
+        <div class="initiative-telemetry">
+          <div class="usage-capsule">
+            <button type="button" class="usage-capsule-main" data-action="toggle-usage-panel" aria-expanded="${state.usagePanelOpen ? 'true' : 'false'}" aria-controls="usage-panel-${initiative.id}" title="点击展开或收起双席 Token 账本明细">
+              <span class="usage-capsule-k">Token</span>
+              <strong class="mono">${esc(formatTokenCompact(totalSummary.total_tokens || 0))}</strong>
+              <span class="usage-capsule-sep" aria-hidden="true">·</span>
+              <span class="usage-capsule-split mono">审 ${esc(formatTokenCompact(archSummary.total_tokens || 0))} / 交 ${esc(formatTokenCompact(leadSummary.total_tokens || 0))}</span>
+              <span class="usage-capsule-sep" aria-hidden="true">·</span>
+              <span class="usage-capsule-hit mono">命中 ${esc(formatCacheRate(usage ? totalSummary : null))}</span>
+              <span class="usage-capsule-caret" aria-hidden="true">${state.usagePanelOpen ? '▴' : '▾'}</span>
+            </button>
+            <button type="button" class="usage-capsule-sync" data-action="sync-architect-usage" data-initiative-id="${initiative.id}"${busy ? ' disabled aria-busy="true"' : ''} title="同步审阅席 Token（只读扫描 Antigravity 日志）" aria-label="同步审阅席 Token">↻</button>
+          </div>
+          <button type="button" class="decision-capsule decision-capsule--${decisionTone}" data-action="toggle-inbox-from-pill" aria-expanded="${state.inboxExpanded ? 'true' : 'false'}" title="${decisionCount === 0 ? '五类红线均无待批事项，点击仍可展开查看' : '点击展开或收起待裁决收件箱'}">${decisionLabel}</button>
+        </div>
       </div>
       ${renderInitiativeUsagePanel(initiative)}`;
   }
@@ -1404,13 +1548,16 @@
     const usage = usageOfInitiative(initiative.id);
     const busy = Boolean(state.usageSyncBusy[initiative.id]);
     const syncButton = `<button type="button" class="btn btn--xs usage-sync-btn" data-action="sync-architect-usage" data-initiative-id="${initiative.id}"${busy ? ' disabled aria-busy="true"' : ''} title="调用 POST /api/usage/sync-architect，只读解析审阅席日志并幂等写入 Token 账本">同步审阅席 Token</button>`;
+    const closeButton = `<button type="button" class="btn btn--xs btn--ghost" data-action="close-usage-panel" aria-label="收起 Token 账本">收起 ✕</button>`;
+    const hiddenAttr = state.usagePanelOpen ? '' : ' hidden';
     if (!usage) {
       const error = state.usageErrors && state.usageErrors[initiative.id];
-      return `<section class="usage-panel usage-panel--empty" aria-label="双席 Token 账本">
+      return `<section id="usage-panel-${initiative.id}" class="usage-panel usage-panel--empty" aria-label="双席 Token 账本"${hiddenAttr}>
         <div class="usage-head">
           <strong class="usage-title">双席 Token 账本</strong>
           <span class="usage-hint">累计消耗（4 桶合计）≠ 当前上下文水位</span>
           ${syncButton}
+          ${closeButton}
         </div>
         <p class="usage-note">${error ? `读取 Token 账本失败：${esc(error)}` : '正在读取双席 Token 账本…'}</p>
       </section>`;
@@ -1419,11 +1566,26 @@
     const architect = usageSeatSummary(usage, 'architect');
     const lead = usageSeatSummary(usage, 'lead');
     const overhead = usage.initiative_overhead || EMPTY_USAGE_SUMMARY;
-    return `<section class="usage-panel" aria-label="双席 Token 账本">
+    const byWp = Array.isArray(usage.by_work_package) ? usage.by_work_package : [];
+    const wpRowsHtml = byWp.map((item) => {
+      const wpTotal = item.total || EMPTY_USAGE_SUMMARY;
+      const wpArch = item.architect || EMPTY_USAGE_SUMMARY;
+      const wpLead = item.lead || EMPTY_USAGE_SUMMARY;
+      return `<tr>
+        <td class="mono">${esc(item.work_package_code || `#${item.work_package_id}`)}</td>
+        <td class="mono usage-num">${esc(formatTokenCompact(wpArch.total_tokens || 0))}</td>
+        <td class="mono usage-num">${esc(formatTokenCompact(wpLead.total_tokens || 0))}</td>
+        <td class="mono usage-num">${esc(formatCacheRate(wpTotal))}</td>
+        <td class="mono usage-num">${esc(formatTokenCompact(wpTotal.context_peak_tokens || 0))}</td>
+        <td class="mono usage-num"><strong>${esc(formatTokenCompact(wpTotal.total_tokens || 0))}</strong></td>
+      </tr>`;
+    }).join('');
+    return `<section id="usage-panel-${initiative.id}" class="usage-panel" aria-label="双席 Token 账本"${hiddenAttr}>
       <div class="usage-head">
         <strong class="usage-title">双席 Token 账本</strong>
         <span class="usage-hint" title="账本累计 4 桶 Token 是历次会话累计消耗；当前上下文水位是活跃会话此刻的上下文占用，两者口径不同，不能相加或混用。">累计消耗（4 桶合计）≠ 当前上下文水位</span>
         ${syncButton}
+        ${closeButton}
       </div>
       <div class="usage-grid">
         <div class="usage-metric usage-metric--total">
@@ -1449,6 +1611,12 @@
           <span class="usage-sub">历次会话峰值，非累计消耗</span>
         </div>
       </div>
+      ${byWp.length ? `<div class="usage-wp-table-wrap">
+        <table class="usage-wp-table">
+          <thead><tr><th>工作包</th><th class="usage-num">审阅席</th><th class="usage-num">交付席</th><th class="usage-num">命中率</th><th class="usage-num">峰值水位</th><th class="usage-num">合计</th></tr></thead>
+          <tbody>${wpRowsHtml}</tbody>
+        </table>
+      </div>` : ''}
     </section>`;
   }
 
@@ -1611,6 +1779,7 @@
       badge.title = `待主人拍板 ${human.length} 条 · 审阅席处置中 ${architect.length} 条`;
     }
     if (section) {
+      section.hidden = total === 0 && !expanded;
       section.classList.toggle('inbox--clear', total === 0);
       section.classList.toggle('inbox--open', total > 0);
       section.classList.toggle('inbox--has-human', human.length > 0);
@@ -1970,11 +2139,92 @@
     if (button) button.focus({ preventScroll: true });
   }
 
+  function initAutoCollapseEmpty() {
+    try {
+      const stored = localStorage.getItem(AUTO_COLLAPSE_EMPTY_KEY);
+      state.autoCollapseEmpty = stored === null ? true : stored === '1';
+    } catch (error) {
+      state.autoCollapseEmpty = true;
+    }
+  }
+
+  function isColumnCollapsed(columnKey, itemCount) {
+    if (state.expandedColumns.has(columnKey)) return false;
+    if (state.collapsedColumns.has(columnKey)) return true;
+    return state.autoCollapseEmpty && itemCount === 0;
+  }
+
   function toggleColumn(columnKey) {
     if (!COLUMNS.some((column) => column.key === columnKey)) return;
-    if (state.collapsedColumns.has(columnKey)) state.collapsedColumns.delete(columnKey);
-    else state.collapsedColumns.add(columnKey);
+    const items = boardColumnItems(COLUMNS.find((column) => column.key === columnKey), visiblePackages());
+    if (isColumnCollapsed(columnKey, items.length)) {
+      state.collapsedColumns.delete(columnKey);
+      state.expandedColumns.add(columnKey);
+    } else {
+      state.expandedColumns.delete(columnKey);
+      state.collapsedColumns.add(columnKey);
+    }
     renderBoard();
+  }
+
+  function toggleEmptyColumns() {
+    const visible = visiblePackages();
+    const emptyKeys = COLUMNS
+      .filter((column) => boardColumnItems(column, visible).length === 0)
+      .map((column) => column.key);
+    if (!emptyKeys.length) return;
+    const anyCollapsed = emptyKeys.some((key) => isColumnCollapsed(key, 0));
+    for (const key of emptyKeys) {
+      if (anyCollapsed) {
+        state.collapsedColumns.delete(key);
+        state.expandedColumns.add(key);
+      } else {
+        state.expandedColumns.delete(key);
+        state.collapsedColumns.add(key);
+      }
+    }
+    state.autoCollapseEmpty = !anyCollapsed;
+    try {
+      localStorage.setItem(AUTO_COLLAPSE_EMPTY_KEY, state.autoCollapseEmpty ? '1' : '0');
+    } catch (error) {
+      /* ignore storage failure */
+    }
+    renderBoard();
+  }
+
+  function boardProgressText(visible) {
+    const done = visible.filter((pkg) => pkg.status === 'DONE' || pkg.status === 'CANCELLED').length;
+    const inDev = visible.filter((pkg) => pkg.status === 'IN_DEV' || pkg.status === 'GATE_CHECKING').length;
+    const review = visible.filter((pkg) => pkg.status === 'IN_REVIEW' || pkg.status === 'MERGING').length;
+    const blocked = visible.filter((pkg) => pkg.status === 'BLOCKED_ON_HUMAN').length;
+    const parts = [`${done}/${visible.length} 完成`];
+    if (inDev) parts.push(`${inDev} 开发中`);
+    if (review) parts.push(`${review} 待审阅`);
+    if (blocked) parts.push(`${blocked} 待裁决`);
+    return parts.join(' · ');
+  }
+
+  function ensureEmptyColumnsButton(emptyKeys, collapsedCount, listMode) {
+    const actions = document.querySelector('.board-head-actions');
+    if (!actions) return;
+    let btn = $('#toggle-empty-cols-btn');
+    if (!btn) {
+      btn = document.createElement('button');
+      btn.id = 'toggle-empty-cols-btn';
+      btn.type = 'button';
+      btn.className = 'btn btn--sm btn--ghost toggle-empty-cols-btn';
+      btn.dataset.action = 'toggle-empty-columns';
+      const viewSwitch = $('#view-switch');
+      if (viewSwitch) actions.insertBefore(btn, viewSwitch);
+      else actions.appendChild(btn);
+    }
+    if (listMode || !emptyKeys.length) {
+      btn.hidden = true;
+      return;
+    }
+    btn.hidden = false;
+    btn.textContent = collapsedCount > 0 ? `已收起 ${collapsedCount} 个空列` : `收起 ${emptyKeys.length} 个空列`;
+    btn.title = collapsedCount > 0 ? '点击展开所有空列' : '点击收起所有空列以释放横向空间';
   }
 
   function renderBoard() {
@@ -1993,11 +2243,25 @@
     const title = $('#board-title');
     if (title) title.textContent = listMode ? 'WBS 列表' : 'WBS 看板';
     const filterLabel = $('#board-filter-label');
-    if (filterLabel) filterLabel.textContent = filterInitiative ? `${filterInitiative.code} · ${filterInitiative.title}` : `${scopeLabel()}需求单`;
+    if (filterLabel) {
+      filterLabel.textContent = filterInitiative ? boardProgressText(visible) : `${scopeLabel()}需求单`;
+    }
     const meta = $('#board-meta');
     if (meta) {
       meta.textContent = `${formatNumber(visible.length)} 个工作包${state.filter === null ? ` · ${formatNumber(inScopeInitiatives().length)} 个需求单` : ''}`;
     }
+    const columnCounts = new Map();
+    const emptyKeys = [];
+    let collapsedEmptyCount = 0;
+    for (const column of COLUMNS) {
+      const items = boardColumnItems(column, visible);
+      columnCounts.set(column.key, items);
+      if (!items.length) {
+        emptyKeys.push(column.key);
+        if (isColumnCollapsed(column.key, 0)) collapsedEmptyCount += 1;
+      }
+    }
+    ensureEmptyColumnsButton(emptyKeys, collapsedEmptyCount, scopeEmpty || listMode);
     if (scopeEmpty) return;
     if (listMode) {
       renderListView(visible);
@@ -2005,7 +2269,7 @@
     }
 
     board.style.gridTemplateColumns = COLUMNS
-      .map((column) => (state.collapsedColumns.has(column.key) ? COLLAPSED_COLUMN_WIDTH : 'minmax(210px, 1fr)'))
+      .map((column) => (isColumnCollapsed(column.key, (columnCounts.get(column.key) || []).length) ? COLLAPSED_COLUMN_WIDTH : 'minmax(210px, 1fr)'))
       .join(' ');
     let columns = new Map();
     for (const columnEl of board.querySelectorAll(':scope > .board-column')) {
@@ -2037,8 +2301,8 @@
     for (const column of COLUMNS) {
       const columnEl = columns.get(column.key);
       if (!columnEl) continue;
-      const items = boardColumnItems(column, visible);
-      const collapsed = state.collapsedColumns.has(column.key);
+      const items = columnCounts.get(column.key) || [];
+      const collapsed = isColumnCollapsed(column.key, items.length);
       columnEl.classList.toggle('is-collapsed', collapsed);
       const count = columnEl.querySelector('.column-count');
       if (count) count.textContent = String(items.length);
@@ -3069,6 +3333,8 @@
     const next = initiativeId === null ? null : Number(initiativeId);
     state.filter = next;
     state.completedExpanded = false;
+    state.initiativeMoreOpen = false;
+    state.expandedColumns.clear();
     if (next === null) {
       state.viewAutoHint = '';
     } else {
@@ -3506,18 +3772,38 @@
   /* ------------------------------------------------------------------ */
 
   const HARNESS_ORDER = ['antigravity', 'dsh_desktop', 'pi_agent', 'claude_code', 'codex_cli'];
-  // 只有 DSH Desktop（桥接插件）与 Pi Agent（pi-hub-bridge Worker）具备后台
-  // SSE 自动抢单能力；其余执行端以 MCP + Skill 接入，在选择池中标注 MCP。
-  const HARNESS_AUTO_HARNESSES = new Set(['dsh_desktop', 'pi_agent']);
+  // 自动交付执行池：DSH Desktop / Pi Agent / Codex（Desktop / CLI）/ Claude Code，
+  // 全部带桥接 Worker 并通过 SSE 自动抢单；Antigravity 仅为手动 MCP 接入。
+  const HARNESS_AUTO_ORDER = ['dsh_desktop', 'pi_agent', 'codex_cli', 'claude_code'];
+  const HARNESS_MANUAL_ORDER = ['antigravity'];
+  const HARNESS_AUTO_HARNESSES = new Set(['dsh_desktop', 'pi_agent', 'codex_cli', 'claude_code']);
+  const HARNESS_RUNNER_IDS = ['pi_agent', 'codex_cli', 'claude_code'];
   const HARNESS_FALLBACK_LABELS = {
     antigravity: 'Antigravity',
     dsh_desktop: 'DSH Desktop',
     pi_agent: 'Pi Agent',
     claude_code: 'Claude Code',
-    codex_cli: 'Codex CLI',
+    codex_cli: 'Codex（Desktop / CLI）',
   };
   const HARNESS_SEAT_IDS = ['architect', 'tech_lead'];
   const HARNESS_SEAT_NAMES = { architect: '审阅席', tech_lead: '交付席' };
+  const HARNESS_RUNNER_STATUS = {
+    running: { label: '托管运行中', tone: 'badge--ok' },
+    paused: { label: '已暂停', tone: 'badge--warn' },
+    stopped: { label: '未启用', tone: '' },
+    missing_prereq: { label: '缺少前置', tone: 'badge--warn' },
+    missing_bridge: { label: '缺少前置（桥接未释放）', tone: 'badge--warn' },
+    crashed: { label: '启动异常', tone: 'badge--danger' },
+  };
+  const HARNESS_EFFORT_OPTIONS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+  const HARNESS_PERMISSION_OPTIONS = {
+    codex_cli: ['workspace-write', 'read-only', 'danger-full-access'],
+    claude_code: ['bypassPermissions', 'acceptEdits', 'auto', 'dontAsk'],
+  };
+  const HARNESS_RUNNER_PERMISSION_DEFAULTS = {
+    codex_cli: 'workspace-write',
+    claude_code: 'bypassPermissions',
+  };
   const HARNESS_ACTION_LABELS = {
     create: '新建',
     update: '更新',
@@ -3537,9 +3823,18 @@
     status: null,
     preview: null,
     dshDraft: undefined,
+    codexDraft: undefined,
+    claudeDraft: undefined,
     architectDraft: undefined,
     techLeadsDraft: undefined,
     expanded: {},
+    runners: null,
+    runnersError: null,
+    seatsStored: null,
+    runnerDrafts: {},
+    runnerLogs: {},
+    runnerLogsOpen: {},
+    runnerBusy: {},
     seq: 0,
   };
 
@@ -3685,24 +3980,37 @@
     return HARNESS_ORDER.map((id) => `<option value="${esc(id)}" ${id === selectedId ? 'selected' : ''}>${esc(harnessLabelById(id))}</option>`).join('');
   }
 
+  function harnessPoolChipHtml(id, state) {
+    const checked = state.techLeads.includes(id);
+    const runner = HARNESS_AUTO_HARNESSES.has(id);
+    const tag = runner ? '自动抢单' : 'MCP';
+    const title = runner
+      ? `${harnessLabelById(id)}：托管器通过桥接 Worker 自动抢单`
+      : `${harnessLabelById(id)}：仅 MCP + Skill 接入，不后台自动抢单`;
+    return `<label class="harness-pool-chip${checked ? ' is-selected' : ''}" title="${esc(title)}">
+      <input type="checkbox" class="harness-pool-check" data-harness-pool="${esc(id)}" value="${esc(id)}" ${checked ? 'checked' : ''}>
+      <span class="harness-pool-name">${esc(harnessLabelById(id))}</span>
+      <span class="harness-pool-tag">${tag}</span>
+    </label>`;
+  }
+
   function harnessPoolChipsHtml(state) {
-    return HARNESS_ORDER.map((id) => {
-      const checked = state.techLeads.includes(id);
-      const runner = HARNESS_AUTO_HARNESSES.has(id);
-      const tag = runner ? '自动抢单' : 'MCP';
-      const title = runner
-        ? `${harnessLabelById(id)}：桥接 Worker 通过 SSE 自动抢单`
-        : `${harnessLabelById(id)}：MCP + Skill 接入，不后台自动抢单`;
-      return `<label class="harness-pool-chip${checked ? ' is-selected' : ''}" title="${esc(title)}">
-        <input type="checkbox" class="harness-pool-check" data-harness-pool="${esc(id)}" value="${esc(id)}" ${checked ? 'checked' : ''}>
-        <span class="harness-pool-name">${esc(harnessLabelById(id))}</span>
-        <span class="harness-pool-tag">${tag}</span>
-      </label>`;
-    }).join('');
+    const autoChips = HARNESS_AUTO_ORDER.map((id) => harnessPoolChipHtml(id, state)).join('');
+    const manualChips = HARNESS_MANUAL_ORDER.map((id) => harnessPoolChipHtml(id, state)).join('');
+    return `<div class="harness-pool-groups">
+      <div class="harness-pool-group harness-pool-group--auto">
+        <span class="harness-pool-group-label">自动交付执行池（DSH Desktop / Pi Agent / Codex CLI / Claude Code，全部带桥接自动抢单）</span>
+        <div class="harness-pool" role="group" aria-label="自动交付执行池">${autoChips}</div>
+      </div>
+      <div class="harness-pool-group harness-pool-group--manual">
+        <span class="harness-pool-group-label">手动 MCP 接入（Antigravity，仅 MCP 不自动抢单）</span>
+        <div class="harness-pool" role="group" aria-label="手动 MCP 接入">${manualChips}</div>
+      </div>
+    </div>`;
   }
 
   function harnessPoolStrategyText(state) {
-    const runners = state.techLeads.filter((id) => HARNESS_AUTO_HARNESSES.has(id));
+    const runners = HARNESS_AUTO_ORDER.filter((id) => state.techLeads.includes(id));
     const mcpOnly = state.techLeads.filter((id) => !HARNESS_AUTO_HARNESSES.has(id));
     const parts = [];
     if (runners.length) {
@@ -3730,9 +4038,14 @@
     return bridgeBadgeKind(summary);
   }
 
+  function bridgePrefix(client) {
+    const found = BRIDGE_ENDS.find((end) => end.client === client);
+    return found ? found.short : 'DSH';
+  }
+
   function harnessBridgeBadgeHtml(client = 'dsh_bridge') {
     const kind = harnessBridgeClientKind(client);
-    const prefix = client === 'pi_bridge' ? 'Pi' : 'DSH';
+    const prefix = bridgePrefix(client);
     const label = kind === 'online' ? `${prefix} 桥接在线` : kind === 'offline' ? `${prefix} 桥接离线` : `${prefix} 桥接未知`;
     const tone = kind === 'online' ? 'badge--ok' : kind === 'offline' ? 'badge--warn' : '';
     const statusText = kind === 'online' ? '在线' : kind === 'offline' ? '离线' : '状态未知';
@@ -3743,9 +4056,9 @@
     const dialog = $('#harness-dialog');
     if (!dialog || !dialog.open) return;
     dialog.querySelectorAll('[data-harness-bridge-badge]').forEach((node) => {
-      const client = node.getAttribute('data-bridge-client') === 'pi_bridge' ? 'pi_bridge' : 'dsh_bridge';
+      const client = node.getAttribute('data-bridge-client') || 'dsh_bridge';
       const kind = harnessBridgeClientKind(client);
-      const prefix = client === 'pi_bridge' ? 'Pi' : 'DSH';
+      const prefix = bridgePrefix(client);
       node.className = `badge ${kind === 'online' ? 'badge--ok' : kind === 'offline' ? 'badge--warn' : ''}`.trim();
       node.setAttribute('data-bridge-kind', kind);
       node.textContent = kind === 'online' ? `${prefix} 桥接在线` : kind === 'offline' ? `${prefix} 桥接离线` : `${prefix} 桥接未知`;
@@ -3800,6 +4113,365 @@
       return `插件已安装但尚未启用${spec ? `（${spec}）` : ''}；请重启 DSH Desktop 并在 Plugins 页面启用 dsh-hub-bridge。`;
     }
     return '插件尚未安装；一键装配会尝试通过 DSH 官方桌面 CLI 自动安装。';
+  }
+
+  function harnessRunnerInfo(id) {
+    const payload = harnessUi.runners;
+    if (!payload || !Array.isArray(payload.runners)) return null;
+    return payload.runners.find((info) => info && info.id === id) || null;
+  }
+
+  function harnessRunnerStatusMeta(id) {
+    const info = harnessRunnerInfo(id);
+    const key = info && typeof info.status === 'string' ? info.status : '';
+    const meta = HARNESS_RUNNER_STATUS[key];
+    if (meta) return { key, label: meta.label, tone: meta.tone };
+    return { key: key || 'unknown', label: '托管状态未知', tone: '' };
+  }
+
+  function harnessRunnerStatusBadgeHtml(id) {
+    const meta = harnessRunnerStatusMeta(id);
+    const info = harnessRunnerInfo(id);
+    const detail = info && info.last_error ? `：${String(info.last_error)}` : '';
+    return `<span class="badge ${meta.tone}" data-harness-runner-badge="${esc(id)}" data-runner-state="${esc(meta.key)}" title="${esc(`托管状态：${meta.label}${detail}`)}">${esc(meta.label)}</span>`;
+  }
+
+  function harnessRunnerSavedConfig(id) {
+    const seats = harnessUi.status && harnessUi.status.seats ? harnessUi.status.seats : {};
+    const configs = seats.runner_configs && typeof seats.runner_configs === 'object' ? seats.runner_configs : {};
+    const raw = configs[id] && typeof configs[id] === 'object' ? configs[id] : {};
+    return {
+      model: typeof raw.model === 'string' ? raw.model : '',
+      thinking_effort: typeof raw.thinking_effort === 'string' ? raw.thinking_effort : '',
+      permission_mode: typeof raw.permission_mode === 'string' ? raw.permission_mode : '',
+      paused: Boolean(raw.paused),
+    };
+  }
+
+  function harnessRunnerDraft(id) {
+    const saved = harnessRunnerSavedConfig(id);
+    const draft = harnessUi.runnerDrafts[id] || {};
+    return {
+      model: draft.model !== undefined ? draft.model : saved.model,
+      thinking_effort: draft.thinking_effort !== undefined ? draft.thinking_effort : saved.thinking_effort,
+      permission_mode: draft.permission_mode !== undefined ? draft.permission_mode : saved.permission_mode,
+    };
+  }
+
+  function harnessStoredSeatValue(field) {
+    const stored = harnessUi.seatsStored && harnessUi.seatsStored.seats ? harnessUi.seatsStored.seats : null;
+    const seats = stored || (harnessUi.status && harnessUi.status.seats ? harnessUi.status.seats : {});
+    const value = seats[field];
+    return typeof value === 'string' && value.trim() ? value.trim() : '';
+  }
+
+  function harnessCodexHomeValue() {
+    if (harnessUi.codexDraft !== undefined) return harnessUi.codexDraft.trim();
+    return harnessStoredSeatValue('codex_home');
+  }
+
+  function harnessClaudeConfigDirValue() {
+    if (harnessUi.claudeDraft !== undefined) return harnessUi.claudeDraft.trim();
+    return harnessStoredSeatValue('claude_config_dir');
+  }
+
+  function harnessRunnerDirty() {
+    for (const id of HARNESS_RUNNER_IDS) {
+      const saved = harnessRunnerSavedConfig(id);
+      const draft = harnessRunnerDraft(id);
+      if (String(draft.model || '').trim() !== String(saved.model || '').trim()) return true;
+      if (String(draft.thinking_effort || '').trim() !== String(saved.thinking_effort || '').trim()) return true;
+      if (id !== 'pi_agent' && String(draft.permission_mode || '').trim() !== String(saved.permission_mode || '').trim()) return true;
+    }
+    if (harnessUi.codexDraft !== undefined && harnessUi.codexDraft.trim() !== harnessStoredSeatValue('codex_home')) return true;
+    if (harnessUi.claudeDraft !== undefined && harnessUi.claudeDraft.trim() !== harnessStoredSeatValue('claude_config_dir')) return true;
+    return false;
+  }
+
+  function harnessRunnerConfigsPayload() {
+    const seats = harnessUi.status && harnessUi.status.seats ? harnessUi.status.seats : {};
+    const saved = seats.runner_configs && typeof seats.runner_configs === 'object' ? seats.runner_configs : {};
+    const next = {};
+    Object.keys(saved).forEach((key) => {
+      if (saved[key] && typeof saved[key] === 'object') next[key] = { ...saved[key] };
+    });
+    for (const id of HARNESS_RUNNER_IDS) {
+      const draft = harnessRunnerDraft(id);
+      const prev = next[id] && typeof next[id] === 'object' ? next[id] : {};
+      const config = { ...prev };
+      const model = String(draft.model || '').trim();
+      const effort = String(draft.thinking_effort || '').trim();
+      if (model) config.model = model; else delete config.model;
+      if (effort) config.thinking_effort = effort; else delete config.thinking_effort;
+      if (id !== 'pi_agent') {
+        const permission = String(draft.permission_mode || '').trim();
+        if (permission) config.permission_mode = permission; else delete config.permission_mode;
+      }
+      config.paused = Boolean(prev.paused);
+      if (config.model || config.thinking_effort || config.permission_mode || config.paused) next[id] = config;
+      else delete next[id];
+    }
+    return next;
+  }
+
+  function harnessWorkerReleaseText(worker, bridgeName) {
+    if (!worker || typeof worker !== 'object') return `未探测到 ${bridgeName} 释放状态`;
+    if (worker.released) return `${bridgeName} 已释放且与内嵌版本一致`;
+    if (worker.installed) return `${bridgeName} 已检测到目录，但内容不完整或已过期，需要重新装配`;
+    return `${bridgeName} 尚未释放`;
+  }
+
+  function harnessMcpStatusText(item, label) {
+    const mcp = item && item.mcp && typeof item.mcp === 'object' ? item.mcp : null;
+    if (!mcp) return `${label}：未探测到 MCP 状态`;
+    if (mcp.configured) {
+      if (mcp.url_mismatch) {
+        const url = mcp.configured_url === null || mcp.configured_url === undefined ? '未知地址' : String(mcp.configured_url);
+        return `${label}：已配置但端口不匹配（${url}）`;
+      }
+      const command = mcp.configured_command ? `（${String(mcp.configured_command)}）` : '';
+      return `${label}：已接入${command}`;
+    }
+    return `${label}：尚未接入`;
+  }
+
+  function harnessSkillStatusText(item, seat) {
+    const skills = Array.isArray(item && item.skills) ? item.skills : [];
+    const found = skills.find((skill) => skill && skill.seat === seat);
+    if (!found) return '未探测到 Skill';
+    if (!found.installed) return '未安装';
+    return found.matches_embedded ? '已安装且与内嵌版本一致' : '已安装但内容已过期';
+  }
+
+  function harnessRunnerFieldDisabled(canWrite) {
+    return canWrite ? '' : ' disabled title="只读模式：请在桌面端主窗口内嵌模式下修改"';
+  }
+
+  function harnessRunnerPermissionSelectHtml(id, value, canWrite) {
+    const options = HARNESS_PERMISSION_OPTIONS[id];
+    if (!options) return '';
+    const defaultValue = HARNESS_RUNNER_PERMISSION_DEFAULTS[id] || '';
+    const list = options.slice();
+    if (value && !list.includes(value)) list.push(value);
+    const optionHtml = [
+      `<option value=""${value ? '' : ' selected'}>默认（${esc(defaultValue)}）</option>`,
+      ...list.map((option) => `<option value="${esc(option)}"${value === option ? ' selected' : ''}>${esc(option)}</option>`),
+    ].join('');
+    return `<label class="harness-runner-field">
+      <span class="harness-field-label">权限档位</span>
+      <select class="select harness-runner-input" data-harness-runner-field="permission_mode" data-runner-id="${esc(id)}"${harnessRunnerFieldDisabled(canWrite)}>${optionHtml}</select>
+    </label>`;
+  }
+
+  function harnessRunnerConsoleHtml(id, item, canWrite) {
+    const info = harnessRunnerInfo(id);
+    const runnerEnabled = Boolean(harnessUi.runners && harnessUi.runners.enabled === true);
+    const meta = harnessRunnerStatusMeta(id);
+    const config = harnessRunnerDraft(id);
+    const busy = Boolean(harnessUi.runnerBusy[id]);
+    const readonlyNote = canWrite ? '' : '<div class="harness-dsh-note harness-dsh-note--warn">只读模式：托管参数与暂停/重启按钮已禁用；请在桌面端主窗口内嵌模式下修改并保存。</div>';
+    const runnerDisabledNote = runnerEnabled ? '' : '<div class="harness-dsh-note harness-dsh-note--warn">托管器在当前模式已禁用（--smoke 或未启用桌面托管）；可查看状态与日志，暂停/恢复与重启不可用。</div>';
+    const errorNote = harnessUi.runnersError
+      ? `<div class="harness-dsh-note harness-dsh-note--warn">读取托管状态失败：${esc(harnessUi.runnersError)}</div>`
+      : '';
+    const lastError = info && info.last_error
+      ? `<div class="harness-dsh-note harness-dsh-note--warn">最近错误：${esc(String(info.last_error))}</div>`
+      : '';
+    const paused = info && info.effective_config ? Boolean(info.effective_config.paused) : meta.key === 'paused';
+    const toggleLabel = paused ? '恢复托管' : '暂停托管';
+    const actionDisabled = !canWrite || !runnerEnabled || busy;
+    const actionReason = !canWrite
+      ? '只读模式：请在桌面端主窗口内嵌模式下操作'
+      : !runnerEnabled
+        ? '托管器在当前模式已禁用（--smoke 或未启用桌面托管）'
+        : busy ? '正在处理中，请稍候' : '';
+    const actionAttrs = actionDisabled ? ` disabled title="${esc(actionReason)}"` : '';
+    const pidText = info && info.pid ? `PID ${info.pid}` : '无活动进程';
+    const restartText = info && Number(info.restart_count) > 0 ? ` · 已重启 ${formatNumber(Number(info.restart_count))} 次` : '';
+    const logsCount = info && Number.isFinite(Number(info.recent_logs_count)) ? Number(info.recent_logs_count) : 0;
+    const logsOpen = Boolean(harnessUi.runnerLogsOpen[id]);
+    const logsState = harnessUi.runnerLogs[id] || null;
+    let logsBody;
+    if (logsState && logsState.loading) {
+      logsBody = '<div class="harness-runner-empty">正在读取托管日志…</div>';
+    } else if (logsState && logsState.error) {
+      logsBody = `<div class="harness-dsh-missing">读取托管日志失败：${esc(logsState.error)}</div>`;
+    } else if (logsState && logsState.payload && Array.isArray(logsState.payload.logs)) {
+      const entries = logsState.payload.logs;
+      logsBody = entries.length
+        ? entries.map((entry) => `<div class="harness-runner-log-line"><span class="harness-log-stream">${esc(String(entry && entry.stream ? entry.stream : 'log'))}</span><code>${esc(String(entry && entry.line ? entry.line : ''))}</code></div>`).join('')
+        : '<div class="harness-runner-empty">暂无托管日志（最近 stderr / stdout 会显示在这里）。</div>';
+    } else {
+      logsBody = '<div class="harness-runner-empty">展开后读取最近托管日志。</div>';
+    }
+    const refreshLogsDisabled = logsState && logsState.loading ? ' disabled' : '';
+    const permissionField = id === 'pi_agent'
+      ? '<div class="harness-runner-field"><span class="harness-field-label">权限档位</span><div class="harness-dsh-meta">Pi Agent 无独立权限档位，沿用 Pi CLI 自身配置。</div></div>'
+      : harnessRunnerPermissionSelectHtml(id, config.permission_mode, canWrite);
+    return `<div class="harness-runner-console" data-harness-runner-console="${esc(id)}">
+      <div class="harness-runner-head">
+        <span class="harness-runner-title">托管控制台</span>
+        ${harnessRunnerStatusBadgeHtml(id)}
+        <span class="harness-runner-meta">${esc(pidText)}${esc(restartText)} · 最近日志 ${formatNumber(logsCount)} 条</span>
+        <button type="button" class="btn btn--sm harness-runner-refresh" data-harness-runner-action="refresh" data-runner-id="${esc(id)}" title="重新读取托管状态">刷新状态</button>
+      </div>
+      ${readonlyNote}
+      ${runnerDisabledNote}
+      ${errorNote}
+      ${lastError}
+      <div class="harness-runner-grid">
+        <label class="harness-runner-field">
+          <span class="harness-field-label">模型</span>
+          <input class="input harness-mono harness-runner-input" type="text" data-harness-runner-field="model" data-runner-id="${esc(id)}" value="${esc(config.model)}" placeholder="留空使用 CLI 默认模型" autocomplete="off" spellcheck="false"${harnessRunnerFieldDisabled(canWrite)}>
+        </label>
+        <label class="harness-runner-field">
+          <span class="harness-field-label">思考深度 / effort</span>
+          <input class="input harness-mono harness-runner-input" type="text" list="harness-effort-list" data-harness-runner-field="thinking_effort" data-runner-id="${esc(id)}" value="${esc(config.thinking_effort)}" placeholder="留空使用默认（如 high）" autocomplete="off" spellcheck="false"${harnessRunnerFieldDisabled(canWrite)}>
+        </label>
+        ${permissionField}
+      </div>
+      <div class="harness-runner-actions">
+        <button type="button" class="btn btn--sm" data-harness-runner-action="toggle" data-runner-id="${esc(id)}"${actionAttrs}>${toggleLabel}</button>
+        <button type="button" class="btn btn--sm" data-harness-runner-action="restart" data-runner-id="${esc(id)}"${actionAttrs}>重启托管</button>
+        <span class="harness-detail-hint">${canWrite ? '模型 / effort / 权限修改后点击顶部「保存席位指派」平滑重启生效；也可用上方按钮立即暂停/恢复或重启。' : '只读模式：模型 / effort / 权限与写操作均不可更改。'}</span>
+      </div>
+      <details class="harness-runner-logs" data-harness-runner-logs="${esc(id)}"${logsOpen ? ' open' : ''}>
+        <summary>查看托管日志（最近 ${formatNumber(logsCount)} 条）</summary>
+        <div class="harness-runner-logs-body" data-runner-logs-body="${esc(id)}">
+          ${logsBody}
+          <div class="harness-runner-logs-actions">
+            <button type="button" class="btn btn--sm" data-harness-runner-action="logs" data-runner-id="${esc(id)}"${refreshLogsDisabled}>刷新日志</button>
+          </div>
+        </div>
+      </details>
+    </div>`;
+  }
+
+  function harnessDirectoryOverrideHtml(inputId, probeAttr, probePath, value, label, canWrite) {
+    const disabled = harnessRunnerFieldDisabled(canWrite);
+    return `<div class="harness-dsh-field">
+      <label class="harness-field-label" for="${esc(inputId)}">${esc(label)}</label>
+      <div class="harness-dsh-meta">当前生效探测路径：${probePath ? `<code ${probeAttr}>${esc(probePath)}</code>` : '（未探测到）'}</div>
+      <input class="input harness-mono" id="${esc(inputId)}" type="text" placeholder="留空回退环境变量 / 默认目录（需为绝对路径）" value="${esc(value)}" autocomplete="off" spellcheck="false"${disabled}>
+    </div>`;
+  }
+
+  function harnessCodexDetailHtml(item, seats) {
+    const status = harnessUi.status || {};
+    const worker = item.worker && typeof item.worker === 'object' ? item.worker : {};
+    const workerDir = typeof worker.dir === 'string' ? worker.dir : '';
+    const files = Number.isFinite(Number(worker.files)) ? Number(worker.files) : 0;
+    const probePath = typeof status.codex_home === 'string'
+      ? status.codex_home
+      : (typeof seats.codex_home === 'string' ? seats.codex_home : '');
+    const configPath = typeof item.config_path === 'string' ? item.config_path : '';
+    const cliPath = typeof item.cli_path === 'string' ? item.cli_path : '';
+    const hubUrl = status.hub_url ? String(status.hub_url) : '';
+    const normalizedDir = workerDir.replace(/\\/g, '/');
+    const workerCmd = workerDir ? `node "${normalizedDir}/worker.mjs" --base-url ${hubUrl}` : '';
+    const readonlyAttrs = harnessCanWrite() ? '' : ' disabled title="只读模式：请在桌面端主窗口内嵌模式下执行"';
+    const workerText = harnessWorkerReleaseText(worker, 'codex-hub-bridge');
+    const workerTone = worker.released ? 'badge--ok' : worker.installed ? 'badge--warn' : '';
+    return `<div class="harness-row-detail" id="harness-detail-codex_cli" data-harness-detail="codex_cli">
+      <div class="harness-dsh harness-codex-probe">
+        <div class="harness-dsh-field">
+          <span class="harness-field-label">Codex（Desktop / CLI）探测</span>
+          <div class="harness-dsh-meta">MCP 配置文件：${configPath ? `<code data-harness-codex-config-path>${esc(configPath)}</code>` : '（未探测到 config.toml）'} · CLI：${cliPath ? `<code data-harness-codex-cli>${esc(cliPath)}</code>` : '（未探测到 codex）'}</div>
+        </div>
+        ${harnessDirectoryOverrideHtml('harness-codex-home', 'data-harness-codex-home-probe', probePath, harnessCodexHomeValue(), '自定义目录覆写（codex_home）', harnessCanWrite())}
+        <div class="harness-dsh-meta">目录解析优先级：用户自定义 codex_home &gt; 环境变量 CODEX_HOME &gt; ~/.codex；装配无损写入 [mcp_servers.agent-hub]，保留用户 openai_base_url / model_providers。</div>
+        <div class="harness-dsh-meta">${esc(harnessMcpStatusText(item, 'MCP（审阅席）'))} · 审阅席 Skill：${esc(harnessSkillStatusText(item, 'architect'))}</div>
+        <div class="harness-dsh-meta">交付席 Skill（hub-tech-lead）：${esc(harnessSkillStatusText(item, 'tech_lead'))}</div>
+        <div class="harness-dsh-field">
+          <span class="harness-field-label">codex-hub-bridge 释放状态</span>
+          <div class="harness-dsh-meta"><span class="badge ${workerTone}" data-harness-codex-bridge-status="${worker.released ? 'released' : worker.installed ? 'outdated' : 'missing'}">${esc(workerText)}</span> · 已探测 ${formatNumber(files)} 个文件</div>
+          ${workerDir
+            ? `<div class="copy-line">
+                <code data-harness-codex-bridge-dir>${esc(workerDir)}</code>
+                <button type="button" class="copy-btn harness-copy-btn" aria-label="复制 codex-hub-bridge 目录" title="复制 codex-hub-bridge 目录">${ICONS.copy}</button>
+              </div>`
+            : '<div class="harness-dsh-missing">未探测到 codex-hub-bridge 释放目录</div>'}
+        </div>
+        <div class="harness-dsh-meta">托管状态：${harnessRunnerStatusBadgeHtml('codex_cli')} · 桥接实时事件流：${harnessBridgeBadgeHtml('codex_bridge')}</div>
+      </div>
+      ${harnessRunnerConsoleHtml('codex_cli', item, harnessCanWrite())}
+      <div class="harness-detail-actions">
+        <button type="button" class="btn btn--sm btn--danger-ghost" data-harness-action="uninstall"${readonlyAttrs}>卸载 Codex 配置与桥接</button>
+        <span class="harness-detail-hint">卸载会先备份 config.toml、Skill 与 codex-hub-bridge（如已释放）</span>
+      </div>
+      <details class="harness-troubleshoot">
+        <summary>排障路径与降级/启动命令</summary>
+        <div class="harness-troubleshoot-body">
+          <p>codex-hub-bridge 目录：<code>${esc(workerDir || '（未探测到）')}</code>；释放状态：${esc(workerText)}</p>
+          <p>降级手动启动命令（仅极端排障；正常由托管器自动拉起）：</p>
+          <div class="copy-line">
+            <code data-harness-codex-worker-cmd>${esc(workerCmd || '（尚未释放 codex-hub-bridge，请先执行一键装配）')}</code>
+            <button type="button" class="copy-btn harness-copy-btn" aria-label="复制 Codex Worker 启动命令" title="复制 Codex Worker 启动命令">${ICONS.copy}</button>
+          </div>
+          <p>手动启动前可用环境变量指定目录与运行参数：<code>CODEX_HOME</code>（或自定义目录覆写）、<code>AGENT_HUB_CODEX_MODEL</code>、<code>AGENT_HUB_CODEX_EFFORT</code>、<code>AGENT_HUB_CODEX_SANDBOX_MODE</code>。</p>
+          <p>排障：桥接通过 -c 覆盖 approval_policy / sandbox_mode / mcp_servers.agent-hub，不传 --ignore-user-config，保留用户 config.toml；托管状态为「缺少前置」时确认 node 与 Codex CLI 已探测、codex-hub-bridge 已释放；「启动异常」时展开「查看托管日志」核对最近 stderr，或点「重启托管」。</p>
+        </div>
+      </details>
+    </div>`;
+  }
+
+  function harnessClaudeDetailHtml(item, seats) {
+    const status = harnessUi.status || {};
+    const worker = item.worker && typeof item.worker === 'object' ? item.worker : {};
+    const workerDir = typeof worker.dir === 'string' ? worker.dir : '';
+    const files = Number.isFinite(Number(worker.files)) ? Number(worker.files) : 0;
+    const probePath = typeof status.claude_config_dir === 'string'
+      ? status.claude_config_dir
+      : (typeof seats.claude_config_dir === 'string' ? seats.claude_config_dir : '');
+    const configPath = typeof item.config_path === 'string' ? item.config_path : '';
+    const cliPath = typeof item.cli_path === 'string' ? item.cli_path : '';
+    const hubUrl = status.hub_url ? String(status.hub_url) : '';
+    const normalizedDir = workerDir.replace(/\\/g, '/');
+    const workerCmd = workerDir ? `node "${normalizedDir}/worker.mjs" --base-url ${hubUrl}` : '';
+    const readonlyAttrs = harnessCanWrite() ? '' : ' disabled title="只读模式：请在桌面端主窗口内嵌模式下执行"';
+    const workerText = harnessWorkerReleaseText(worker, 'claude-hub-bridge');
+    const workerTone = worker.released ? 'badge--ok' : worker.installed ? 'badge--warn' : '';
+    return `<div class="harness-row-detail" id="harness-detail-claude_code" data-harness-detail="claude_code">
+      <div class="harness-dsh harness-claude-probe">
+        <div class="harness-dsh-field">
+          <span class="harness-field-label">Claude Code 探测</span>
+          <div class="harness-dsh-meta">MCP 配置文件：${configPath ? `<code data-harness-claude-config-path>${esc(configPath)}</code>` : '（未探测到 Claude 配置文件）'} · CLI：${cliPath ? `<code data-harness-claude-cli>${esc(cliPath)}</code>` : '（未探测到 claude）'}</div>
+        </div>
+        ${harnessDirectoryOverrideHtml('harness-claude-config-dir', 'data-harness-claude-dir-probe', probePath, harnessClaudeConfigDirValue(), '自定义目录覆写（claude_config_dir）', harnessCanWrite())}
+        <div class="harness-dsh-meta">目录解析优先级：用户自定义 claude_config_dir &gt; 环境变量 CLAUDE_CONFIG_DIR &gt; ~/.claude；配置文件默认 ~/.claude.json（自定义目录时兼容处理）。</div>
+        <div class="harness-dsh-meta">${esc(harnessMcpStatusText(item, 'MCP 状态'))} · 审阅席 Skill：${esc(harnessSkillStatusText(item, 'architect'))}</div>
+        <div class="harness-dsh-meta">交付席 Skill（hub-tech-lead）：${esc(harnessSkillStatusText(item, 'tech_lead'))}</div>
+        <div class="harness-dsh-field">
+          <span class="harness-field-label">claude-hub-bridge 释放状态</span>
+          <div class="harness-dsh-meta"><span class="badge ${workerTone}" data-harness-claude-bridge-status="${worker.released ? 'released' : worker.installed ? 'outdated' : 'missing'}">${esc(workerText)}</span> · 已探测 ${formatNumber(files)} 个文件</div>
+          ${workerDir
+            ? `<div class="copy-line">
+                <code data-harness-claude-bridge-dir>${esc(workerDir)}</code>
+                <button type="button" class="copy-btn harness-copy-btn" aria-label="复制 claude-hub-bridge 目录" title="复制 claude-hub-bridge 目录">${ICONS.copy}</button>
+              </div>`
+            : '<div class="harness-dsh-missing">未探测到 claude-hub-bridge 释放目录</div>'}
+        </div>
+        <div class="harness-dsh-meta">托管状态：${harnessRunnerStatusBadgeHtml('claude_code')} · 桥接实时事件流：${harnessBridgeBadgeHtml('claude_bridge')}</div>
+      </div>
+      ${harnessRunnerConsoleHtml('claude_code', item, harnessCanWrite())}
+      <div class="harness-detail-actions">
+        <button type="button" class="btn btn--sm btn--danger-ghost" data-harness-action="uninstall"${readonlyAttrs}>卸载 Claude 配置与桥接</button>
+        <span class="harness-detail-hint">卸载会先备份 MCP 配置、Skill 与 claude-hub-bridge（如已释放）</span>
+      </div>
+      <details class="harness-troubleshoot">
+        <summary>排障路径与降级/启动命令</summary>
+        <div class="harness-troubleshoot-body">
+          <p>claude-hub-bridge 目录：<code>${esc(workerDir || '（未探测到）')}</code>；释放状态：${esc(workerText)}</p>
+          <p>降级手动启动命令（仅极端排障；正常由托管器自动拉起）：</p>
+          <div class="copy-line">
+            <code data-harness-claude-worker-cmd>${esc(workerCmd || '（尚未释放 claude-hub-bridge，请先执行一键装配）')}</code>
+            <button type="button" class="copy-btn harness-copy-btn" aria-label="复制 Claude Worker 启动命令" title="复制 Claude Worker 启动命令">${ICONS.copy}</button>
+          </div>
+          <p>手动启动前可用环境变量指定目录与运行参数：<code>CLAUDE_CONFIG_DIR</code>（或自定义目录覆写）、<code>AGENT_HUB_CLAUDE_MODEL</code>、<code>AGENT_HUB_CLAUDE_EFFORT</code>、<code>AGENT_HUB_CLAUDE_PERMISSION_MODE</code>。</p>
+          <p>排障：桥接使用临时单包 MCP 配置与 --strict-mcp-config，默认 --permission-mode bypassPermissions，不改写用户配置文件；托管状态为「缺少前置」时确认 node 与 Claude CLI 已探测、claude-hub-bridge 已释放；「启动异常」时展开「查看托管日志」核对最近 stderr，或点「重启托管」。</p>
+        </div>
+      </details>
+    </div>`;
   }
 
   function harnessDshDetailHtml(item, seats) {
@@ -3933,8 +4605,9 @@
               </div>`
             : '<div class="harness-dsh-missing">未探测到 Pi CLI（pi / pi.cmd / pi.exe），可由 AGENT_HUB_PI_CMD 指定</div>'}
         </div>
-        <div class="harness-dsh-meta">桥接实时事件流：${harnessBridgeBadgeHtml('pi_bridge')} · 内嵌 10 个运行期文件（不含 test/ 与 test-kit/）</div>
+        <div class="harness-dsh-meta">托管状态：${harnessRunnerStatusBadgeHtml('pi_agent')} · 桥接实时事件流：${harnessBridgeBadgeHtml('pi_bridge')} · 内嵌 10 个运行期文件（不含 test/ 与 test-kit/）</div>
       </div>
+      ${harnessRunnerConsoleHtml('pi_agent', item, harnessCanWrite())}
       <div class="harness-detail-actions">
         <button type="button" class="btn btn--sm btn--danger-ghost" data-harness-action="uninstall"${readonlyAttrs}>卸载 Pi 扩展与 Skill</button>
         <span class="harness-detail-hint">卸载会先备份扩展目录与对应 Skill</span>
@@ -3942,7 +4615,7 @@
       <details class="harness-troubleshoot">
         <summary>排障路径与降级/启动命令</summary>
         <div class="harness-troubleshoot-body">
-          <p>启动 Pi Agent 交付席 Worker：</p>
+          <p>降级手动启动 Pi Agent 交付席 Worker（仅极端排障；正常勾选 Pi Agent 后由托管器自动拉起）：</p>
           <div class="copy-line">
             <code data-harness-pi-worker-cmd>${esc(workerCmd)}</code>
             <button type="button" class="copy-btn harness-copy-btn" aria-label="复制 Worker 启动命令" title="复制 Worker 启动命令">${ICONS.copy}</button>
@@ -3952,7 +4625,7 @@
             <code data-harness-pi-extension-cmd>${esc(extensionCmd)}</code>
             <button type="button" class="copy-btn harness-copy-btn" aria-label="复制扩展手动加载命令" title="复制扩展手动加载命令">${ICONS.copy}</button>
           </div>
-          <p>排障：普通交互式 pi 会话保持静默，仅保留 /hub 查询；托管交付由 Worker 注入 AGENT_HUB_WORK_PACKAGE_ID 后拉起 pi --mode rpc；Worker 通过 ?client=pi_bridge 自动抢单，若未抢单请检查交付席池是否勾选 Pi Agent 与 SSE 订阅数。</p>
+          <p>排障：普通交互式 pi 会话保持静默，仅保留 /hub 查询；托管交付由 Worker 注入 AGENT_HUB_WORK_PACKAGE_ID 后拉起 pi --mode rpc；Worker 通过 ?client=pi_bridge 自动抢单，若未抢单请检查交付席池是否勾选 Pi Agent、托管状态与 SSE 订阅数。托管状态为「缺少前置」时确认 node 与 Pi CLI 已探测、扩展已释放；「启动异常」时展开「查看托管日志」核对最近 stderr，或点「重启托管」。</p>
         </div>
       </details>
     </div>`;
@@ -3973,7 +4646,7 @@
               </div>`
             : '<div class="harness-dsh-missing">未探测到配置文件路径</div>'}
         </div>
-        <div class="harness-dsh-meta">装配写入 MCP 条目与对应席位 Skill；预览可先查看将写入的片段。</div>
+        <div class="harness-dsh-meta">${id === 'antigravity' ? '手动 MCP 接入：仅 MCP + Skill，不自动抢单；勾选后也不会由托管器拉起 Worker。 ' : ''}装配写入 MCP 条目与对应席位 Skill；预览可先查看将写入的片段。</div>
       </div>
       <div class="harness-detail-actions">
         <button type="button" class="btn btn--sm btn--danger-ghost" data-harness-action="uninstall"${readonlyAttrs}>卸载配置</button>
@@ -4033,10 +4706,21 @@
       else badges.push('<span class="badge">扩展未释放</span>');
       badges.push(harnessBridgeBadgeHtml('pi_bridge'));
     }
+    if ((id === 'codex_cli' || id === 'claude_code') && item.worker && typeof item.worker === 'object') {
+      const bridgeName = id === 'codex_cli' ? 'codex-hub-bridge' : 'claude-hub-bridge';
+      if (item.worker.released) badges.push(`<span class="badge badge--ok">${bridgeName} 已释放</span>`);
+      else if (item.worker.installed) badges.push(`<span class="badge badge--warn">${bridgeName} 需更新</span>`);
+      else badges.push(`<span class="badge">${bridgeName} 未释放</span>`);
+      badges.push(harnessBridgeBadgeHtml(id === 'codex_cli' ? 'codex_bridge' : 'claude_bridge'));
+    }
+    if (HARNESS_RUNNER_IDS.includes(id)) badges.push(harnessRunnerStatusBadgeHtml(id));
+    if (id === 'antigravity') badges.push('<span class="badge badge--warn">仅 MCP · 不自动抢单</span>');
 
     let detailHtml;
     if (id === 'dsh_desktop') detailHtml = harnessDshDetailHtml(item, seats);
     else if (id === 'pi_agent') detailHtml = harnessPiDetailHtml(item, seats);
+    else if (id === 'codex_cli') detailHtml = harnessCodexDetailHtml(item, seats);
+    else if (id === 'claude_code') detailHtml = harnessClaudeDetailHtml(item, seats);
     else detailHtml = harnessGenericDetailHtml(item);
 
     const readonlyAttrs = canWrite ? '' : ' disabled title="请在桌面端主窗口内嵌模式下执行"';
@@ -4231,10 +4915,10 @@
     });
 
     const seatState = harnessSeatsState();
-    const dirty = harnessDraftDirty(seatState);
+    const dirty = harnessDraftDirty(seatState) || harnessRunnerDirty();
     const readOnlyCallout = canWrite ? '' : `<div class="warn-callout harness-readonly">
       <strong>请在桌面端主窗口内嵌模式下执行一键写入</strong>
-      <span>当前为只读模式：可查看探测状态、预览改动并复制配置，写入与席位保存已禁用</span>
+      <span>当前为只读模式：可查看探测状态、托管状态与日志、预览改动并复制配置；一键写入、席位保存、托管参数修改与暂停/重启按钮均已禁用</span>
     </div>`;
     const cliMissing = status.cli_exists === false
       ? '<div class="warn-callout harness-head-alert harness-cli-missing">未找到 agent-hub.exe，写入的 MCP 配置可能无法启动</div>'
@@ -4262,8 +4946,8 @@
               <select class="select harness-seat-select" id="harness-seat-architect" data-harness-seat="architect">${harnessSeatOptionsHtml(seatState.architect)}</select>
             </div>
             <div class="harness-seat harness-seat--pool">
-              <span class="harness-seat-label" id="harness-pool-label">交付席执行池（多选胶囊，至少 1 个）</span>
-              <div class="harness-pool" role="group" aria-labelledby="harness-pool-label">${harnessPoolChipsHtml(seatState)}</div>
+              <span class="harness-seat-label" id="harness-pool-label">交付席执行池（自动交付 + 手动 MCP，至少 1 个）</span>
+              ${harnessPoolChipsHtml(seatState)}
             </div>
             <div class="harness-save">
               <button type="button" class="btn btn--primary harness-save-btn" data-harness-save${saveDisabled}>保存席位指派</button>
@@ -4274,6 +4958,7 @@
           <p class="harness-strategy" data-harness-strategy>并发策略：${esc(harnessPoolStrategyText(seatState))}</p>
         </section>
         <div class="harness-list">${rowsHtml}</div>
+        <datalist id="harness-effort-list">${HARNESS_EFFORT_OPTIONS.map((option) => `<option value="${esc(option)}"></option>`).join('')}</datalist>
       </div>
     </div>`;
 
@@ -4305,6 +4990,7 @@
 
     bindHarnessEvents();
     updateHarnessBridgeBadge();
+    if (status.seats) updateDeliverySeatsFromStatus(status);
   }
 
   function harnessCopySource(button) {
@@ -4335,6 +5021,116 @@
     const ok = await copyText(value);
     if (ok) toast('已复制。', 'success');
     else toast('复制失败，请手动选择文本复制。', 'error');
+  }
+
+  function updateHarnessSaveState() {
+    const dialog = $('#harness-dialog');
+    if (!dialog || !harnessUi.status) return;
+    const node = dialog.querySelector('[data-harness-save-state]');
+    if (!node) return;
+    const dirty = harnessDraftDirty(harnessSeatsState()) || harnessRunnerDirty();
+    node.textContent = dirty ? '有未保存改动' : '已与保存的编排一致';
+  }
+
+  async function refreshHarnessRunners() {
+    if (!harnessUi.status) return;
+    try {
+      const data = await harnessApi('/api/runners/status');
+      if (!data || !Array.isArray(data.runners)) return;
+      const changed = JSON.stringify(data) !== JSON.stringify(harnessUi.runners);
+      harnessUi.runners = data;
+      harnessUi.runnersError = null;
+      if (changed && harnessUi.status) renderHarnessDialog();
+    } catch (error) {
+      harnessUi.runnersError = errorMessage(error);
+      if (harnessUi.status) renderHarnessDialog();
+    }
+  }
+
+  async function loadRunnerLogs(id, force = false) {
+    if (!HARNESS_RUNNER_IDS.includes(id)) return;
+    const existing = harnessUi.runnerLogs[id];
+    if (existing && existing.loading) return;
+    if (!force && existing && existing.payload) return;
+    harnessUi.runnerLogs[id] = { ...(existing || {}), loading: true, error: null };
+    if (harnessUi.status) renderHarnessDialog();
+    try {
+      const payload = await harnessApi(`/api/runners/${encodeURIComponent(id)}/logs`);
+      harnessUi.runnerLogs[id] = { loading: false, error: null, payload };
+    } catch (error) {
+      harnessUi.runnerLogs[id] = { loading: false, error: errorMessage(error), payload: null };
+    }
+    if (harnessUi.status) renderHarnessDialog();
+  }
+
+  async function handleHarnessRunnerAction(id, action, button) {
+    if (!HARNESS_RUNNER_IDS.includes(id) || !button) return;
+    if (action === 'logs') {
+      await loadRunnerLogs(id, true);
+      return;
+    }
+    if (action === 'refresh') {
+      await refreshHarnessRunners();
+      return;
+    }
+    if (!harnessCanWrite()) return;
+    const payload = harnessUi.runners;
+    if (!payload || payload.enabled !== true) {
+      toast('托管器在当前模式已禁用（--smoke 或未启用桌面托管）', 'warn');
+      return;
+    }
+    if (button.disabled) return;
+    harnessUi.runnerBusy[id] = true;
+    renderHarnessDialog();
+    try {
+      if (action === 'toggle') {
+        const result = await harnessApi(`/api/runners/${encodeURIComponent(id)}/toggle`, { method: 'POST' });
+        const info = result && Array.isArray(result.runners)
+          ? result.runners.find((entry) => entry && entry.id === id)
+          : null;
+        if (result && Array.isArray(result.runners)) harnessUi.runners = result;
+        if (info && harnessUi.status && harnessUi.status.seats) {
+          const configs = harnessUi.status.seats.runner_configs && typeof harnessUi.status.seats.runner_configs === 'object'
+            ? harnessUi.status.seats.runner_configs
+            : {};
+          const prev = configs[id] && typeof configs[id] === 'object' ? configs[id] : {};
+          harnessUi.status.seats.runner_configs = {
+            ...configs,
+            [id]: { ...prev, paused: Boolean(info.effective_config && info.effective_config.paused) },
+          };
+        }
+        const pausedNow = Boolean(info && info.effective_config && info.effective_config.paused);
+        toast(pausedNow ? '已暂停托管，Worker 已停止' : '已恢复托管', 'success');
+      } else if (action === 'restart') {
+        const result = await harnessApi(`/api/runners/${encodeURIComponent(id)}/restart`, { method: 'POST' });
+        if (result && Array.isArray(result.runners)) harnessUi.runners = result;
+        toast('已请求重启托管', 'success');
+      }
+      delete harnessUi.runnerLogs[id];
+    } catch (error) {
+      toast(`托管操作失败：${errorMessage(error)}`, 'error');
+    } finally {
+      delete harnessUi.runnerBusy[id];
+      if (harnessUi.status) renderHarnessDialog();
+    }
+  }
+
+  function resetHarnessDialogState() {
+    harnessUi.preview = null;
+    harnessUi.dshDraft = undefined;
+    harnessUi.codexDraft = undefined;
+    harnessUi.claudeDraft = undefined;
+    harnessUi.architectDraft = undefined;
+    harnessUi.techLeadsDraft = undefined;
+    harnessUi.expanded = {};
+    harnessUi.status = null;
+    harnessUi.runners = null;
+    harnessUi.runnersError = null;
+    harnessUi.seatsStored = null;
+    harnessUi.runnerDrafts = {};
+    harnessUi.runnerLogs = {};
+    harnessUi.runnerLogsOpen = {};
+    harnessUi.runnerBusy = {};
   }
 
   function bindHarnessEvents() {
@@ -4378,6 +5174,7 @@
         if (next) harnessUi.expanded[id] = true;
         else delete harnessUi.expanded[id];
         renderHarnessDialog();
+        if (next && HARNESS_RUNNER_IDS.includes(id)) refreshHarnessRunners();
       });
     });
     const reprobe = dialog.querySelector('[data-harness-reprobe]');
@@ -4386,8 +5183,56 @@
     if (dshInput) {
       dshInput.addEventListener('input', () => {
         harnessUi.dshDraft = dshInput.value;
+        updateHarnessSaveState();
       });
     }
+    const codexInput = dialog.querySelector('#harness-codex-home');
+    if (codexInput) {
+      codexInput.addEventListener('input', () => {
+        harnessUi.codexDraft = codexInput.value;
+        updateHarnessSaveState();
+      });
+    }
+    const claudeInput = dialog.querySelector('#harness-claude-config-dir');
+    if (claudeInput) {
+      claudeInput.addEventListener('input', () => {
+        harnessUi.claudeDraft = claudeInput.value;
+        updateHarnessSaveState();
+      });
+    }
+    dialog.querySelectorAll('[data-harness-runner-field]').forEach((input) => {
+      const runnerId = input.getAttribute('data-runner-id') || '';
+      const field = input.getAttribute('data-harness-runner-field') || '';
+      if (!HARNESS_RUNNER_IDS.includes(runnerId) || !['model', 'thinking_effort', 'permission_mode'].includes(field)) return;
+      const capture = () => {
+        const draft = { ...(harnessUi.runnerDrafts[runnerId] || {}) };
+        draft[field] = input.value;
+        harnessUi.runnerDrafts[runnerId] = draft;
+        updateHarnessSaveState();
+      };
+      input.addEventListener('input', capture);
+      input.addEventListener('change', capture);
+    });
+    dialog.querySelectorAll('[data-harness-runner-action]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const runnerId = button.getAttribute('data-runner-id') || '';
+        const action = button.getAttribute('data-harness-runner-action') || '';
+        handleHarnessRunnerAction(runnerId, action, button);
+      });
+    });
+    dialog.querySelectorAll('[data-harness-runner-logs]').forEach((details) => {
+      details.addEventListener('toggle', () => {
+        const runnerId = details.getAttribute('data-harness-runner-logs') || '';
+        if (!runnerId) return;
+        if (details.open) {
+          harnessUi.runnerLogsOpen[runnerId] = true;
+          const existing = harnessUi.runnerLogs[runnerId];
+          if (!existing || (!existing.payload && !existing.loading) || existing.error) loadRunnerLogs(runnerId, true);
+        } else {
+          delete harnessUi.runnerLogsOpen[runnerId];
+        }
+      });
+    });
     dialog.querySelectorAll('[data-harness-action]').forEach((button) => {
       button.addEventListener('click', () => {
         const card = button.closest('[data-harness-id]');
@@ -4409,18 +5254,21 @@
     const dialog = $('#harness-dialog');
     if (!dialog) return;
     if (!dialog.open) dialog.showModal();
-    harnessUi.preview = null;
-    harnessUi.dshDraft = undefined;
-    harnessUi.architectDraft = undefined;
-    harnessUi.techLeadsDraft = undefined;
-    harnessUi.expanded = {};
-    harnessUi.status = null;
+    resetHarnessDialogState();
     const seq = ++harnessUi.seq;
     renderHarnessLoading();
     try {
-      const status = await harnessApi('/api/harness/status');
+      const [status, runnersResult, seatsResult] = await Promise.all([
+        harnessApi('/api/harness/status'),
+        harnessApi('/api/runners/status').then((data) => ({ data })).catch((error) => ({ error })),
+        harnessApi('/api/harness/seats').then((data) => ({ data })).catch((error) => ({ error })),
+      ]);
       if (seq !== harnessUi.seq || !dialog.open) return;
       harnessUi.status = status;
+      harnessUi.runners = runnersResult && runnersResult.data ? runnersResult.data : null;
+      harnessUi.runnersError = runnersResult && runnersResult.error ? errorMessage(runnersResult.error) : null;
+      harnessUi.seatsStored = seatsResult && seatsResult.data ? seatsResult.data : null;
+      updateDeliverySeatsFromStatus(status);
       renderHarnessDialog();
     } catch (error) {
       if (seq !== harnessUi.seq || !dialog.open) return;
@@ -4505,7 +5353,10 @@
       });
       if (seq !== harnessUi.seq) return;
       const backups = result && Array.isArray(result.backups) ? result.backups : [];
-      if (result && result.status) harnessUi.status = result.status;
+      if (result && result.status) {
+        harnessUi.status = result.status;
+        updateDeliverySeatsFromStatus(result.status);
+      }
       const steps = result && Array.isArray(result.manual_steps) ? result.manual_steps : [];
       const plan = harnessPluginPlan(steps);
       if (preview.harness === 'dsh_desktop' && (plan.devProtected || plan.degraded)) {
@@ -4523,6 +5374,7 @@
         harnessUi.preview = null;
       }
       renderHarnessDialog();
+      refreshHarnessRunners();
     });
   }
 
@@ -4534,7 +5386,11 @@
       ? '将先自动备份，再卸载 DSH 桥接插件并移除对应 Skill（开发态链接会保留）'
       : harnessId === 'pi_agent'
         ? '将先自动备份，再移除对应 Skill 与 pi-hub-bridge 扩展目录'
-        : '将先自动备份，再移除 MCP 配置与对应 Skill';
+        : harnessId === 'codex_cli'
+          ? '将先自动备份，再移除 Codex MCP 配置、Skill 与 codex-hub-bridge 目录'
+          : harnessId === 'claude_code'
+            ? '将先自动备份，再移除 Claude MCP 配置、Skill 与 claude-hub-bridge 目录'
+            : '将先自动备份，再移除 MCP 配置与对应 Skill';
     const confirmed = window.confirm(`确认卸载 ${label} 的 Agent Hub 配置？${scopeText}。`);
     if (!confirmed) return;
     const seat = harnessUninstallSeat(harnessId);
@@ -4548,7 +5404,10 @@
       if (seq !== harnessUi.seq) return;
       const backups = result && Array.isArray(result.backups) ? result.backups : [];
       toast(`已卸载，已备份 ${backups.length} 个文件`, 'success');
-      if (result && result.status) harnessUi.status = result.status;
+      if (result && result.status) {
+        harnessUi.status = result.status;
+        updateDeliverySeatsFromStatus(result.status);
+      }
       const steps = result && Array.isArray(result.manual_steps) ? result.manual_steps : [];
       if (steps.length) {
         harnessUi.preview = {
@@ -4563,6 +5422,7 @@
         harnessUi.preview = null;
       }
       renderHarnessDialog();
+      refreshHarnessRunners();
     });
   }
 
@@ -4579,6 +5439,9 @@
     const dshHome = harnessDshHomeValue();
     const body = { architect, tech_leads: techLeads, dsh_home: dshHome };
     if (typeof seats.pi_agent_dir === 'string') body.pi_agent_dir = seats.pi_agent_dir;
+    body.codex_home = harnessCodexHomeValue() || null;
+    body.claude_config_dir = harnessClaudeConfigDirValue() || null;
+    body.runner_configs = harnessRunnerConfigsPayload();
     const seq = harnessUi.seq;
     await withButtonTask(trigger || null, async () => {
       const result = await harnessApi('/api/harness/seats', {
@@ -4588,11 +5451,30 @@
       if (seq !== harnessUi.seq || !harnessUi.status) return;
       if (result && result.seats) {
         harnessUi.status.seats = { ...seats, ...result.seats };
+        harnessUi.seatsStored = {
+          ...(harnessUi.seatsStored || {}),
+          seats: { ...(seats), ...result.seats },
+        };
       }
       harnessUi.dshDraft = undefined;
+      harnessUi.codexDraft = undefined;
+      harnessUi.claudeDraft = undefined;
       harnessUi.architectDraft = undefined;
       harnessUi.techLeadsDraft = undefined;
-      toast('席位指派已保存', 'success');
+      harnessUi.runnerDrafts = {};
+      harnessUi.runnerLogs = {};
+      harnessUi.runnerLogsOpen = {};
+      updateDeliverySeatsFromStatus(harnessUi.status);
+      try {
+        const runners = await harnessApi('/api/runners/status');
+        if (runners && Array.isArray(runners.runners)) {
+          harnessUi.runners = runners;
+          harnessUi.runnersError = null;
+        }
+      } catch (error) {
+        harnessUi.runnersError = errorMessage(error);
+      }
+      toast('席位指派已保存，托管参数已随配置平滑重启生效', 'success');
       renderHarnessDialog();
     });
   }
@@ -4620,12 +5502,7 @@
     dialogsOutsideClick(dialog);
     dialog.addEventListener('close', () => {
       harnessUi.seq += 1;
-      harnessUi.preview = null;
-      harnessUi.dshDraft = undefined;
-      harnessUi.architectDraft = undefined;
-      harnessUi.techLeadsDraft = undefined;
-      harnessUi.expanded = {};
-      harnessUi.status = null;
+      resetHarnessDialogState();
       dialog.innerHTML = '';
     });
   }
@@ -4637,6 +5514,14 @@
   function handleActionClick(event) {
     const target = event.target instanceof Element ? event.target : null;
     if (!target) return;
+    if (state.usagePanelOpen && !target.closest('.usage-panel') && !target.closest('[data-action="toggle-usage-panel"]')) {
+      state.usagePanelOpen = false;
+      renderInitiativeToolbar();
+    }
+    if (state.initiativeMoreOpen && !target.closest('.initiative-more-wrap')) {
+      state.initiativeMoreOpen = false;
+      renderInitiativeToolbar();
+    }
     const trigger = target.closest('[data-action]');
     if (!trigger) return;
     if (trigger.disabled) return;
@@ -4665,6 +5550,26 @@
         break;
       case 'toggle-column':
         toggleColumn(trigger.dataset.column);
+        break;
+      case 'toggle-empty-columns':
+        toggleEmptyColumns();
+        break;
+      case 'toggle-usage-panel':
+        state.initiativeMoreOpen = false;
+        state.usagePanelOpen = !state.usagePanelOpen;
+        renderInitiativeToolbar();
+        break;
+      case 'close-usage-panel':
+        state.usagePanelOpen = false;
+        renderInitiativeToolbar();
+        break;
+      case 'toggle-initiative-more':
+        state.usagePanelOpen = false;
+        state.initiativeMoreOpen = !state.initiativeMoreOpen;
+        renderInitiativeToolbar();
+        break;
+      case 'toggle-inbox-from-pill':
+        setInboxExpanded(!state.inboxExpanded);
         break;
       case 'filter-initiative': {
         const raw = trigger.dataset.initiativeId;
@@ -4714,11 +5619,15 @@
         break;
       }
       case 'cancel-initiative': {
+        state.initiativeMoreOpen = false;
+        renderInitiativeToolbar();
         const id = Number(trigger.dataset.initiativeId);
         if (Number.isFinite(id)) confirmCancelInitiative(id);
         break;
       }
       case 'cleanup-initiative': {
+        state.initiativeMoreOpen = false;
+        renderInitiativeToolbar();
         const id = Number(trigger.dataset.initiativeId);
         if (Number.isFinite(id)) confirmCleanupInitiative(id);
         break;
@@ -5037,6 +5946,12 @@
       return;
     }
     if (event.key === 'Escape') {
+      if (!anyDialog && (state.usagePanelOpen || state.initiativeMoreOpen)) {
+        state.usagePanelOpen = false;
+        state.initiativeMoreOpen = false;
+        renderInitiativeToolbar();
+        return;
+      }
       if (!anyDialog && state.inboxExpanded) {
         state.inboxExpanded = false;
         renderInbox();
@@ -5195,8 +6110,13 @@
   }
 
   function start() {
+    if (document.getElementById('panel-bridge-cluster')) {
+      startPanelBridgeBadge();
+      return;
+    }
     materializeBootMark();
     initKpiStrip();
+    initAutoCollapseEmpty();
     initSidebarState();
     applyStoredTheme();
     state.pendingDeepLink = parseDeepLink(window.location.search);
@@ -5206,6 +6126,7 @@
     wireStaticControls();
     document.addEventListener('click', handleActionClick);
     document.addEventListener('keydown', handleActionKeydown);
+    loadDeliverySeats();
     loadInitial();
   }
 

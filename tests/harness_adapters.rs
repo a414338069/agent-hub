@@ -1,18 +1,19 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use agent_hub::harness::adapters::ExtensionStatus;
+use agent_hub::harness::adapters::validate_pi_agent_dir;
 use agent_hub::harness::assets::{
     BRIDGE_RUNTIME_FILE_COUNT, EmbeddedBridge, EmbeddedSkills, bridge_files, render_bridge_patch,
     skill_source,
 };
-use agent_hub::harness::adapters::ExtensionStatus;
 use agent_hub::harness::env::parse_dsh_install_location;
 use agent_hub::harness::{
-    ChangeAction, HarnessEnv, HarnessError, HarnessId, SeatPrefs, SeatRole, apply, load_prefs,
-    local_timestamp, plan_apply, plan_uninstall, probe, probe_all, save_prefs, uninstall,
-    validate_dsh_home,
+    ChangeAction, CliTool, DetectOptions, DetectedClis, HarnessEnv, HarnessError, HarnessId,
+    RunnerConfig, SeatPrefs, SeatRole, apply, load_prefs, local_timestamp, plan_apply,
+    plan_uninstall, probe, probe_all, save_prefs, uninstall, validate_claude_config_dir,
+    validate_codex_home, validate_dsh_home,
 };
-use agent_hub::harness::adapters::validate_pi_agent_dir;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -200,7 +201,7 @@ fn model_ids_seats_and_prefs_round_trip() {
         (HarnessId::Antigravity, "antigravity", "Antigravity"),
         (HarnessId::DshDesktop, "dsh_desktop", "DSH Desktop"),
         (HarnessId::ClaudeCode, "claude_code", "Claude Code"),
-        (HarnessId::CodexCli, "codex_cli", "Codex CLI"),
+        (HarnessId::CodexCli, "codex_cli", "Codex（Desktop / CLI）"),
         (HarnessId::PiAgent, "pi_agent", "Pi Agent"),
     ];
     for (id, text, label) in expected {
@@ -1696,10 +1697,12 @@ fn end_to_end_apply_probe_uninstall_all_harnesses() {
                     Some(true)
                 );
                 assert!(status.extension.is_none());
+                assert!(status.worker.is_none());
             }
             HarnessId::PiAgent => {
                 assert!(status.mcp.is_none(), "Pi Agent has no MCP configuration file");
                 assert_eq!(status.bridge, None);
+                assert!(status.worker.is_none());
                 assert!(status.cli_path.is_none());
                 let extension = status.extension.as_ref().expect("extension status");
                 assert_eq!(
@@ -1718,6 +1721,26 @@ fn end_to_end_apply_probe_uninstall_all_harnesses() {
                 assert_eq!(status.bridge, None);
                 assert!(status.extension.is_none());
                 assert!(status.cli_path.is_none());
+                if status.harness == HarnessId::CodexCli || status.harness == HarnessId::ClaudeCode {
+                    let (dir, label) = if status.harness == HarnessId::CodexCli {
+                        (
+                            env.local_appdata.join("agent-hub").join("codex-hub-bridge"),
+                            "Codex CLI",
+                        )
+                    } else {
+                        (
+                            env.local_appdata.join("agent-hub").join("claude-hub-bridge"),
+                            "Claude Code",
+                        )
+                    };
+                    let worker = status.worker.as_ref().expect("bridge worker status");
+                    assert_eq!(worker.dir, dir);
+                    assert!(worker.installed);
+                    assert_eq!(worker.files, 9, "{label} releases 9 runtime files");
+                    assert!(worker.released, "embedded bridge matches the release");
+                } else {
+                    assert!(status.worker.is_none());
+                }
             }
         }
     }
@@ -1750,6 +1773,68 @@ fn end_to_end_apply_probe_uninstall_all_harnesses() {
                     2,
                     "Pi Agent uninstall removes skill + extension dir: {:?}",
                     outcome.removed
+                );
+            }
+            HarnessId::CodexCli => {
+                assert!(
+                    outcome
+                        .manual_steps
+                        .iter()
+                        .any(|step| step.contains("codex-hub-bridge")),
+                    "Codex CLI uninstall explains the worker removal: {:?}",
+                    outcome.manual_steps
+                );
+                assert_eq!(
+                    outcome.removed.len(),
+                    3,
+                    "Codex CLI uninstall updates MCP config, removes skill + worker dir: {:?}",
+                    outcome.removed
+                );
+                assert!(outcome.removed.iter().any(|change| {
+                    change.action == ChangeAction::Delete
+                        && change.path == env.local_appdata.join("agent-hub").join("codex-hub-bridge")
+                }));
+                let worker_backup_root = env
+                    .local_appdata
+                    .join("agent-hub")
+                    .join("backups")
+                    .join("bridges")
+                    .join("codex_cli");
+                assert_eq!(
+                    collect_files(&worker_backup_root).len(),
+                    9,
+                    "Codex CLI uninstall backs up all 9 worker runtime files"
+                );
+            }
+            HarnessId::ClaudeCode => {
+                assert!(
+                    outcome
+                        .manual_steps
+                        .iter()
+                        .any(|step| step.contains("claude-hub-bridge")),
+                    "Claude Code uninstall explains the worker removal: {:?}",
+                    outcome.manual_steps
+                );
+                assert_eq!(
+                    outcome.removed.len(),
+                    3,
+                    "Claude Code uninstall updates MCP config, removes skill + worker dir: {:?}",
+                    outcome.removed
+                );
+                assert!(outcome.removed.iter().any(|change| {
+                    change.action == ChangeAction::Delete
+                        && change.path == env.local_appdata.join("agent-hub").join("claude-hub-bridge")
+                }));
+                let worker_backup_root = env
+                    .local_appdata
+                    .join("agent-hub")
+                    .join("backups")
+                    .join("bridges")
+                    .join("claude_code");
+                assert_eq!(
+                    collect_files(&worker_backup_root).len(),
+                    9,
+                    "Claude Code uninstall backs up all 9 worker runtime files"
                 );
             }
             _ => {
@@ -1796,6 +1881,7 @@ fn end_to_end_apply_probe_uninstall_all_harnesses() {
                 assert!(!extension.installed);
                 assert_eq!(extension.files, 0);
                 assert!(!extension.released);
+                assert!(status.worker.is_none());
             }
             _ => {
                 let mcp = status.mcp.as_ref().expect("MCP status");
@@ -1803,12 +1889,27 @@ fn end_to_end_apply_probe_uninstall_all_harnesses() {
                 assert_eq!(mcp.configured_url, None);
                 let config_path = mcp_config_path(&env, status.harness);
                 match status.harness {
-                    HarnessId::CodexCli => {
-                        let text = fs::read_to_string(&config_path).expect("TOML after uninstall");
-                        assert!(!text.contains("agent-hub"));
-                        assert!(!text.contains("mcp_servers"));
+                    HarnessId::CodexCli | HarnessId::ClaudeCode => {
+                        if status.harness == HarnessId::CodexCli {
+                            let text =
+                                fs::read_to_string(&config_path).expect("TOML after uninstall");
+                            assert!(!text.contains("agent-hub"));
+                            assert!(!text.contains("mcp_servers"));
+                        } else {
+                            let json = parse_json(&config_path);
+                            let servers = json
+                                .get("mcpServers")
+                                .and_then(Value::as_object)
+                                .expect("mcpServers object remains");
+                            assert!(!servers.contains_key("agent-hub"));
+                        }
+                        let worker = status.worker.as_ref().expect("bridge worker status");
+                        assert!(!worker.installed);
+                        assert_eq!(worker.files, 0);
+                        assert!(!worker.released);
                     }
                     _ => {
+                        assert!(status.worker.is_none());
                         let json = parse_json(&config_path);
                         let servers = json
                             .get("mcpServers")
@@ -2657,4 +2758,589 @@ fn dsh_missing_cli_degrades_to_manual_steps() {
         collect_files(&bridge_dir(&env)).len(),
         BRIDGE_RUNTIME_FILE_COUNT
     );
+}
+
+#[test]
+fn prefs_legacy_json_stays_compatible_with_new_directory_and_runner_fields() {
+    let legacy =
+        serde_json::from_str::<SeatPrefs>(r#"{"architect":"antigravity","tech_lead":"codex_cli"}"#)
+            .expect("legacy prefs without new fields parse");
+    assert_eq!(legacy.codex_home, None);
+    assert_eq!(legacy.claude_config_dir, None);
+    assert!(legacy.runner_configs.is_empty());
+    let serialized = serde_json::to_value(&legacy).expect("serialize legacy prefs");
+    assert!(serialized.get("codex_home").is_none());
+    assert!(serialized.get("claude_config_dir").is_none());
+    assert!(serialized.get("runner_configs").is_none());
+
+    let defaults = SeatPrefs::default();
+    assert_eq!(defaults.codex_home, None);
+    assert_eq!(defaults.claude_config_dir, None);
+    assert!(defaults.runner_configs.is_empty());
+
+    let mut configs = std::collections::BTreeMap::new();
+    configs.insert(
+        HarnessId::PiAgent,
+        RunnerConfig {
+            model: Some("  claude-sonnet-4.5  ".to_owned()),
+            thinking_effort: Some("high".to_owned()),
+            permission_mode: Some("acceptEdits".to_owned()),
+            paused: true,
+        },
+    );
+    configs.insert(
+        HarnessId::CodexCli,
+        RunnerConfig {
+            model: Some("gpt-5.2-codex".to_owned()),
+            thinking_effort: None,
+            permission_mode: Some("workspace-write".to_owned()),
+            paused: false,
+        },
+    );
+    let normalized = SeatPrefs::normalize_runner_configs(configs).expect("valid runner configs");
+    assert_eq!(
+        normalized[&HarnessId::PiAgent].model.as_deref(),
+        Some("claude-sonnet-4.5"),
+        "model values are trimmed before persistence"
+    );
+    assert!(normalized[&HarnessId::PiAgent].paused);
+    assert_eq!(
+        normalized[&HarnessId::CodexCli].permission_mode.as_deref(),
+        Some("workspace-write")
+    );
+
+    let mut prefs = SeatPrefs::with_tech_leads(
+        HarnessId::ClaudeCode,
+        vec![HarnessId::CodexCli, HarnessId::PiAgent],
+        None,
+        None,
+    )
+    .expect("delivery pool");
+    prefs.codex_home = Some(PathBuf::from(r"D:\codex-home"));
+    prefs.claude_config_dir = Some(PathBuf::from(r"D:\claude-config"));
+    prefs.runner_configs = normalized.clone();
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let path = temp.path().join("harness-prefs.json");
+    save_prefs(&path, &prefs).expect("save prefs");
+    assert_eq!(load_prefs(&path), prefs);
+    let raw = fs::read_to_string(&path).expect("prefs text");
+    assert!(raw.ends_with('\n'));
+    assert!(raw.contains("\"codex_home\""));
+    assert!(raw.contains("\"claude_config_dir\""));
+    assert!(raw.contains("\"runner_configs\""));
+    assert!(raw.contains("\"pi_agent\""));
+    assert!(raw.contains("\"thinking_effort\": \"high\""));
+    assert!(raw.contains("\"paused\": true"));
+
+    // New fields deserialize with per-field defaults; missing `paused` is false.
+    let parsed = serde_json::from_str::<SeatPrefs>(
+        r#"{
+        "architect": "antigravity",
+        "tech_lead": "pi_agent",
+        "codex_home": "D:/codex",
+        "claude_config_dir": "D:/claude",
+        "runner_configs": {
+            "pi_agent": {"model": "m", "paused": true},
+            "claude_code": {"permission_mode": "auto"}
+        }
+    }"#,
+    )
+    .expect("new prefs parse");
+    assert_eq!(parsed.codex_home, Some(PathBuf::from("D:/codex")));
+    assert_eq!(parsed.claude_config_dir, Some(PathBuf::from("D:/claude")));
+    assert_eq!(
+        parsed.runner_configs[&HarnessId::PiAgent].model.as_deref(),
+        Some("m")
+    );
+    assert_eq!(
+        parsed.runner_configs[&HarnessId::PiAgent].thinking_effort,
+        None
+    );
+    assert!(parsed.runner_configs[&HarnessId::PiAgent].paused);
+    assert!(!parsed.runner_configs[&HarnessId::ClaudeCode].paused);
+    assert_eq!(
+        parsed.runner_configs[&HarnessId::ClaudeCode]
+            .permission_mode
+            .as_deref(),
+        Some("auto")
+    );
+
+    // Unknown harness keys and invalid field values are rejected.
+    assert!(
+        serde_json::from_str::<SeatPrefs>(
+            r#"{"architect":"antigravity","tech_lead":"pi_agent","runner_configs":{"unknown":{}}}"#
+        )
+        .is_err()
+    );
+    let bad_control = std::collections::BTreeMap::from([(
+        HarnessId::PiAgent,
+        RunnerConfig {
+            model: Some("bad\u{0007}model".into()),
+            ..RunnerConfig::default()
+        },
+    )]);
+    assert!(SeatPrefs::normalize_runner_configs(bad_control).is_err());
+    let blank = std::collections::BTreeMap::from([(
+        HarnessId::PiAgent,
+        RunnerConfig {
+            model: Some("   ".into()),
+            thinking_effort: Some(String::new()),
+            ..RunnerConfig::default()
+        },
+    )]);
+    let blank = SeatPrefs::normalize_runner_configs(blank).expect("blank normalizes to unset");
+    assert_eq!(blank[&HarnessId::PiAgent], RunnerConfig::default());
+    let long = std::collections::BTreeMap::from([(
+        HarnessId::CodexCli,
+        RunnerConfig {
+            model: Some("x".repeat(129)),
+            ..RunnerConfig::default()
+        },
+    )]);
+    assert!(SeatPrefs::normalize_runner_configs(long).is_err());
+
+    // New directory validators mirror dsh_home / pi_agent_dir validation.
+    assert_eq!(validate_codex_home(None).expect("none"), None);
+    assert_eq!(validate_codex_home(Some("  ")).expect("blank"), None);
+    assert!(matches!(
+        validate_codex_home(Some("relative/codex")),
+        Err(HarnessError::Validation(_))
+    ));
+    let abs_codex = temp.path().join("codex");
+    assert_eq!(
+        validate_codex_home(Some(&abs_codex.to_string_lossy())).expect("absolute codex"),
+        Some(abs_codex)
+    );
+    assert!(matches!(
+        validate_claude_config_dir(Some("relative/claude")),
+        Err(HarnessError::Validation(_))
+    ));
+    let abs_claude = temp.path().join("claude");
+    assert_eq!(
+        validate_claude_config_dir(Some(&abs_claude.to_string_lossy()))
+            .expect("absolute claude dir"),
+        Some(abs_claude)
+    );
+}
+
+#[test]
+fn env_resolve_codex_and_claude_directories_precedence() {
+    let home = Path::new(r"C:\Users\someone");
+    assert_eq!(
+        HarnessEnv::resolve_codex_home(
+            Some(r"D:\explicit-codex".into()),
+            Some(r"E:\env-codex".into()),
+            home,
+        ),
+        PathBuf::from(r"D:\explicit-codex")
+    );
+    assert_eq!(
+        HarnessEnv::resolve_codex_home(None, Some(r"E:\env-codex".into()), home),
+        PathBuf::from(r"E:\env-codex")
+    );
+    assert_eq!(
+        HarnessEnv::resolve_codex_home(None, Some("".into()), home),
+        home.join(".codex")
+    );
+    assert_eq!(
+        HarnessEnv::resolve_codex_home(None, None, home),
+        home.join(".codex")
+    );
+
+    assert_eq!(
+        HarnessEnv::resolve_claude_config_dir(
+            Some(r"D:\explicit-claude".into()),
+            Some(r"E:\env-claude".into()),
+            home,
+        ),
+        (PathBuf::from(r"D:\explicit-claude"), true)
+    );
+    assert_eq!(
+        HarnessEnv::resolve_claude_config_dir(None, Some(r"E:\env-claude".into()), home),
+        (PathBuf::from(r"E:\env-claude"), true)
+    );
+    assert_eq!(
+        HarnessEnv::resolve_claude_config_dir(None, Some("".into()), home),
+        (home.join(".claude"), false)
+    );
+    assert_eq!(
+        HarnessEnv::resolve_claude_config_dir(None, None, home),
+        (home.join(".claude"), false)
+    );
+}
+
+#[test]
+fn env_probe_clis_uses_preferred_env_and_fallback_dirs() {
+    let preferred = Path::new(r"D:\pref");
+    let env_dir_a = Path::new(r"D:\env-a");
+    let env_dir_b = Path::new(r"D:\env-b");
+    let fallback = Path::new(r"D:\fallback");
+    let env_path: std::ffi::OsString =
+        std::env::join_paths([env_dir_a, env_dir_b]).expect("join fake PATH");
+    let name = |tool: CliTool| tool.file_names()[0];
+    let node = preferred.join(name(CliTool::Node));
+    let codex = env_dir_a.join(name(CliTool::Codex));
+    let claude = fallback.join(name(CliTool::Claude));
+    let pi = env_dir_b.join(name(CliTool::Pi));
+    let expected = [node.clone(), codex.clone(), claude.clone(), pi.clone()];
+    let exists = |path: &Path| expected.iter().any(|candidate| candidate == path);
+    let clis = HarnessEnv::probe_clis(
+        Some(env_path),
+        &[preferred.to_path_buf()],
+        &[fallback.to_path_buf()],
+        &exists,
+    );
+    assert_eq!(clis.node.as_ref(), Some(&node));
+    assert_eq!(clis.codex.as_ref(), Some(&codex));
+    assert_eq!(clis.claude.as_ref(), Some(&claude));
+    assert_eq!(clis.pi.as_ref(), Some(&pi));
+
+    // Preferred directories win over the process PATH.
+    let preferred_codex = preferred.join(name(CliTool::Codex));
+    let found = HarnessEnv::resolve_cli_in(
+        &[preferred.to_path_buf(), env_dir_a.to_path_buf()],
+        CliTool::Codex,
+        &|path| path == preferred_codex.as_path() || path == codex.as_path(),
+    );
+    assert_eq!(found, Some(preferred_codex));
+
+    // Nothing exists: every tool is None; blank directories are ignored.
+    let empty = HarnessEnv::probe_clis(None, &[], &[], &|_| true);
+    assert_eq!(empty, DetectedClis::default());
+    assert_eq!(
+        HarnessEnv::resolve_cli_in(&[PathBuf::new()], CliTool::Node, &|_| true),
+        None
+    );
+}
+
+#[test]
+fn env_macos_probe_path_merges_login_shell_and_well_known_dirs() {
+    let home = Path::new("/Users/tester");
+    let login_path: std::ffi::OsString = std::env::join_paths([
+        "/opt/homebrew/bin",
+        "/Users/tester/.volta/bin",
+        "/custom/bin",
+    ])
+    .expect("join login PATH");
+    let nvm_root = home.join(".nvm").join("versions").join("node");
+    let list_dir = |dir: &Path| -> Vec<PathBuf> {
+        if dir == nvm_root.as_path() {
+            vec![dir.join("v24.1.0"), dir.join("v22.0.0")]
+        } else {
+            Vec::new()
+        }
+    };
+    let probe = HarnessEnv::macos_probe_path(Some(login_path), home, &list_dir);
+    assert_eq!(
+        probe.preferred,
+        vec![
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/Users/tester/.volta/bin"),
+            PathBuf::from("/custom/bin"),
+        ]
+    );
+    assert_eq!(
+        probe.fallback,
+        vec![
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+            home.join(".volta").join("bin"),
+            home.join(".local").join("bin"),
+            nvm_root.join("v22.0.0").join("bin"),
+            nvm_root.join("v24.1.0").join("bin"),
+        ],
+        "nvm version directories are sorted deterministically"
+    );
+
+    let env_path: std::ffi::OsString =
+        std::env::join_paths(["/usr/bin", "/custom/bin"]).expect("join env PATH");
+    assert_eq!(
+        probe.ordered(Some(env_path)),
+        vec![
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/Users/tester/.volta/bin"),
+            PathBuf::from("/custom/bin"),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/usr/local/bin"),
+            home.join(".local").join("bin"),
+            nvm_root.join("v22.0.0").join("bin"),
+            nvm_root.join("v24.1.0").join("bin"),
+        ],
+        "preferred entries first, then process PATH, then fallbacks, deduplicated"
+    );
+}
+
+#[test]
+fn env_detect_with_options_resolves_env_and_explicit_overrides_purely() {
+    let home = PathBuf::from(r"C:\Users\someone");
+    let temp = tempfile::tempdir().expect("tempdir");
+    let tool_dir = temp.path().join("tools");
+    let node = tool_dir.join(CliTool::Node.file_names()[0]);
+    let codex = tool_dir.join(CliTool::Codex.file_names()[0]);
+    let claude = tool_dir.join(CliTool::Claude.file_names()[0]);
+    let pi = tool_dir.join(CliTool::Pi.file_names()[0]);
+    let expected = [node.clone(), codex.clone(), claude.clone(), pi.clone()];
+    let exists = |path: &Path| {
+        path == tool_dir.as_path() || expected.iter().any(|candidate| candidate == path)
+    };
+    let env_path: std::ffi::OsString =
+        std::env::join_paths([tool_dir.clone()]).expect("join tool PATH");
+    let env_home: std::ffi::OsString = home.clone().into_os_string();
+    let (env, _) = HarnessEnv::detect_with_options(
+        HUB_URL,
+        &temp.path().join("hub.sqlite3"),
+        Some(temp.path().join("dsh-home")),
+        None,
+        None,
+        Some(env_home.clone()),
+        Some(temp.path().join("local").into_os_string()),
+        None,
+        Some(env_path),
+        DetectOptions {
+            env_codex_home: Some(temp.path().join("env-codex").into_os_string()),
+            env_claude_config_dir: Some(temp.path().join("env-claude").into_os_string()),
+            ..DetectOptions::default()
+        },
+        &exists,
+    );
+    assert_eq!(env.codex_home, temp.path().join("env-codex"));
+    assert_eq!(
+        env.codex_config_path(),
+        temp.path().join("env-codex").join("config.toml")
+    );
+    assert_eq!(env.claude_config_dir, temp.path().join("env-claude"));
+    assert!(env.claude_config_dir_custom);
+    assert_eq!(
+        env.claude_config_path(),
+        temp.path().join("env-claude").join(".claude.json")
+    );
+    assert_eq!(env.node_path.as_ref(), Some(&node));
+    assert_eq!(env.codex_cli_path.as_ref(), Some(&codex));
+    assert_eq!(env.claude_cli_path.as_ref(), Some(&claude));
+    assert_eq!(env.pi_cli_path.as_ref(), Some(&pi));
+    assert_eq!(env.pi_agent_dir, home.join(".pi").join("agent"));
+
+    // Explicit directories win over CODEX_HOME / CLAUDE_CONFIG_DIR.
+    let explicit_codex = temp.path().join("explicit-codex");
+    let explicit_claude = temp.path().join("explicit-claude");
+    let (env, _) = HarnessEnv::detect_with_options(
+        HUB_URL,
+        &temp.path().join("hub.sqlite3"),
+        Some(temp.path().join("dsh-home")),
+        None,
+        None,
+        Some(env_home.clone()),
+        None,
+        None,
+        None,
+        DetectOptions {
+            explicit_codex_home: Some(explicit_codex.clone()),
+            env_codex_home: Some(temp.path().join("env-codex").into_os_string()),
+            explicit_claude_config_dir: Some(explicit_claude.clone()),
+            env_claude_config_dir: Some(temp.path().join("env-claude").into_os_string()),
+            ..DetectOptions::default()
+        },
+        &|_| false,
+    );
+    assert_eq!(env.codex_home, explicit_codex);
+    assert_eq!(env.claude_config_dir, explicit_claude);
+    assert!(env.claude_config_dir_custom);
+    assert_eq!(
+        env.claude_config_path(),
+        explicit_claude.join(".claude.json")
+    );
+    assert!(env.node_path.is_none());
+    assert!(env.codex_cli_path.is_none());
+    assert!(env.claude_cli_path.is_none());
+    assert!(env.pi_cli_path.is_none());
+
+    // No override/env var: legacy Claude config path stays <home>/.claude.json.
+    let (env, _) = HarnessEnv::detect_with_options(
+        HUB_URL,
+        &temp.path().join("hub.sqlite3"),
+        Some(temp.path().join("dsh-home")),
+        None,
+        None,
+        Some(env_home),
+        None,
+        None,
+        None,
+        DetectOptions::default(),
+        &|_| false,
+    );
+    assert_eq!(env.codex_home, home.join(".codex"));
+    assert_eq!(env.claude_config_dir, home.join(".claude"));
+    assert!(!env.claude_config_dir_custom);
+    assert_eq!(env.claude_config_path(), home.join(".claude.json"));
+    assert_eq!(
+        env.codex_config_path(),
+        home.join(".codex").join("config.toml")
+    );
+}
+
+#[test]
+fn codex_and_claude_custom_directories_and_cli_paths_are_honored() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+    let codex_dir = root.join("custom-codex");
+    let claude_dir = root.join("custom-claude");
+    let codex_cli = root.join("bin").join(CliTool::Codex.file_names()[0]);
+    let claude_cli = root.join("bin").join(CliTool::Claude.file_names()[0]);
+    write_file(&codex_cli, "#!/bin/sh\nexit 0\n");
+    write_file(&claude_cli, "#!/bin/sh\nexit 0\n");
+    let env = test_env(&temp, HUB_URL)
+        .with_codex_home(Some(codex_dir.clone()))
+        .with_claude_config_dir(Some(claude_dir.clone()))
+        .with_codex_cli_path(Some(codex_cli.clone()))
+        .with_claude_cli_path(Some(claude_cli.clone()));
+
+    let codex_initial = probe(&env, HarnessId::CodexCli, None).expect("probe codex");
+    assert_eq!(codex_initial.label, HarnessId::CodexCli.label());
+    assert_eq!(codex_initial.label, "Codex（Desktop / CLI）");
+    assert_eq!(
+        codex_initial.config_path,
+        Some(codex_dir.join("config.toml"))
+    );
+    assert_eq!(codex_initial.cli_path.as_deref(), Some(codex_cli.as_path()));
+    assert!(!codex_initial.client_detected);
+    assert!(
+        codex_initial
+            .skills
+            .iter()
+            .all(|skill| skill.path.starts_with(codex_dir.join("skills")))
+    );
+    apply(&env, HarnessId::CodexCli, SeatRole::Architect, None).expect("apply codex");
+    assert!(codex_dir.join("config.toml").is_file());
+    assert!(
+        codex_dir
+            .join("skills")
+            .join("hub-architect")
+            .join("SKILL.md")
+            .is_file()
+    );
+    assert!(
+        !env.home_dir.join(".codex").exists(),
+        "default codex dir must stay untouched"
+    );
+    let codex_after = probe(&env, HarnessId::CodexCli, None).expect("probe codex after");
+    assert!(codex_after.client_detected);
+    assert!(codex_after.config_exists);
+
+    let claude_initial = probe(&env, HarnessId::ClaudeCode, None).expect("probe claude");
+    assert_eq!(
+        claude_initial.config_path,
+        Some(claude_dir.join(".claude.json"))
+    );
+    assert_eq!(
+        claude_initial.cli_path.as_deref(),
+        Some(claude_cli.as_path())
+    );
+    assert!(!claude_initial.client_detected);
+    assert!(
+        claude_initial
+            .skills
+            .iter()
+            .all(|skill| skill.path.starts_with(claude_dir.join("skills")))
+    );
+    apply(&env, HarnessId::ClaudeCode, SeatRole::TechLead, None).expect("apply claude");
+    assert!(claude_dir.join(".claude.json").is_file());
+    assert!(
+        claude_dir
+            .join("skills")
+            .join("hub-tech-lead")
+            .join("SKILL.md")
+            .is_file()
+    );
+    assert!(
+        !env.home_dir.join(".claude.json").exists(),
+        "legacy config file must stay untouched when overridden"
+    );
+    assert!(
+        !env.home_dir.join(".claude").exists(),
+        "default claude dir must stay untouched"
+    );
+    let claude_after = probe(&env, HarnessId::ClaudeCode, None).expect("probe claude after");
+    assert!(claude_after.client_detected);
+    assert!(claude_after.config_exists);
+    assert_eq!(
+        claude_after.config_path,
+        Some(claude_dir.join(".claude.json"))
+    );
+
+    // Without overrides the legacy paths stay unchanged.
+    let bare_temp = tempfile::tempdir().expect("bare tempdir");
+    let bare = test_env(&bare_temp, HUB_URL);
+    let bare_claude = probe(&bare, HarnessId::ClaudeCode, None).expect("probe bare claude");
+    assert_eq!(
+        bare_claude.config_path,
+        Some(bare.home_dir.join(".claude.json"))
+    );
+    assert!(bare_claude.skills.iter().all(|skill| {
+        skill
+            .path
+            .starts_with(bare.home_dir.join(".claude").join("skills"))
+    }));
+    let bare_codex = probe(&bare, HarnessId::CodexCli, None).expect("probe bare codex");
+    assert_eq!(
+        bare_codex.config_path,
+        Some(bare.home_dir.join(".codex").join("config.toml"))
+    );
+    assert!(bare_codex.skills.iter().all(|skill| {
+        skill
+            .path
+            .starts_with(bare.home_dir.join(".codex").join("skills"))
+    }));
+
+    // CODEX_HOME / CLAUDE_CONFIG_DIR resolved by detection are honored too.
+    let env_var_root = root.join("envvar");
+    let (detected, _) = HarnessEnv::detect_with_options(
+        HUB_URL,
+        &root.join("hub.sqlite3"),
+        Some(root.join("dsh-home")),
+        None,
+        None,
+        Some(env_var_root.join("home").into_os_string()),
+        Some(root.join("local").into_os_string()),
+        None,
+        None,
+        DetectOptions {
+            env_codex_home: Some(env_var_root.join("codex").into_os_string()),
+            env_claude_config_dir: Some(env_var_root.join("claude").into_os_string()),
+            ..DetectOptions::default()
+        },
+        &|path| path == env_var_root.as_path(),
+    );
+    assert_eq!(
+        probe(&detected, HarnessId::CodexCli, None)
+            .expect("probe env codex")
+            .config_path,
+        Some(env_var_root.join("codex").join("config.toml"))
+    );
+    assert_eq!(
+        probe(&detected, HarnessId::ClaudeCode, None)
+            .expect("probe env claude")
+            .config_path,
+        Some(env_var_root.join("claude").join(".claude.json"))
+    );
+}
+
+#[test]
+fn architect_skill_documents_segmented_wait_for_short_timeout_clients() {
+    let skill = skill_source(SeatRole::Architect).expect("architect skill");
+    let normalized = skill.replace("\r\n", "\n");
+    for needle in [
+        "## 零 Token 休眠等待",
+        "短 shell 超时客户端（如 Codex Desktop / CLI）的分段 wait 约定",
+        "超时不等于完成",
+        "退出码 `124`",
+        "--timeout-secs",
+        "300",
+        "不得改用定时任务、周期消息或 LLM 轮询",
+    ] {
+        assert!(
+            normalized.contains(needle),
+            "hub-architect SKILL missing segmented wait guidance: {needle}"
+        );
+    }
 }

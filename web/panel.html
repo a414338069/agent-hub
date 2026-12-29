@@ -10,7 +10,9 @@
   <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/assets/tokens.css">
   <link rel="stylesheet" href="/assets/panel.css">
+  <link rel="stylesheet" href="/assets/styles.css">
   <script src="/assets/panel.js" defer></script>
+  <script src="/assets/app.js" defer></script>
 </head>
 <body>
   <div class="panel-shell">
@@ -51,10 +53,16 @@
       </div>
     </header>
 
-    <div class="bridge-strip" title="DSH 桥接插件连接状态（按桥接事件流连接数判断）">
-      <span id="bridge-badge" class="bridge-badge bridge-badge--unknown" role="status" aria-live="polite" title="DSH 桥接插件连接状态">
+    <div class="bridge-strip bridge-strip--quad" title="四端桥接在线连接数（DSH / Pi / Codex / Claude，按桥接事件流连接数判断）">
+      <span id="bridge-badge" class="bridge-badge bridge-badge--unknown" role="status" aria-live="polite" title="DSH 桥接连接状态（旧版兜底，已由四端徽标接管）">
         <span class="bridge-badge-dot" aria-hidden="true"></span>
         <span id="bridge-badge-label">DSH 桥接未知</span>
+      </span>
+      <span id="panel-bridge-cluster" class="panel-bridge-cluster" role="status" aria-live="polite" title="等待读取四端桥接连接数">
+        <span class="panel-bridge-end panel-bridge-end--unknown" data-panel-bridge="dsh_bridge"><span class="panel-bridge-end-dot" aria-hidden="true"></span><span class="panel-bridge-end-name">DSH</span><span class="panel-bridge-end-count">—</span></span>
+        <span class="panel-bridge-end panel-bridge-end--unknown" data-panel-bridge="pi_bridge"><span class="panel-bridge-end-dot" aria-hidden="true"></span><span class="panel-bridge-end-name">Pi</span><span class="panel-bridge-end-count">—</span></span>
+        <span class="panel-bridge-end panel-bridge-end--unknown" data-panel-bridge="codex_bridge"><span class="panel-bridge-end-dot" aria-hidden="true"></span><span class="panel-bridge-end-name">Codex</span><span class="panel-bridge-end-count">—</span></span>
+        <span class="panel-bridge-end panel-bridge-end--unknown" data-panel-bridge="claude_bridge"><span class="panel-bridge-end-dot" aria-hidden="true"></span><span class="panel-bridge-end-name">Claude</span><span class="panel-bridge-end-count">—</span></span>
       </span>
       <span id="bridge-strip-note" class="bridge-strip-note">等待按端统计</span>
     </div>

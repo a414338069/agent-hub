@@ -10,6 +10,7 @@
   <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/assets/tokens.css">
   <link rel="stylesheet" href="/assets/app.css">
+  <link rel="stylesheet" href="/assets/styles.css">
   <script src="/assets/app.js" defer></script>
 </head>
 <body>
@@ -81,9 +82,10 @@
           <svg class="kpi-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
         </button>
         <button id="harness-btn" class="btn btn--sm btn--ghost" type="button" aria-haspopup="dialog" title="执行端装配">执行端装配</button>
-        <div id="bridge-badge" class="bridge-badge bridge-badge--unknown" role="status" aria-live="polite" title="DSH / Pi 桥接插件连接状态">
+        <div id="bridge-badge" class="bridge-badge bridge-badge--unknown" role="status" aria-live="polite" title="四端桥接连接状态（DSH / Pi / Codex / Claude，按桥接事件流连接数判断）">
           <span class="bridge-badge-dot" aria-hidden="true"></span>
-          <span id="bridge-badge-label">DSH / Pi 桥接未知</span>
+          <span id="bridge-badge-label">DSH / Pi / Codex / Claude 桥接未知</span>
+          <span id="bridge-badge-items" class="bridge-badge-items" aria-hidden="true"></span>
         </div>
         <div id="sse-indicator" class="connection connection--connecting" role="status" aria-live="polite" title="实时事件流连接状态">
           <span class="connection-dot" aria-hidden="true"></span>

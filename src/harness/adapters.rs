@@ -14,8 +14,10 @@ use serde_json::{Map, Value as JsonValue};
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value as TomlValue};
 
 use crate::harness::assets::{
-    BRIDGE_DIR_NAME, BRIDGE_RUNTIME_FILE_COUNT, PI_BRIDGE_DIR_NAME, PI_BRIDGE_RUNTIME_FILE_COUNT,
-    bridge_files, pi_bridge_files, render_bridge_patch, skill_source,
+    BRIDGE_DIR_NAME, BRIDGE_RUNTIME_FILE_COUNT, CLAUDE_BRIDGE_DIR_NAME,
+    CLAUDE_BRIDGE_RUNTIME_FILE_COUNT, CODEX_BRIDGE_DIR_NAME, CODEX_BRIDGE_RUNTIME_FILE_COUNT,
+    PI_BRIDGE_DIR_NAME, PI_BRIDGE_RUNTIME_FILE_COUNT, bridge_files, claude_bridge_files,
+    codex_bridge_files, pi_bridge_files, render_bridge_patch, skill_source,
 };
 use crate::harness::env::HarnessEnv;
 use crate::harness::model::{HarnessId, SeatPrefs, SeatRole};
@@ -99,6 +101,21 @@ pub struct ExtensionStatus {
     pub released: bool,
 }
 
+/// Read-only status of the released Codex CLI / Claude Code bridge worker
+/// directory (`<local_appdata>/agent-hub/codex-hub-bridge` or
+/// `<local_appdata>/agent-hub/claude-hub-bridge`). `released` is true only
+/// when every embedded bridge runtime file is present and byte-identical.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkerStatus {
+    pub dir: PathBuf,
+    /// The bridge directory exists and contains at least one file.
+    pub installed: bool,
+    /// Number of files currently present below `dir` (recursive).
+    pub files: usize,
+    /// Whether the directory content matches the embedded bridge worker assets.
+    pub released: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HarnessStatus {
     pub harness: HarnessId,
@@ -116,6 +133,9 @@ pub struct HarnessStatus {
     /// Pi Agent extension directory status (Pi Agent only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extension: Option<ExtensionStatus>,
+    /// Codex CLI / Claude Code bridge worker directory status (CodexCli and ClaudeCode only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<WorkerStatus>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,6 +203,12 @@ enum ApplyPayload {
         dir: PathBuf,
     },
     ReleasePiBridge {
+        dir: PathBuf,
+    },
+    ReleaseCodexBridge {
+        dir: PathBuf,
+    },
+    ReleaseClaudeBridge {
         dir: PathBuf,
     },
 }
@@ -301,9 +327,9 @@ pub fn probe(
     let client_detected = match id {
         HarnessId::Antigravity => env.home_dir.join(".gemini").is_dir(),
         HarnessId::ClaudeCode => {
-            env.home_dir.join(".claude").is_dir() || env.home_dir.join(".claude.json").exists()
+            env.claude_config_dir.is_dir() || env.claude_config_path().exists()
         }
-        HarnessId::CodexCli => env.home_dir.join(".codex").is_dir(),
+        HarnessId::CodexCli => env.codex_home.is_dir() || env.codex_config_path().is_file(),
         HarnessId::DshDesktop => effective_dsh.as_deref().is_some_and(Path::is_dir),
         HarnessId::PiAgent => {
             env.pi_agent_dir.is_dir() || env.pi_cli_path.as_deref().is_some_and(|cli| cli.is_file())
@@ -341,14 +367,37 @@ pub fn probe(
         None
     };
 
-    let cli_path = if id == HarnessId::PiAgent {
-        env.pi_cli_path
-            .as_ref()
-            .filter(|path| path.is_file())
-            .cloned()
-    } else {
-        None
+    let worker = match id {
+        HarnessId::CodexCli | HarnessId::ClaudeCode => {
+            let dir = if id == HarnessId::CodexCli {
+                codex_bridge_dir(env)
+            } else {
+                claude_bridge_dir(env)
+            };
+            let files = count_files_recursive(&dir)?;
+            let released = if id == HarnessId::CodexCli {
+                codex_bridge_released(&dir)?
+            } else {
+                claude_bridge_released(&dir)?
+            };
+            Some(WorkerStatus {
+                installed: files > 0,
+                files,
+                released,
+                dir,
+            })
+        }
+        _ => None,
     };
+
+    let cli_path = match id {
+        HarnessId::PiAgent => env.pi_cli_path.as_ref(),
+        HarnessId::CodexCli => env.codex_cli_path.as_ref(),
+        HarnessId::ClaudeCode => env.claude_cli_path.as_ref(),
+        _ => None,
+    }
+    .filter(|path| path.is_file())
+    .cloned();
 
     Ok(HarnessStatus {
         harness: id,
@@ -362,6 +411,7 @@ pub fn probe(
         bridge,
         cli_path,
         extension,
+        worker,
     })
 }
 
@@ -456,6 +506,36 @@ pub fn apply(
                     source,
                 })?;
                 for (relative, bytes) in expected_pi_bridge_files()? {
+                    atomic_write_bytes(&dir.join(relative), &bytes)?;
+                }
+                applied.push(AppliedChange {
+                    path: dir,
+                    action: planned.action,
+                    changed: true,
+                    backup: None,
+                });
+            }
+            ApplyPayload::ReleaseCodexBridge { dir } => {
+                fs::create_dir_all(&dir).map_err(|source| HarnessError::Io {
+                    path: dir.clone(),
+                    source,
+                })?;
+                for (relative, bytes) in expected_codex_bridge_files()? {
+                    atomic_write_bytes(&dir.join(relative), &bytes)?;
+                }
+                applied.push(AppliedChange {
+                    path: dir,
+                    action: planned.action,
+                    changed: true,
+                    backup: None,
+                });
+            }
+            ApplyPayload::ReleaseClaudeBridge { dir } => {
+                fs::create_dir_all(&dir).map_err(|source| HarnessError::Io {
+                    path: dir.clone(),
+                    source,
+                })?;
+                for (relative, bytes) in expected_claude_bridge_files()? {
                     atomic_write_bytes(&dir.join(relative), &bytes)?;
                 }
                 applied.push(AppliedChange {
@@ -587,6 +667,16 @@ pub fn validate_pi_agent_dir(value: Option<&str>) -> Result<Option<PathBuf>, Har
     validate_directory_override("pi_agent_dir", value)
 }
 
+/// Validate an optional `codex_home` request value.
+pub fn validate_codex_home(value: Option<&str>) -> Result<Option<PathBuf>, HarnessError> {
+    validate_directory_override("codex_home", value)
+}
+
+/// Validate an optional `claude_config_dir` request value.
+pub fn validate_claude_config_dir(value: Option<&str>) -> Result<Option<PathBuf>, HarnessError> {
+    validate_directory_override("claude_config_dir", value)
+}
+
 fn validate_directory_override(
     field: &str,
     value: Option<&str>,
@@ -661,6 +751,18 @@ fn compute_apply(
         manual_steps = pi_apply_manual_steps(env, &dir);
     }
 
+    if id == HarnessId::CodexCli && seat == SeatRole::TechLead {
+        let dir = codex_bridge_dir(env);
+        steps.push(build_codex_bridge_apply_step(&dir)?);
+        manual_steps = codex_apply_manual_steps(env, &dir);
+    }
+
+    if id == HarnessId::ClaudeCode && seat == SeatRole::TechLead {
+        let dir = claude_bridge_dir(env);
+        steps.push(build_claude_bridge_apply_step(&dir)?);
+        manual_steps = claude_apply_manual_steps(env, &dir);
+    }
+
     let changes = steps.iter().map(|step| step.planned.clone()).collect();
     Ok(ApplyComputation {
         plan: ChangePlan {
@@ -716,6 +818,20 @@ fn compute_uninstall(
             manual_steps = pi_uninstall_manual_steps();
         }
     }
+    if id == HarnessId::CodexCli && seat != Some(SeatRole::Architect) {
+        let dir = codex_bridge_dir(env);
+        if let Some(step) = build_codex_bridge_uninstall_step(env, &dir, &timestamp) {
+            steps.push(step);
+            manual_steps = codex_uninstall_manual_steps();
+        }
+    }
+    if id == HarnessId::ClaudeCode && seat != Some(SeatRole::Architect) {
+        let dir = claude_bridge_dir(env);
+        if let Some(step) = build_claude_bridge_uninstall_step(env, &dir, &timestamp) {
+            steps.push(step);
+            manual_steps = claude_uninstall_manual_steps();
+        }
+    }
 
     let changes = steps.iter().map(|step| step.planned.clone()).collect();
     Ok(UninstallComputation {
@@ -752,6 +868,52 @@ fn pi_apply_manual_steps(env: &HarnessEnv, dir: &Path) -> Vec<String> {
 fn pi_uninstall_manual_steps() -> Vec<String> {
     vec![
         "已卸载 Pi Agent 的 pi-hub-bridge 扩展目录（已自动备份）；如交付席 Worker 正在运行，请重启或终止以停止自动领单"
+            .to_owned(),
+    ]
+}
+
+/// Manual steps after releasing the Codex CLI delivery-seat bridge worker.
+fn codex_apply_manual_steps(env: &HarnessEnv, dir: &Path) -> Vec<String> {
+    let worker = dir.join("worker.mjs");
+    vec![
+        "已装配交付席 Skill：hub-tech-lead，并释放 codex-hub-bridge 桥接 Worker 文件（入口 worker.mjs；不修改用户 CODEX_HOME/config.toml）"
+            .to_owned(),
+        format!(
+            "启动 Codex CLI 交付席 Worker：node \"{}\" --base-url {}",
+            worker.display(),
+            env.hub_url
+        ),
+        "也可在 Agent Hub 执行端装配中勾选 Codex CLI 后由托管器自动拉起；桥接仅通过 -c 覆盖 approval_policy/sandbox_mode/mcp_servers.agent-hub，不传 --ignore-user-config"
+            .to_owned(),
+    ]
+}
+
+fn codex_uninstall_manual_steps() -> Vec<String> {
+    vec![
+        "已卸载 Codex CLI 的 codex-hub-bridge 桥接 Worker 目录（已自动备份）；如交付席 Worker 正在运行，请重启或终止以停止自动领单"
+            .to_owned(),
+    ]
+}
+
+/// Manual steps after releasing the Claude Code delivery-seat bridge worker.
+fn claude_apply_manual_steps(env: &HarnessEnv, dir: &Path) -> Vec<String> {
+    let worker = dir.join("worker.mjs");
+    vec![
+        "已装配交付席 Skill：hub-tech-lead，并释放 claude-hub-bridge 桥接 Worker 文件（入口 worker.mjs；不会改写用户 ~/.claude.json）"
+            .to_owned(),
+        format!(
+            "启动 Claude Code 交付席 Worker：node \"{}\" --base-url {}",
+            worker.display(),
+            env.hub_url
+        ),
+        "也可在 Agent Hub 执行端装配中勾选 Claude Code 后由托管器自动拉起；桥接使用 --strict-mcp-config 与临时单包 MCP JSON 配置，默认 --permission-mode bypassPermissions，不会改写用户 ~/.claude.json"
+            .to_owned(),
+    ]
+}
+
+fn claude_uninstall_manual_steps() -> Vec<String> {
+    vec![
+        "已卸载 Claude Code 的 claude-hub-bridge 桥接 Worker 目录（已自动备份）；如交付席 Worker 正在运行，请重启或终止以停止自动领单"
             .to_owned(),
     ]
 }
@@ -902,7 +1064,7 @@ fn build_bridge_apply_step(env: &HarnessEnv, dir: &Path) -> Result<ApplyStep, Ha
 
 fn build_pi_bridge_apply_step(dir: &Path) -> Result<ApplyStep, HarnessError> {
     let expected = expected_pi_bridge_files()?;
-    let released = pi_bridge_is_released(dir, &expected)?;
+    let released = files_match_embedded(dir, &expected)?;
     let files: Vec<String> = expected.into_iter().map(|(path, _)| path).collect();
     let action = if released {
         ChangeAction::Unchanged
@@ -932,6 +1094,70 @@ fn build_pi_bridge_apply_step(dir: &Path) -> Result<ApplyStep, HarnessError> {
     })
 }
 
+fn build_codex_bridge_apply_step(dir: &Path) -> Result<ApplyStep, HarnessError> {
+    let expected = expected_codex_bridge_files()?;
+    let released = files_match_embedded(dir, &expected)?;
+    let files: Vec<String> = expected.into_iter().map(|(path, _)| path).collect();
+    let action = if released {
+        ChangeAction::Unchanged
+    } else {
+        ChangeAction::Release
+    };
+    let summary = if released {
+        "codex-hub-bridge 桥接 Worker 已是最新".to_owned()
+    } else {
+        "释放 codex-hub-bridge 桥接 Worker 文件".to_owned()
+    };
+
+    Ok(ApplyStep {
+        planned: PlannedChange {
+            path: dir.to_path_buf(),
+            action,
+            exists: dir.exists(),
+            changed: !released,
+            backup: None,
+            content: None,
+            summary,
+            files: Some(files),
+        },
+        payload: ApplyPayload::ReleaseCodexBridge {
+            dir: dir.to_path_buf(),
+        },
+    })
+}
+
+fn build_claude_bridge_apply_step(dir: &Path) -> Result<ApplyStep, HarnessError> {
+    let expected = expected_claude_bridge_files()?;
+    let released = files_match_embedded(dir, &expected)?;
+    let files: Vec<String> = expected.into_iter().map(|(path, _)| path).collect();
+    let action = if released {
+        ChangeAction::Unchanged
+    } else {
+        ChangeAction::Release
+    };
+    let summary = if released {
+        "claude-hub-bridge 桥接 Worker 已是最新".to_owned()
+    } else {
+        "释放 claude-hub-bridge 桥接 Worker 文件".to_owned()
+    };
+
+    Ok(ApplyStep {
+        planned: PlannedChange {
+            path: dir.to_path_buf(),
+            action,
+            exists: dir.exists(),
+            changed: !released,
+            backup: None,
+            content: None,
+            summary,
+            files: Some(files),
+        },
+        payload: ApplyPayload::ReleaseClaudeBridge {
+            dir: dir.to_path_buf(),
+        },
+    })
+}
+
 fn build_pi_bridge_uninstall_step(
     env: &HarnessEnv,
     dir: &Path,
@@ -955,6 +1181,60 @@ fn build_pi_bridge_uninstall_step(
         action: UninstallAction::RemoveSkillDir {
             dir: dir.to_path_buf(),
             backup_root: pi_extension_backup_root(env),
+        },
+    })
+}
+
+fn build_codex_bridge_uninstall_step(
+    env: &HarnessEnv,
+    dir: &Path,
+    timestamp: &str,
+) -> Option<UninstallStep> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let base_name = format!("{}.bak-{timestamp}", CODEX_BRIDGE_DIR_NAME);
+    Some(UninstallStep {
+        planned: PlannedChange {
+            path: dir.to_path_buf(),
+            action: ChangeAction::Delete,
+            exists: true,
+            changed: true,
+            backup: Some(base_name),
+            content: None,
+            summary: "卸载 Codex CLI 的桥接 Worker 目录：codex-hub-bridge".to_owned(),
+            files: None,
+        },
+        action: UninstallAction::RemoveSkillDir {
+            dir: dir.to_path_buf(),
+            backup_root: codex_bridge_backup_root(env),
+        },
+    })
+}
+
+fn build_claude_bridge_uninstall_step(
+    env: &HarnessEnv,
+    dir: &Path,
+    timestamp: &str,
+) -> Option<UninstallStep> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let base_name = format!("{}.bak-{timestamp}", CLAUDE_BRIDGE_DIR_NAME);
+    Some(UninstallStep {
+        planned: PlannedChange {
+            path: dir.to_path_buf(),
+            action: ChangeAction::Delete,
+            exists: true,
+            changed: true,
+            backup: Some(base_name),
+            content: None,
+            summary: "卸载 Claude Code 的桥接 Worker 目录：claude-hub-bridge".to_owned(),
+            files: None,
+        },
+        action: UninstallAction::RemoveSkillDir {
+            dir: dir.to_path_buf(),
+            backup_root: claude_bridge_backup_root(env),
         },
     })
 }
@@ -1562,8 +1842,8 @@ fn config_path_for(env: &HarnessEnv, id: HarnessId) -> Option<PathBuf> {
                 .join("mcp_config.json"),
         ),
         HarnessId::DshDesktop => None,
-        HarnessId::ClaudeCode => Some(env.home_dir.join(".claude.json")),
-        HarnessId::CodexCli => Some(env.home_dir.join(".codex").join("config.toml")),
+        HarnessId::ClaudeCode => Some(env.claude_config_path()),
+        HarnessId::CodexCli => Some(env.codex_config_path()),
         HarnessId::PiAgent => None,
     }
 }
@@ -1576,8 +1856,8 @@ fn skills_root_for(
     match id {
         HarnessId::Antigravity => Some(env.home_dir.join(".gemini").join("config").join("skills")),
         HarnessId::DshDesktop => effective_dsh.map(|home| home.join("skills")),
-        HarnessId::ClaudeCode => Some(env.home_dir.join(".claude").join("skills")),
-        HarnessId::CodexCli => Some(env.home_dir.join(".codex").join("skills")),
+        HarnessId::ClaudeCode => Some(env.claude_config_dir.join("skills")),
+        HarnessId::CodexCli => Some(env.codex_home.join("skills")),
         HarnessId::PiAgent => Some(env.pi_agent_dir.join("skills")),
     }
 }
@@ -1594,6 +1874,22 @@ fn bridge_dir(env: &HarnessEnv) -> PathBuf {
 /// the `pi-hub-bridge` extension from.
 fn pi_extension_dir(env: &HarnessEnv) -> PathBuf {
     env.pi_agent_dir.join("extensions").join("pi-hub-bridge")
+}
+
+/// `<local_appdata>/agent-hub/codex-hub-bridge`: where the embedded Codex CLI
+/// bridge worker is released.
+fn codex_bridge_dir(env: &HarnessEnv) -> PathBuf {
+    env.local_appdata
+        .join("agent-hub")
+        .join(CODEX_BRIDGE_DIR_NAME)
+}
+
+/// `<local_appdata>/agent-hub/claude-hub-bridge`: where the embedded Claude Code
+/// bridge worker is released.
+fn claude_bridge_dir(env: &HarnessEnv) -> PathBuf {
+    env.local_appdata
+        .join("agent-hub")
+        .join(CLAUDE_BRIDGE_DIR_NAME)
 }
 
 /// Count regular files below `dir` (recursive). Missing directories count as 0.
@@ -1643,6 +1939,22 @@ fn pi_extension_backup_root(env: &HarnessEnv) -> PathBuf {
         .join("pi_agent")
 }
 
+fn codex_bridge_backup_root(env: &HarnessEnv) -> PathBuf {
+    env.local_appdata
+        .join("agent-hub")
+        .join("backups")
+        .join("bridges")
+        .join("codex_cli")
+}
+
+fn claude_bridge_backup_root(env: &HarnessEnv) -> PathBuf {
+    env.local_appdata
+        .join("agent-hub")
+        .join("backups")
+        .join("bridges")
+        .join("claude_code")
+}
+
 fn expected_bridge_files(hub_url: &str) -> Result<Vec<(String, Vec<u8>)>, HarnessError> {
     let files = bridge_files()?;
     let mut expected = Vec::with_capacity(files.len());
@@ -1668,12 +1980,42 @@ fn expected_pi_bridge_files() -> Result<Vec<(String, Vec<u8>)>, HarnessError> {
     Ok(expected)
 }
 
-fn pi_extension_released(dir: &Path) -> Result<bool, HarnessError> {
-    let expected = expected_pi_bridge_files()?;
-    pi_bridge_is_released(dir, &expected)
+fn expected_codex_bridge_files() -> Result<Vec<(String, Vec<u8>)>, HarnessError> {
+    let files = codex_bridge_files()?;
+    let mut expected = Vec::with_capacity(files.len());
+    for (path, data) in files {
+        expected.push((path, data.into_owned()));
+    }
+    debug_assert_eq!(expected.len(), CODEX_BRIDGE_RUNTIME_FILE_COUNT);
+    Ok(expected)
 }
 
-fn pi_bridge_is_released(
+fn expected_claude_bridge_files() -> Result<Vec<(String, Vec<u8>)>, HarnessError> {
+    let files = claude_bridge_files()?;
+    let mut expected = Vec::with_capacity(files.len());
+    for (path, data) in files {
+        expected.push((path, data.into_owned()));
+    }
+    debug_assert_eq!(expected.len(), CLAUDE_BRIDGE_RUNTIME_FILE_COUNT);
+    Ok(expected)
+}
+
+fn pi_extension_released(dir: &Path) -> Result<bool, HarnessError> {
+    let expected = expected_pi_bridge_files()?;
+    files_match_embedded(dir, &expected)
+}
+
+fn codex_bridge_released(dir: &Path) -> Result<bool, HarnessError> {
+    let expected = expected_codex_bridge_files()?;
+    files_match_embedded(dir, &expected)
+}
+
+fn claude_bridge_released(dir: &Path) -> Result<bool, HarnessError> {
+    let expected = expected_claude_bridge_files()?;
+    files_match_embedded(dir, &expected)
+}
+
+fn files_match_embedded(
     dir: &Path,
     expected: &[(String, Vec<u8>)],
 ) -> Result<bool, HarnessError> {

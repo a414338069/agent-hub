@@ -10,7 +10,7 @@ pub use adapters::{
     AppliedChange, ApplyOutcome, BridgeStatus, ChangeAction, ChangePlan, HarnessError,
     HarnessStatus, McpStatus, PlannedChange, SkillStatus, UninstallOutcome, apply, load_prefs,
     local_timestamp, plan_apply, plan_uninstall, probe, probe_all, save_prefs, uninstall,
-    validate_dsh_home,
+    validate_claude_config_dir, validate_codex_home, validate_dsh_home,
 };
-pub use env::HarnessEnv;
-pub use model::{HarnessId, SeatPrefs, SeatRole};
+pub use env::{CliTool, DetectedClis, DetectOptions, HarnessEnv, ProbePath};
+pub use model::{HarnessId, RunnerConfig, SeatPrefs, SeatRole};

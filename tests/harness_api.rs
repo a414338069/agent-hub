@@ -42,6 +42,14 @@ impl Fixture {
         token: Option<&str>,
         configure: impl FnOnce(&Path) -> Option<PathBuf>,
     ) -> Self {
+        Self::start_with_env(token, configure, |env| env).await
+    }
+
+    async fn start_with_env(
+        token: Option<&str>,
+        configure: impl FnOnce(&Path) -> Option<PathBuf>,
+        adjust_env: impl FnOnce(HarnessEnv) -> HarnessEnv,
+    ) -> Self {
         let temp = tempfile::tempdir().expect("create fixture temp dir");
         let root = temp.path();
         fs::create_dir_all(root.join("db")).expect("create db dir");
@@ -63,6 +71,7 @@ impl Fixture {
             root.join("db").join("harness-prefs.json"),
         )
         .with_dsh_cli_path(dsh_cli_path);
+        let harness_env = adjust_env(harness_env);
         let options = ServerOptions {
             event_capacity: 128,
             keep_alive_interval: Duration::from_millis(60),
@@ -233,6 +242,11 @@ fn assert_harness_unconfigured(item: &Value) {
         assert_eq!(extension["installed"], json!(false), "{item}");
         assert_eq!(extension["files"], json!(0), "{item}");
         assert_eq!(extension["released"], json!(false), "{item}");
+    }
+    if let Some(worker) = item.get("worker").filter(|value| !value.is_null()) {
+        assert_eq!(worker["installed"], json!(false), "{item}");
+        assert_eq!(worker["files"], json!(0), "{item}");
+        assert_eq!(worker["released"], json!(false), "{item}");
     }
 }
 
@@ -498,7 +512,7 @@ async fn harness_full_flow_probe_preview_apply_and_uninstall() {
         let manual_steps = applied["manual_steps"]
             .as_array()
             .expect("manual_steps array");
-        if id == DshDesktop || id == PiAgent {
+        if id == DshDesktop || id == PiAgent || id == CodexCli || id == ClaudeCode {
             assert!(!manual_steps.is_empty(), "{id:?}: {applied}");
         } else {
             assert!(manual_steps.is_empty(), "{id:?}: {applied}");
@@ -617,6 +631,13 @@ async fn harness_full_flow_probe_preview_apply_and_uninstall() {
                 json!(server.hub_url),
                 "{id:?}: {item}"
             );
+            if id == CodexCli || id == ClaudeCode {
+                assert_eq!(item["worker"]["installed"], json!(true), "{item}");
+                assert_eq!(item["worker"]["files"], json!(9), "{item}");
+                assert_eq!(item["worker"]["released"], json!(true), "{item}");
+            } else {
+                assert!(item["worker"].is_null(), "{item}");
+            }
         }
     }
 
@@ -728,6 +749,11 @@ async fn harness_full_flow_probe_preview_apply_and_uninstall() {
             assert_eq!(item["extension"]["installed"], json!(false), "{item}");
         } else if id != DshDesktop {
             assert_eq!(item["mcp"]["configured"], json!(false), "{id:?}: {item}");
+            if id == CodexCli || id == ClaudeCode {
+                assert_eq!(item["worker"]["installed"], json!(false), "{item}");
+                assert_eq!(item["worker"]["files"], json!(0), "{item}");
+                assert_eq!(item["worker"]["released"], json!(false), "{item}");
+            }
         }
     }
 }
@@ -738,6 +764,8 @@ async fn harness_status_reports_sse_subscribers_by_client() {
     let kinds = [
         "dsh_bridge",
         "pi_bridge",
+        "codex_bridge",
+        "claude_bridge",
         "dashboard",
         "panel",
         "wait",
@@ -751,7 +779,7 @@ async fn harness_status_reports_sse_subscribers_by_client() {
     let counts = initial["sse_subscribers_by_client"]
         .as_object()
         .expect("harness status by-client object");
-    assert_eq!(counts.len(), 7);
+    assert_eq!(counts.len(), 9);
     for kind in kinds {
         assert_eq!(counts.get(kind), Some(&json!(0)), "{kind} must start at 0");
     }
@@ -1496,4 +1524,397 @@ async fn harness_dsh_cli_failure_degrades_without_losing_bridge_files() {
     );
     assert_eq!(directory_snapshot(&bridge_dir).len(), BRIDGE_RUNTIME_FILE_COUNT);
     assert!(!dsh_home.join("skills").join("hub-tech-lead").exists());
+}
+
+#[tokio::test]
+async fn harness_status_reports_detected_cli_paths_and_effective_directories() {
+    let server = Fixture::start_with_env(
+        Some(TOKEN),
+        |_| None,
+        |env| {
+            let root = env
+                .home_dir
+                .parent()
+                .expect("fixture root is above home")
+                .to_path_buf();
+            let bin = root.join("bin");
+            fs::create_dir_all(&bin).expect("create fake cli bin dir");
+            let node = bin.join("node.exe");
+            let codex = bin.join("codex.exe");
+            let claude = bin.join("claude.exe");
+            let pi = bin.join("pi.exe");
+            for path in [&node, &codex, &claude, &pi] {
+                fs::write(path, b"").expect("write fake cli binary");
+            }
+            env.with_node_path(Some(node))
+                .with_codex_cli_path(Some(codex))
+                .with_claude_cli_path(Some(claude))
+                .with_pi_cli_path(Some(pi))
+        },
+    )
+    .await;
+    let root = server.root();
+    let (status_code, status) = server.get("/api/harness/status").await;
+    assert_eq!(status_code, StatusCode::OK, "{status}");
+    let path_json = |path: &Path| json!(path.to_string_lossy().into_owned());
+    assert_eq!(
+        status["node_path"],
+        path_json(
+            server
+                .harness_env
+                .node_path
+                .as_deref()
+                .expect("injected node path")
+        )
+    );
+    assert_eq!(
+        status["codex_home"],
+        path_json(&root.join("home").join(".codex"))
+    );
+    assert_eq!(
+        status["claude_config_dir"],
+        path_json(&root.join("home").join(".claude"))
+    );
+    assert_eq!(
+        status["seats"]["codex_home"],
+        path_json(&root.join("home").join(".codex"))
+    );
+    assert_eq!(
+        status["seats"]["claude_config_dir"],
+        path_json(&root.join("home").join(".claude"))
+    );
+    assert_eq!(status["seats"]["runner_configs"], json!({}));
+
+    let codex = find_harness(&status, "codex_cli");
+    assert_eq!(codex["label"], json!("Codex（Desktop / CLI）"), "{codex}");
+    assert_eq!(
+        codex["cli_path"],
+        path_json(
+            server
+                .harness_env
+                .codex_cli_path
+                .as_deref()
+                .expect("injected codex cli")
+        ),
+        "{codex}"
+    );
+    let claude = find_harness(&status, "claude_code");
+    assert_eq!(
+        claude["cli_path"],
+        path_json(
+            server
+                .harness_env
+                .claude_cli_path
+                .as_deref()
+                .expect("injected claude cli")
+        ),
+        "{claude}"
+    );
+    let pi = find_harness(&status, "pi_agent");
+    assert_eq!(
+        pi["cli_path"],
+        path_json(
+            server
+                .harness_env
+                .pi_cli_path
+                .as_deref()
+                .expect("injected pi cli")
+        ),
+        "{pi}"
+    );
+    assert_eq!(
+        claude["config_path"],
+        path_json(&root.join("home").join(".claude.json")),
+        "default Claude config stays at <home>/.claude.json"
+    );
+    assert_eq!(
+        codex["config_path"],
+        path_json(&root.join("home").join(".codex").join("config.toml"))
+    );
+}
+
+#[tokio::test]
+async fn seats_persist_directories_and_runner_configs_and_apply_uses_them() {
+    let server = Fixture::start(Some(TOKEN)).await;
+    let root = server.root();
+    let codex_dir = root.join("custom-codex");
+    let claude_dir = root.join("custom-claude");
+    let codex_text = codex_dir.to_string_lossy().into_owned();
+    let claude_text = claude_dir.to_string_lossy().into_owned();
+    let body = json!({
+        "architect": "antigravity",
+        "tech_leads": ["pi_agent", "codex_cli", "claude_code"],
+        "codex_home": codex_text,
+        "claude_config_dir": claude_text,
+        "runner_configs": {
+            "pi_agent": {
+                "model": "  claude-sonnet-4.5 ",
+                "thinking_effort": "high",
+                "permission_mode": "acceptEdits",
+                "paused": true
+            },
+            "codex_cli": {
+                "model": "gpt-5.2-codex",
+                "permission_mode": "workspace-write"
+            },
+            "claude_code": {
+                "thinking_effort": "  ",
+                "permission_mode": "bypassPermissions",
+                "paused": false
+            }
+        }
+    });
+    let (status_code, saved) = server.write(Method::PUT, "/api/harness/seats", body).await;
+    assert_eq!(status_code, StatusCode::OK, "{saved}");
+    assert_eq!(saved["seats"]["codex_home"], json!(codex_text));
+    assert_eq!(saved["seats"]["claude_config_dir"], json!(claude_text));
+    assert_eq!(
+        saved["seats"]["runner_configs"]["pi_agent"]["model"],
+        json!("claude-sonnet-4.5"),
+        "runner config values are trimmed before persistence"
+    );
+    assert_eq!(
+        saved["seats"]["runner_configs"]["pi_agent"]["thinking_effort"],
+        json!("high")
+    );
+    assert_eq!(
+        saved["seats"]["runner_configs"]["pi_agent"]["permission_mode"],
+        json!("acceptEdits")
+    );
+    assert_eq!(
+        saved["seats"]["runner_configs"]["pi_agent"]["paused"],
+        json!(true)
+    );
+    assert_eq!(
+        saved["seats"]["runner_configs"]["codex_cli"]["paused"],
+        json!(false),
+        "missing paused defaults to false"
+    );
+    assert_eq!(
+        saved["seats"]["runner_configs"]["claude_code"]["thinking_effort"],
+        Value::Null,
+        "blank runner config values normalize to null"
+    );
+
+    let prefs_path = server.harness_env.prefs_path.clone();
+    let prefs = read_json(&prefs_path);
+    assert_eq!(prefs["codex_home"], json!(codex_text));
+    assert_eq!(prefs["claude_config_dir"], json!(claude_text));
+    assert_eq!(prefs["runner_configs"]["pi_agent"]["paused"], json!(true));
+    assert_eq!(
+        prefs["runner_configs"]["codex_cli"]["model"],
+        json!("gpt-5.2-codex")
+    );
+    assert_eq!(
+        prefs["runner_configs"]["claude_code"]["permission_mode"],
+        json!("bypassPermissions")
+    );
+
+    // GET /api/harness/seats returns the persisted preferences.
+    let (status_code, fetched) = server.get("/api/harness/seats").await;
+    assert_eq!(status_code, StatusCode::OK, "{fetched}");
+    assert_eq!(fetched["seats"], saved["seats"]);
+    assert_eq!(fetched["prefs_path"], saved["prefs_path"]);
+
+    // /api/harness/status resolves effective directories and exposes runner configs.
+    let (status_code, status) = server.get("/api/harness/status").await;
+    assert_eq!(status_code, StatusCode::OK, "{status}");
+    assert_eq!(status["codex_home"], json!(codex_text));
+    assert_eq!(status["claude_config_dir"], json!(claude_text));
+    assert_eq!(status["seats"]["codex_home"], json!(codex_text));
+    assert_eq!(status["seats"]["claude_config_dir"], json!(claude_text));
+    assert_eq!(
+        status["seats"]["runner_configs"],
+        saved["seats"]["runner_configs"]
+    );
+    let codex = find_harness(&status, "codex_cli");
+    assert_eq!(
+        codex["config_path"],
+        json!(codex_dir.join("config.toml").to_string_lossy().into_owned())
+    );
+    assert!(
+        codex["skills"]
+            .as_array()
+            .expect("codex skills")
+            .iter()
+            .all(|skill| skill["path"]
+                .as_str()
+                .is_some_and(|path| path
+                    .starts_with(&codex_dir.join("skills").to_string_lossy().into_owned()))),
+        "{codex}"
+    );
+    let claude = find_harness(&status, "claude_code");
+    assert_eq!(
+        claude["config_path"],
+        json!(
+            claude_dir
+                .join(".claude.json")
+                .to_string_lossy()
+                .into_owned()
+        )
+    );
+    assert!(
+        claude["skills"]
+            .as_array()
+            .expect("claude skills")
+            .iter()
+            .all(|skill| skill["path"]
+                .as_str()
+                .is_some_and(|path| path
+                    .starts_with(&claude_dir.join("skills").to_string_lossy().into_owned()))),
+        "{claude}"
+    );
+
+    // One-click assembly uses the persisted directories.
+    let (status_code, applied) = server
+        .write(
+            Method::POST,
+            "/api/harness/apply",
+            apply_body(CodexCli, SeatRole::Architect, None),
+        )
+        .await;
+    assert_eq!(status_code, StatusCode::OK, "{applied}");
+    assert!(codex_dir.join("config.toml").is_file());
+    assert!(
+        codex_dir
+            .join("skills")
+            .join("hub-architect")
+            .join("SKILL.md")
+            .is_file()
+    );
+    assert!(!root.join("home").join(".codex").exists());
+    let (status_code, applied) = server
+        .write(
+            Method::POST,
+            "/api/harness/apply",
+            apply_body(ClaudeCode, SeatRole::Architect, None),
+        )
+        .await;
+    assert_eq!(status_code, StatusCode::OK, "{applied}");
+    assert!(claude_dir.join(".claude.json").is_file());
+    assert!(
+        claude_dir
+            .join("skills")
+            .join("hub-architect")
+            .join("SKILL.md")
+            .is_file()
+    );
+    assert!(
+        !root.join("home").join(".claude.json").exists(),
+        "legacy Claude config path must stay untouched"
+    );
+    let (status_code, status) = server.get("/api/harness/status").await;
+    assert_eq!(status_code, StatusCode::OK, "{status}");
+    assert_eq!(
+        find_harness(&status, "codex_cli")["mcp"]["configured"],
+        json!(true)
+    );
+    assert_eq!(
+        find_harness(&status, "claude_code")["mcp"]["configured"],
+        json!(true)
+    );
+
+    // Invalid requests are rejected without touching the stored preferences.
+    for invalid in [
+        json!({
+            "architect": "antigravity",
+            "tech_leads": ["pi_agent"],
+            "codex_home": "relative/codex"
+        }),
+        json!({
+            "architect": "antigravity",
+            "tech_leads": ["pi_agent"],
+            "claude_config_dir": "relative/claude"
+        }),
+        json!({
+            "architect": "antigravity",
+            "tech_leads": ["pi_agent"],
+            "runner_configs": {"unknown_harness": {}}
+        }),
+        json!({
+            "architect": "antigravity",
+            "tech_leads": ["pi_agent"],
+            "runner_configs": {"pi_agent": {"model": "bad\u{0007}model"}}
+        }),
+        json!({
+            "architect": "antigravity",
+            "tech_leads": ["pi_agent"],
+            "runner_configs": {"pi_agent": {"permission_mode": "x".repeat(65)}}
+        }),
+    ] {
+        let (status_code, error) = server
+            .write(Method::PUT, "/api/harness/seats", invalid)
+            .await;
+        assert_eq!(status_code, StatusCode::BAD_REQUEST, "{error}");
+        assert_eq!(error["error"]["code"], json!("validation_error"), "{error}");
+    }
+    let unchanged = read_json(&prefs_path);
+    assert_eq!(unchanged["codex_home"], json!(codex_text));
+    assert_eq!(unchanged["claude_config_dir"], json!(claude_text));
+    assert_eq!(
+        unchanged["runner_configs"]["pi_agent"]["model"],
+        json!("claude-sonnet-4.5")
+    );
+    assert_eq!(
+        unchanged["runner_configs"]["pi_agent"]["paused"],
+        json!(true)
+    );
+}
+
+#[tokio::test]
+async fn legacy_harness_prefs_without_new_fields_reload_cleanly() {
+    let server = Fixture::start(Some(TOKEN)).await;
+    let prefs_path = server.harness_env.prefs_path.clone();
+    fs::write(
+        &prefs_path,
+        "{\n  \"architect\": \"claude_code\",\n  \"tech_lead\": \"codex_cli\"\n}\n",
+    )
+    .expect("write legacy prefs file");
+
+    let (status_code, fetched) = server.get("/api/harness/seats").await;
+    assert_eq!(status_code, StatusCode::OK, "{fetched}");
+    assert_eq!(fetched["seats"]["architect"], json!("claude_code"));
+    assert_eq!(fetched["seats"]["tech_lead"], json!("codex_cli"));
+    assert_eq!(fetched["seats"]["tech_leads"], json!(["codex_cli"]));
+    assert_eq!(fetched["seats"]["codex_home"], Value::Null);
+    assert_eq!(fetched["seats"]["claude_config_dir"], Value::Null);
+    assert_eq!(fetched["seats"]["runner_configs"], json!({}));
+
+    let (status_code, status) = server.get("/api/harness/status").await;
+    assert_eq!(status_code, StatusCode::OK, "{status}");
+    assert_eq!(status["seats"]["architect"], json!("claude_code"));
+    assert_eq!(status["seats"]["tech_lead"], json!("codex_cli"));
+    assert_eq!(status["seats"]["runner_configs"], json!({}));
+    let home = server.root().join("home");
+    assert_eq!(
+        status["codex_home"],
+        json!(home.join(".codex").to_string_lossy().into_owned())
+    );
+    assert_eq!(
+        status["claude_config_dir"],
+        json!(home.join(".claude").to_string_lossy().into_owned())
+    );
+    assert_eq!(
+        find_harness(&status, "claude_code")["config_path"],
+        json!(home.join(".claude.json").to_string_lossy().into_owned()),
+        "legacy prefs keep the legacy Claude config path"
+    );
+
+    // Existing full-replacement PUT semantics are preserved: omitting the new
+    // fields clears the overrides and serializes a legacy-shaped prefs file.
+    let (status_code, saved) = server
+        .write(
+            Method::PUT,
+            "/api/harness/seats",
+            json!({"architect": "antigravity", "tech_lead": "dsh_desktop"}),
+        )
+        .await;
+    assert_eq!(status_code, StatusCode::OK, "{saved}");
+    assert!(saved["seats"]["codex_home"].is_null());
+    assert!(saved["seats"]["claude_config_dir"].is_null());
+    assert_eq!(saved["seats"]["runner_configs"], json!({}));
+    let raw = fs::read_to_string(&prefs_path).expect("read rewritten prefs");
+    assert!(!raw.contains("codex_home"));
+    assert!(!raw.contains("claude_config_dir"));
+    assert!(!raw.contains("runner_configs"));
 }

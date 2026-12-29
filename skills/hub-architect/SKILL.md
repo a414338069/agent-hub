@@ -92,6 +92,8 @@ agent-hub wait --initiative <ID> --until IN_REVIEW,BLOCKED_ON_HUMAN,BLOCKED_ON_A
 
 **避免热循环**：`wait` 会先查快照，目标状态已经存在就立刻以 `0` 返回。因此同一个 `IN_REVIEW` 还没裁定、或同一个 `BLOCKED_ON_HUMAN` 还没有主人裁决时，不要再次挂起；先把当前命中全部处理完。`--after-id` 只移动事件游标，不能绕过状态快照命中。
 
+**短 shell 超时客户端（如 Codex Desktop / CLI）的分段 wait 约定**：这类客户端会先终止超时的 shell 命令，`agent-hub wait` 可能因此返回退出码 `124` 或表现为命令超时。**超时不等于完成，也不等于命中目标**。收到退出码 `124` 或命令超时后，先核对当前状态（`hub_list_work_packages` / `hub_list_decisions` 或分段输出），只有确认目标尚未命中时才续挂下一次 `wait`；可按客户端时限调小 `--timeout-secs`（例如 `300`）让每段等待稳定落在超时以内。续挂之间仍不得改用定时任务、周期消息或 LLM 轮询来观察看板；只有退出码为 `0` 且摘要确实命中目标时，才进入证据审阅。
+
 ## 唤醒后：只读精简证据再裁定
 
 1. 调 `hub_get_work_package(id=<work_package_id>)`，读当前 `status`、`review_round`、`gate_failures`、依赖与 worktree 绑定。不要拉全量过程日志。

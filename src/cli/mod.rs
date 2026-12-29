@@ -46,13 +46,29 @@ pub enum Command {
     /// Clean temporary worktrees/branches for one or all initiatives.
     Cleanup(CleanupArgs),
     /// Run the standards-compliant stdio MCP server (thin HTTP proxy).
-    Mcp(ConnectionArgs),
+    Mcp(McpArgs),
 }
 
 #[derive(Debug, Clone, Args)]
 pub struct ConnectionArgs {
     #[arg(long, env = "AGENT_HUB_URL", default_value = DEFAULT_URL)]
     pub url: String,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct McpArgs {
+    #[command(flatten)]
+    pub connection: ConnectionArgs,
+    /// MCP seat role. `architect` (default) exposes the full 12-tool review
+    /// proxy; `lead` exposes only the four hard-bound delivery tools.
+    #[arg(long, value_enum, default_value = "architect")]
+    pub role: crate::mcp::McpRole,
+    /// Work package id bound to a `--role lead` proxy (also AGENT_HUB_WORK_PACKAGE_ID).
+    #[arg(long, env = "AGENT_HUB_WORK_PACKAGE_ID")]
+    pub work_package_id: Option<u64>,
+    /// Delivery session id bound to a `--role lead` proxy (also AGENT_HUB_SESSION_ID).
+    #[arg(long, env = "AGENT_HUB_SESSION_ID")]
+    pub session_id: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -164,8 +180,14 @@ pub async fn run(cli: Cli) -> ExitCode {
         Command::Pause(args) => finish(print_control(args, "pause").await),
         Command::Resume(args) => finish(print_control(args, "resume").await),
         Command::Cleanup(args) => finish(cleanup(args).await),
-        Command::Mcp(args) => finish(crate::mcp::serve(&args.url).await),
+        Command::Mcp(args) => finish(run_mcp(args).await),
     }
+}
+
+async fn run_mcp(args: McpArgs) -> Result<(), String> {
+    let options =
+        crate::mcp::McpOptions::from_parts(args.role, args.work_package_id, args.session_id)?;
+    crate::mcp::serve_with_options(&args.connection.url, options).await
 }
 
 fn finish(result: Result<(), String>) -> ExitCode {

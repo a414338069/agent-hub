@@ -80,6 +80,7 @@ async fn embedded_assets_have_correct_types_and_index_references_resolve() {
     for (path, expected_type) in [
         ("/assets/tokens.css", "text/css; charset=utf-8"),
         ("/assets/app.css", "text/css; charset=utf-8"),
+        ("/assets/styles.css", "text/css; charset=utf-8"),
         ("/assets/app.js", "text/javascript; charset=utf-8"),
         ("/assets/favicon.svg", "image/svg+xml; charset=utf-8"),
     ] {
@@ -128,6 +129,10 @@ async fn embedded_assets_have_correct_types_and_index_references_resolve() {
     assert!(
         references.iter().any(|path| path == "/assets/app.css"),
         "index must reference the stylesheet: {references:?}"
+    );
+    assert!(
+        references.iter().any(|path| path == "/assets/styles.css"),
+        "index must reference the v0.6.0 overlay stylesheet: {references:?}"
     );
     assert!(
         references.iter().any(|path| path == "/assets/app.js"),
@@ -246,7 +251,9 @@ async fn panel_and_its_assets_are_embedded_under_the_same_strict_same_origin_csp
     );
     assert!(panel_html.contains("<title>Agent Hub"), "{panel_html:.300}");
     assert!(panel_html.contains("href=\"/assets/panel.css\""));
+    assert!(panel_html.contains("href=\"/assets/styles.css\""));
     assert!(panel_html.contains("src=\"/assets/panel.js\""));
+    assert!(panel_html.contains("src=\"/assets/app.js\""));
     assert!(
         !panel_html.contains("<script>"),
         "inline scripts are forbidden by script-src 'self'"
@@ -265,7 +272,9 @@ async fn panel_and_its_assets_are_embedded_under_the_same_strict_same_origin_csp
     for (path, expected_type) in [
         ("/assets/tokens.css", "text/css; charset=utf-8"),
         ("/assets/panel.css", "text/css; charset=utf-8"),
+        ("/assets/styles.css", "text/css; charset=utf-8"),
         ("/assets/panel.js", "text/javascript; charset=utf-8"),
+        ("/assets/app.js", "text/javascript; charset=utf-8"),
     ] {
         let response = client
             .get(server.http.url(path))
@@ -309,12 +318,14 @@ async fn panel_and_its_assets_are_embedded_under_the_same_strict_same_origin_csp
 const TOKENS_CSS: &str = include_str!("../web/assets/tokens.css");
 const APP_CSS: &str = include_str!("../web/assets/app.css");
 const PANEL_CSS: &str = include_str!("../web/assets/panel.css");
+const STYLES_CSS: &str = include_str!("../web/assets/styles.css");
 const APP_JS: &str = include_str!("../web/assets/app.js");
 const PANEL_JS: &str = include_str!("../web/assets/panel.js");
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const PANEL_HTML: &str = include_str!("../web/panel.html");
 const GUIDE_HTML: &str = include_str!("../docs/agent-hub-使用指南.html");
 const README_MD: &str = include_str!("../README.md");
+const MACOS_DOC: &str = include_str!("../docs/MACOS-PACKAGING.md");
 const INSTALLER_ISS: &str = include_str!("../scripts/agent-hub.iss");
 
 fn declaration_value<'a>(css: &'a str, name: &str) -> &'a str {
@@ -827,7 +838,11 @@ fn usage_guide_shares_brand_tokens_and_retires_legacy_seat_jargon() {
 
 #[test]
 fn dashboard_and_panel_report_client_kind_and_render_bridge_badge() {
-    for (label, html) in [("index.html", INDEX_HTML), ("panel.html", PANEL_HTML)] {
+    for (label, html, expected_initial) in [
+        ("index.html", INDEX_HTML, "DSH / Pi / Codex / Claude 桥接未知"),
+        // 悬浮窗保留旧 #bridge-badge 作为兼容兜底（由 styles.css 隐藏），四端徽标由 #panel-bridge-cluster 承载。
+        ("panel.html", PANEL_HTML, "DSH 桥接未知"),
+    ] {
         assert!(
             html.contains("id=\"bridge-badge\""),
             "{label} must expose a dedicated bridge badge element"
@@ -836,38 +851,71 @@ fn dashboard_and_panel_report_client_kind_and_render_bridge_badge() {
             html.contains("id=\"bridge-badge-label\""),
             "{label} must expose a visible bridge badge label"
         );
-        let expected_initial = if label == "index.html" { "DSH / Pi 桥接未知" } else { "DSH 桥接未知" };
         assert!(
             html.contains(expected_initial),
             "{label} must start at the unknown bridge state"
         );
     }
 
-    for (label, source, client) in [
-        ("app.js", APP_JS, "dashboard"),
-        ("panel.js", PANEL_JS, "panel"),
+    assert!(
+        APP_JS.contains("/api/events?client=dashboard"),
+        "app.js must report client=dashboard on its SSE connection"
+    );
+    for needle in [
+        "sse_subscribers_by_client",
+        "Object.prototype.hasOwnProperty.call(byClient, client)",
+        "return count > 0 ? 'online' : 'offline';",
+        "'dsh_bridge'",
+        "'pi_bridge'",
+        "'codex_bridge'",
+        "'claude_bridge'",
+        "function bridgeClientKind(summary, client)",
+        "function bridgeClientCount(summary, client)",
+        "function bridgeBadgeDetail(summary)",
+        "DSH ${label(dsh)} · Pi ${label(pi)} · Codex ${label(codex)} · Claude ${label(claude)}",
+        "badge.dataset.dshBridge = detail.dsh;",
+        "badge.dataset.piBridge = detail.pi;",
+        "badge.dataset.codexBridge = detail.codex;",
+        "badge.dataset.claudeBridge = detail.claude;",
+        "renderBridgeBadge",
+        "bridgeBadgeKind",
+        "state.deliverySeats",
+        "selected.has(end.seat) || end.kind === 'online'",
+        "bridge-badge-items",
+        "data-bridge-end",
+        "renderPanelBridgeBadge",
+        "startPanelBridgeBadge",
+        "panel-bridge-cluster",
+        "setInterval(refresh, 5000)",
+        "harnessApi('/api/status')",
+        "harnessApi('/api/harness/seats')",
     ] {
         assert!(
-            source.contains(&format!("/api/events?client={client}")),
-            "{label} must report client={client} on its SSE connection"
+            APP_JS.contains(needle),
+            "app.js missing four-end bridge badge contract: {needle}"
         );
-        for needle in [
-            "sse_subscribers_by_client",
-            "Object.prototype.hasOwnProperty.call(byClient, client)",
-            "return count > 0 ? 'online' : 'offline';",
-            "'dsh_bridge'",
-            "'pi_bridge'",
-            "function bridgeClientKind(summary, client)",
-            "function bridgeBadgeDetail(summary)",
-            "DSH ${label(dsh)} · Pi ${label(pi)}",
-            "renderBridgeBadge",
-            "bridgeBadgeKind",
-        ] {
-            assert!(
-                source.contains(needle),
-                "{label} missing bridge badge contract: {needle}"
-            );
-        }
+    }
+
+    assert!(
+        PANEL_JS.contains("/api/events?client=panel"),
+        "panel.js must report client=panel on its SSE connection"
+    );
+    for needle in [
+        "sse_subscribers_by_client",
+        "Object.prototype.hasOwnProperty.call(byClient, client)",
+        "return count > 0 ? 'online' : 'offline';",
+        "'dsh_bridge'",
+        "'pi_bridge'",
+        "function bridgeClientKind(summary, client)",
+        "function bridgeBadgeDetail(summary)",
+        "DSH ${label(dsh)} · Pi ${label(pi)}",
+        "renderBridgeBadge",
+        "bridgeBadgeKind",
+    ] {
+        assert!(
+            PANEL_JS.contains(needle),
+            "panel.js missing legacy bridge badge contract: {needle}"
+        );
     }
 
     for (label, css) in [("app.css", APP_CSS), ("panel.css", PANEL_CSS)] {
@@ -881,6 +929,36 @@ fn dashboard_and_panel_report_client_kind_and_render_bridge_badge() {
                 "{label} missing bridge badge style {rule}"
             );
         }
+    }
+    for rule in [
+        ".bridge-badge.has-chips",
+        ".bridge-end--online",
+        ".bridge-end--offline",
+        ".bridge-end--unknown",
+        ".panel-bridge-cluster",
+        ".panel-bridge-end--online",
+        ".panel-bridge-end--offline",
+        ".bridge-strip--quad #bridge-badge",
+    ] {
+        assert!(
+            STYLES_CSS.contains(rule),
+            "styles.css missing four-end bridge badge style {rule}"
+        );
+    }
+    // 悬浮窗必须由 app.js 的四端模式接管，并展示四端分端计数。
+    for needle in [
+        "id=\"panel-bridge-cluster\"",
+        "data-panel-bridge=\"dsh_bridge\"",
+        "data-panel-bridge=\"pi_bridge\"",
+        "data-panel-bridge=\"codex_bridge\"",
+        "data-panel-bridge=\"claude_bridge\"",
+        "href=\"/assets/styles.css\"",
+        "src=\"/assets/app.js\"",
+    ] {
+        assert!(
+            PANEL_HTML.contains(needle),
+            "panel.html missing four-end bridge markup: {needle}"
+        );
     }
 }
 
@@ -1332,12 +1410,12 @@ fn docs_and_installer_reflect_v040_two_tier_usage_and_one_click_plugin() {
         "README must describe the 0.3 sidebar + dual-view workspace"
     );
     assert!(
-        INSTALLER_ISS.contains("#define MyAppVersion \"0.5.0\""),
-        "scripts/agent-hub.iss must bump MyAppVersion to 0.5.0"
+        INSTALLER_ISS.contains("#define MyAppVersion \"0.6.0\""),
+        "scripts/agent-hub.iss must bump MyAppVersion to 0.6.0"
     );
     assert!(
-        !INSTALLER_ISS.contains("\"0.4.0\""),
-        "scripts/agent-hub.iss still carries the old 0.4.0 version"
+        !INSTALLER_ISS.contains("\"0.5.0\""),
+        "scripts/agent-hub.iss still carries the old 0.5.0 version"
     );
     assert!(
         !INSTALLER_ISS.contains("\"0.3.0\""),
@@ -1507,7 +1585,7 @@ fn dual_seat_usage_panel_and_sync_button_contract() {
 fn v050_harness_dialog_follows_approved_prototype_and_multi_delivery_pool() {
     for needle in [
         "const HARNESS_ORDER = ['antigravity', 'dsh_desktop', 'pi_agent', 'claude_code', 'codex_cli'];",
-        "const HARNESS_AUTO_HARNESSES = new Set(['dsh_desktop', 'pi_agent']);",
+        "const HARNESS_AUTO_HARNESSES = new Set(['dsh_desktop', 'pi_agent', 'codex_cli', 'claude_code']);",
         "function harnessSavedSeats()",
         "function harnessSeatsState()",
         "function harnessDraftDirty(state)",
@@ -1648,27 +1726,47 @@ fn v050_harness_dialog_follows_approved_prototype_and_multi_delivery_pool() {
     assert!(APP_CSS.contains(".harness-pool-chip.is-selected"));
     assert!(APP_CSS.contains(".harness-detail-toggle[aria-expanded=\"true\"]"));
 
-    // 看板与悬浮窗顶部桥接徽标兼容展示 DSH / Pi 在线状态。
+    // 看板顶部桥接徽标由 v0.5.0 的 DSH / Pi 双端扩展为 v0.6.0 的 DSH / Pi / Codex / Claude 四端。
     for (label, source) in [("app.js", APP_JS), ("panel.js", PANEL_JS)] {
         for needle in [
             "function bridgeClientKind(summary, client)",
             "function bridgeBadgeDetail(summary)",
-            "bridgeClientKind(summary, 'dsh_bridge')",
-            "bridgeClientKind(summary, 'pi_bridge')",
             "badge.dataset.dshBridge = detail.dsh;",
             "badge.dataset.piBridge = detail.pi;",
             "DSH ${label(dsh)} · Pi ${label(pi)}",
-            "byClient.pi_bridge",
-            "byClient.dsh_bridge",
         ] {
             assert!(
                 source.contains(needle),
-                "{label} missing dual DSH/Pi bridge badge contract: {needle}"
+                "{label} missing bridge badge contract: {needle}"
             );
         }
     }
-    assert!(INDEX_HTML.contains("DSH / Pi 桥接未知"), "index.html initial dual badge");
-    assert!(INDEX_HTML.contains("DSH / Pi 桥接插件连接状态"), "index.html initial badge title");
+    for needle in [
+        "client: 'dsh_bridge'",
+        "client: 'pi_bridge'",
+        "client: 'codex_bridge'",
+        "client: 'claude_bridge'",
+        "badge.dataset.codexBridge = detail.codex;",
+        "badge.dataset.claudeBridge = detail.claude;",
+    ] {
+        assert!(
+            APP_JS.contains(needle),
+            "app.js missing four-end bridge badge contract: {needle}"
+        );
+    }
+    for needle in [
+        "bridgeClientKind(summary, 'dsh_bridge')",
+        "bridgeClientKind(summary, 'pi_bridge')",
+        "byClient.pi_bridge",
+        "byClient.dsh_bridge",
+    ] {
+        assert!(
+            PANEL_JS.contains(needle),
+            "panel.js missing legacy DSH/Pi bridge badge contract: {needle}"
+        );
+    }
+    assert!(INDEX_HTML.contains("DSH / Pi / Codex / Claude 桥接未知"), "index.html initial four-end badge");
+    assert!(INDEX_HTML.contains("四端桥接连接状态（DSH / Pi / Codex / Claude"), "index.html initial badge title");
     assert!(PANEL_HTML.contains("DSH 桥接未知"), "panel.html keeps its static fallback label until renderBridgeBadge runs");
 }
 
@@ -1728,4 +1826,400 @@ fn v050_docs_and_skill_cover_subagent_delegation_and_pi_agent_delivery() {
             assert!(source.contains(needle), "{label} missing v0.5.0 UI doc: {needle}");
         }
     }
+}
+
+#[test]
+fn workspace_redesign_uses_full_bleed_shell_and_on_demand_usage_panel() {
+    assert!(APP_CSS.contains("max-width: none;"));
+    assert!(APP_CSS.contains("border-right: 1px solid var(--line);"));
+    assert!(APP_CSS.contains(".usage-panel[hidden]"));
+    assert!(APP_CSS.contains(".inbox.inbox--clear:not(.is-expanded)"));
+    assert!(APP_CSS.contains(".usage-capsule"));
+    assert!(APP_CSS.contains(".decision-capsule"));
+    for needle in [
+        "usagePanelOpen",
+        "toggle-usage-panel",
+        "autoCollapseEmpty",
+        "toggle-empty-columns",
+        "toggle-initiative-more",
+        "toggle-inbox-from-pill",
+    ] {
+        assert!(APP_JS.contains(needle), "app.js missing redesign hook: {needle}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WP-V06-06 · 四端桥接徽标、执行端装配真相校准与托管控制台
+// ---------------------------------------------------------------------------
+
+#[test]
+fn v060_four_end_bridge_badges_are_compact_in_topbar_and_counted_in_panel() {
+    assert!(INDEX_HTML.contains("href=\"/assets/styles.css\""));
+    assert!(INDEX_HTML.contains("id=\"bridge-badge-items\""));
+    assert!(INDEX_HTML.contains("DSH / Pi / Codex / Claude 桥接未知"));
+    for needle in [
+        "function bridgeClientCount(summary, client)",
+        "function bridgeClientKind(summary, client)",
+        "function bridgeBadgeKind(summary)",
+        "function bridgeBadgeDetail(summary)",
+        "const BRIDGE_ENDS = [",
+        "client: 'dsh_bridge', short: 'DSH', seat: 'dsh_desktop'",
+        "client: 'pi_bridge', short: 'Pi', seat: 'pi_agent'",
+        "client: 'codex_bridge', short: 'Codex', seat: 'codex_cli'",
+        "client: 'claude_bridge', short: 'Claude', seat: 'claude_code'",
+        "state.deliverySeats",
+        "selected.has(end.seat) || end.kind === 'online'",
+        "badge.classList.toggle('has-chips', visible.length > 0);",
+        "bridge-badge-items",
+        "data-bridge-end=\"${esc(end.client)}\"",
+        "${end.short} 连接 ${formatNumber(end.count)} 个",
+        "loadDeliverySeats()",
+        "harnessApi('/api/harness/seats')",
+        "updateDeliverySeatsFromStatus(status)",
+        "if (document.getElementById('panel-bridge-cluster'))",
+    ] {
+        assert!(
+            APP_JS.contains(needle),
+            "app.js missing four-end topbar/pool bridge contract: {needle}"
+        );
+    }
+    for needle in [
+        "function panelBridgeEndHtml(end)",
+        "function renderPanelBridgeBadge(summary, failed)",
+        "function startPanelBridgeBadge()",
+        "data-panel-bridge=\"${esc(end.client)}\"",
+        "renderPanelBridgeBadge(status, false)",
+        "setInterval(refresh, 5000)",
+        "if (document.getElementById('panel-bridge-cluster'))",
+        "harnessApi('/api/status')",
+    ] {
+        assert!(
+            APP_JS.contains(needle),
+            "app.js missing panel four-end connection count contract: {needle}"
+        );
+    }
+    let bridge_detail = APP_JS
+        .split("function bridgeBadgeDetail(summary)")
+        .nth(1)
+        .expect("app.js bridgeBadgeDetail")
+        .split("function bridgeEndTitle(")
+        .next()
+        .expect("bridgeBadgeDetail body");
+    for needle in ["ends", "dsh", "pi", "codex", "claude", "DSH ${label(dsh)} · Pi ${label(pi)} · Codex ${label(codex)} · Claude ${label(claude)}"] {
+        assert!(
+            bridge_detail.contains(needle),
+            "bridgeBadgeDetail missing four-end state: {needle}"
+        );
+    }
+    // 悬浮窗由 app.js 接管四端计数，且旧 #bridge-badge/#bridge-strip-note 被隐藏，避免重复渲染。
+    assert!(PANEL_HTML.contains("id=\"panel-bridge-cluster\""));
+    assert!(PANEL_HTML.contains("src=\"/assets/app.js\""));
+    assert!(PANEL_HTML.contains("href=\"/assets/styles.css\""));
+    for rule in [
+        ".bridge-badge.has-chips",
+        ".bridge-end--online",
+        ".bridge-end--offline",
+        ".panel-bridge-cluster",
+        ".panel-bridge-end--online",
+        ".panel-bridge-end--offline",
+        ".bridge-strip--quad #bridge-badge",
+    ] {
+        assert!(
+            STYLES_CSS.contains(rule),
+            "styles.css missing four-end bridge layout rule {rule}"
+        );
+    }
+}
+
+#[test]
+fn v060_harness_dialog_separates_auto_pool_and_exposes_runner_console() {
+    for needle in [
+        "const HARNESS_AUTO_ORDER = ['dsh_desktop', 'pi_agent', 'codex_cli', 'claude_code'];",
+        "const HARNESS_MANUAL_ORDER = ['antigravity'];",
+        "const HARNESS_AUTO_HARNESSES = new Set(['dsh_desktop', 'pi_agent', 'codex_cli', 'claude_code']);",
+        "const HARNESS_RUNNER_IDS = ['pi_agent', 'codex_cli', 'claude_code'];",
+        "自动交付执行池（DSH Desktop / Pi Agent / Codex CLI / Claude Code，全部带桥接自动抢单）",
+        "手动 MCP 接入（Antigravity，仅 MCP 不自动抢单）",
+        "harness-pool-group--auto",
+        "harness-pool-group--manual",
+        "仅 MCP · 不自动抢单",
+        "Codex（Desktop / CLI）",
+        "CODEX_HOME",
+        "codex_home",
+        "CLAUDE_CONFIG_DIR",
+        "claude_config_dir",
+        "MCP（审阅席）",
+        "MCP 状态",
+        "codex-hub-bridge",
+        "claude-hub-bridge",
+        "data-harness-codex-home-probe",
+        "data-harness-claude-dir-probe",
+        "harnessDirectoryOverrideHtml('harness-codex-home'",
+        "harnessDirectoryOverrideHtml('harness-claude-config-dir'",
+        "function harnessRunnerConsoleHtml(id, item, canWrite)",
+        "harnessRunnerConsoleHtml('pi_agent', item, harnessCanWrite())",
+        "harnessRunnerConsoleHtml('codex_cli', item, harnessCanWrite())",
+        "harnessRunnerConsoleHtml('claude_code', item, harnessCanWrite())",
+        "/api/runners/status",
+        "/api/runners/${encodeURIComponent(id)}/toggle",
+        "/api/runners/${encodeURIComponent(id)}/restart",
+        "/api/runners/${encodeURIComponent(id)}/logs",
+        "function refreshHarnessRunners()",
+        "function loadRunnerLogs(id, force = false)",
+        "function handleHarnessRunnerAction(id, action, button)",
+        "const HARNESS_RUNNER_STATUS = {",
+        "托管运行中",
+        "已暂停",
+        "未启用",
+        "缺少前置",
+        "缺少前置（桥接未释放）",
+        "启动异常",
+        "思考深度 / effort",
+        "权限档位",
+        "workspace-write",
+        "read-only",
+        "danger-full-access",
+        "bypassPermissions",
+        "acceptEdits",
+        "dontAsk",
+        "暂停托管",
+        "恢复托管",
+        "重启托管",
+        "查看托管日志",
+        "harness-runner-logs",
+        "data-harness-runner-logs",
+        "data-harness-runner-action=\"toggle\"",
+        "data-harness-runner-action=\"restart\"",
+        "data-harness-runner-action=\"logs\"",
+        "data-harness-runner-action=\"refresh\"",
+        "body.codex_home = harnessCodexHomeValue() || null;",
+        "body.claude_config_dir = harnessClaudeConfigDirValue() || null;",
+        "body.runner_configs = harnessRunnerConfigsPayload();",
+        "harnessRunnerConfigsPayload()",
+        "config.paused = Boolean(prev.paused);",
+        "updateHarnessSaveState()",
+        "harnessRunnerDirty()",
+        "harnessApi('/api/runners/status')",
+        "harnessApi('/api/harness/seats')",
+        "只读模式：托管参数与暂停/重启按钮已禁用",
+        "harnessRunnerFieldDisabled(canWrite)",
+        "const actionDisabled = !canWrite || !runnerEnabled || busy;",
+        "托管器在当前模式已禁用（--smoke 或未启用桌面托管）",
+        "harness-troubleshoot",
+        "data-harness-codex-worker-cmd",
+        "data-harness-claude-worker-cmd",
+        "data-harness-pi-worker-cmd",
+        "data-harness-codex-bridge-status",
+        "data-harness-claude-bridge-status",
+        "data-harness-runner-badge",
+        "data-runner-state",
+        "托管状态：${meta.label}",
+    ] {
+        assert!(
+            APP_JS.contains(needle),
+            "app.js missing v0.6.0 hosted runner / pool truth contract: {needle}"
+        );
+    }
+
+    let codex_detail = APP_JS
+        .split("function harnessCodexDetailHtml(item, seats)")
+        .nth(1)
+        .expect("app.js harnessCodexDetailHtml")
+        .split("function harnessClaudeDetailHtml(item, seats)")
+        .next()
+        .expect("harnessCodexDetailHtml body");
+    for needle in [
+        "Codex（Desktop / CLI）",
+        "CODEX_HOME",
+        "自定义目录覆写（codex_home）",
+        "data-harness-codex-home-probe",
+        "MCP（审阅席）",
+        "codex-hub-bridge 释放状态",
+        "harnessRunnerConsoleHtml('codex_cli'",
+    ] {
+        assert!(
+            codex_detail.contains(needle),
+            "Codex detail missing truth contract: {needle}"
+        );
+    }
+    let claude_detail = APP_JS
+        .split("function harnessClaudeDetailHtml(item, seats)")
+        .nth(1)
+        .expect("app.js harnessClaudeDetailHtml")
+        .split("function harnessDshDetailHtml(item, seats)")
+        .next()
+        .expect("harnessClaudeDetailHtml body");
+    for needle in [
+        "CLAUDE_CONFIG_DIR",
+        "自定义目录覆写（claude_config_dir）",
+        "data-harness-claude-dir-probe",
+        "MCP 状态",
+        "claude-hub-bridge 释放状态",
+        "harnessRunnerConsoleHtml('claude_code'",
+        "harness-troubleshoot",
+    ] {
+        assert!(
+            claude_detail.contains(needle),
+            "Claude detail missing truth contract: {needle}"
+        );
+    }
+    let pi_detail = APP_JS
+        .split("function harnessPiDetailHtml(item, seats)")
+        .nth(1)
+        .expect("app.js harnessPiDetailHtml")
+        .split("function harnessGenericDetailHtml(item)")
+        .next()
+        .expect("harnessPiDetailHtml body");
+    for needle in [
+        "harnessRunnerConsoleHtml('pi_agent'",
+        "harnessRunnerStatusBadgeHtml('pi_agent')",
+        "data-harness-pi-worker-cmd",
+        "harness-troubleshoot",
+    ] {
+        assert!(
+            pi_detail.contains(needle),
+            "Pi detail missing hosted runner contract: {needle}"
+        );
+    }
+    for rule in [
+        ".harness-pool-groups",
+        ".harness-pool-group-label",
+        ".harness-pool-group--manual",
+        ".harness-runner-console",
+        ".harness-runner-head",
+        ".harness-runner-grid",
+        ".harness-runner-input",
+        ".harness-runner-actions",
+        ".harness-runner-logs",
+        ".harness-runner-logs-body",
+        ".harness-runner-log-line",
+        ".harness-log-stream",
+    ] {
+        assert!(
+            STYLES_CSS.contains(rule),
+            "styles.css missing hosted runner console style {rule}"
+        );
+    }
+    // 非桌面写令牌模式下，所有写接口调用点都必须先经过 harnessCanWrite 门禁。
+    for needle in [
+        "if (!harnessCanWrite()) return;",
+        "async function openHarnessDialog()",
+    ] {
+        assert!(APP_JS.contains(needle), "app.js missing readonly write gate: {needle}");
+    }
+}
+
+#[test]
+fn v060_docs_cover_hosted_runner_codex_claude_four_end_and_macos() {
+    for (label, source) in [
+        ("README.md", README_MD),
+        ("SPEC.md", include_str!("../docs/SPEC.md")),
+        ("usage guide", GUIDE_HTML),
+    ] {
+        for needle in [
+            "0.6.0",
+            "托管器",
+            "codex-hub-bridge",
+            "claude-hub-bridge",
+            "CODEX_HOME",
+            "CLAUDE_CONFIG_DIR",
+            "codex_bridge",
+            "claude_bridge",
+            "自动交付执行池",
+            "手动 MCP 接入",
+            "托管运行中",
+            "已暂停",
+            "未启用",
+            "缺少前置",
+            "启动异常",
+            "查看托管日志",
+            "workspace-write",
+            "bypassPermissions",
+            "macOS",
+        ] {
+            assert!(
+                source.contains(needle),
+                "{label} missing v0.6.0 hosted runner / four-end / macOS doc contract: {needle}"
+            );
+        }
+        assert!(
+            !source.contains("C:\\Users\\") && !source.contains("/Users/") && !source.contains("/home/"),
+            "{label} must not leak machine-local user paths"
+        );
+    }
+    // 历史章节与旧契约不可被 v0.6.0 文档重写吞掉。
+    for needle in [
+        "0.5.0",
+        "pi-hub-bridge",
+        "10 个",
+        "tech_leads",
+        "claimed_harness",
+        "Pi Agent",
+        "DSH / Pi",
+    ] {
+        for (label, source) in [
+            ("README.md", README_MD),
+            ("SPEC.md", include_str!("../docs/SPEC.md")),
+            ("usage guide", GUIDE_HTML),
+        ] {
+            assert!(
+                source.contains(needle),
+                "{label} lost the v0.5.0 historical / compatibility contract: {needle}"
+            );
+        }
+    }
+    for (label, source) in [("README.md", README_MD), ("usage guide", GUIDE_HTML)] {
+        for needle in [
+            "5 行紧凑清单",
+            "席位编排",
+            "详情 ▾",
+            "自动抢单",
+            "MCP",
+            "并发",
+            "DSH / Pi",
+        ] {
+            assert!(
+                source.contains(needle),
+                "{label} missing preserved harness dialog UI baseline: {needle}"
+            );
+        }
+    }
+    assert!(README_MD.contains("v0.4.0 新特性"));
+    assert!(README_MD.contains("0.3 看板体验"));
+    for needle in ["0.4.0 新特性", "0.3 新特性", "0.2 新特性"] {
+        assert!(
+            GUIDE_HTML.contains(needle),
+            "usage guide lost historical section: {needle}"
+        );
+    }
+    // 使用指南 HTML 仍须唯一 id，不引入远程资源。
+    assert_unique_ids(GUIDE_HTML, "usage guide");
+
+    // macOS 打包文档需记录托管器进程组/stdin 生命线、PATH 补全、四套桥接资产与首次实测项。
+    for needle in [
+        "0.6.0",
+        "托管",
+        "codex-hub-bridge",
+        "claude-hub-bridge",
+        "pi-hub-bridge",
+        "PATH",
+        "进程组",
+        "stdin",
+        "process_group(0)",
+        "SIGTERM",
+        "SIGKILL",
+        "/opt/homebrew/bin",
+        "LaunchAgent",
+    ] {
+        assert!(
+            MACOS_DOC.contains(needle),
+            "docs/MACOS-PACKAGING.md missing v0.6.0 macOS doc contract: {needle}"
+        );
+    }
+    assert!(
+        !MACOS_DOC.contains("C:\\Users\\")
+            && !MACOS_DOC.contains("/Users/")
+            && !MACOS_DOC.contains("/home/"),
+        "docs/MACOS-PACKAGING.md must not leak machine-local user paths"
+    );
 }

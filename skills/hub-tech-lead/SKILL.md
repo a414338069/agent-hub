@@ -1,19 +1,21 @@
 ---
 name: hub-tech-lead
 description: >-
-  Agent Hub 交付席在 DSH 原生会话或 Pi Agent 托管会话中的通用工作流。当你被桥接认领或续推到某个工作包，需要先读 latest context 与只读蓝图、优先执行置顶的最新裁决指令、在绑定的 Git worktree 内实现并自检、调用 hub_submit 过机械门禁、处理审阅打回/合入冲突、按水位写接力单或调用 hub_escalate 升级时使用。审阅席的拆单、审阅与收口不使用本 Skill。
+  Agent Hub 交付席在 DSH Desktop、Pi Agent、Codex CLI 或 Claude Code 托管会话中的通用工作流（Antigravity 为手动 MCP + Skill 接入）。当你被桥接认领或续推到某个工作包，需要先读 latest context 与只读蓝图、优先执行置顶的最新裁决指令、在绑定的 Git worktree 内实现并自检、调用 hub_submit 过机械门禁、处理审阅打回/合入冲突、按水位写接力单或调用 hub_escalate 升级时使用。审阅席的拆单、审阅与收口不使用本 Skill。
 ---
 
 # Agent Hub 交付席
 
-你是 Agent Hub 的**交付席**：在 DSH 原生会话或 Pi Agent 托管会话里组织实现、验证并交付一个已认领的**工作包**。所有状态、裁定和反馈以 Agent Hub 为准。本 Skill 绑定 4 个由桥接注册的原生工具：`hub_get_context`、`hub_submit`、`hub_save_handoff`、`hub_escalate`（DSH 由 `dsh-hub-bridge` 注册为 Host Tool，Pi Agent 由 `pi-hub-bridge` Extension 注册为扩展工具，参数与语义一致）。它们自动用当前会话绑定的工作包，**不接受模型自行传入 id**；不要伪造 id，也不要把 `hub_review_work_package` 当成交工工具（它是审阅席的 MCP 工具）。
+你是 Agent Hub 的**交付席**：在 DSH Desktop、Pi Agent、Codex CLI 或 Claude Code 托管会话里组织实现、验证并交付一个已认领的**工作包**。所有状态、裁定和反馈以 Agent Hub 为准。本 Skill 绑定 4 个由桥接注册的原生工具：`hub_get_context`、`hub_submit`、`hub_save_handoff`、`hub_escalate`（DSH 由 `dsh-hub-bridge` 注册为 Host Tool，Pi Agent 由 `pi-hub-bridge` Extension 注册为扩展工具，Codex CLI 由 `codex-hub-bridge` Worker、Claude Code 由 `claude-hub-bridge` Worker 通过受限 MCP 配置注册，参数与语义一致）。它们自动用当前会话绑定的工作包，**不接受模型自行传入 id**；不要伪造 id，也不要把 `hub_review_work_package` 当成交工工具（它是审阅席的 MCP 工具）。
 
-## 交付席执行端兼容（DSH Desktop / Pi Agent）
+## 交付席执行端兼容（DSH Desktop / Pi Agent / Codex CLI / Claude Code）
 
-- 交付席执行池（`tech_leads`）可同时包含 `dsh_desktop` 与 `pi_agent`，两者通过 `claimed_harness` 保证同一工作包只被一个执行端认领；`claude_code` / `codex_cli` / `antigravity` 以 MCP + Skill 接入，不后台自动抢单。
+- 交付席执行池（`tech_leads`）可包含 `dsh_desktop`、`pi_agent`、`codex_cli`、`claude_code`，各执行端通过 `claimed_harness` 保证同一工作包只被一个执行端认领；`antigravity` 仅手动 MCP + Skill 接入，不后台抢单。
 - **DSH Desktop**：`dsh-hub-bridge` 插件注册 4 个原生 Host Tool，SSE 连接 `?client=dsh_bridge`；`hub_save_handoff` 成功后按水位轮转由桥接拉起继任会话。
 - **Pi Agent**：`pi-hub-bridge` 由两部分组成——Pi Extension（`extensions/pi-hub-bridge/index.js`，仅在设置了 `AGENT_HUB_WORK_PACKAGE_ID` 的托管交付模式激活 4 个工具与无人值守系统约束；普通交互式 `pi` 会话保持静默，仅保留 `/hub` 查询）和 Node 24 桥接 Worker（`worker.mjs`，SSE 连接 `?client=pi_bridge`，在绑定 worktree 内启动 `pi --mode rpc`）。Worker 只在 `seats.tech_leads` 包含 `pi_agent` 时抢单；`hub_save_handoff` 成功后调用 `ctx.shutdown()` 优雅退出，由 Worker 启动继任会话并继续按水位轮转。
-- 无论运行在哪个执行端，**工具名称、工作流步骤、门禁与裁决语义完全相同**：先 `hub_get_context()`，再按本 Skill 执行；Pi Agent 会话同样严禁 `ask_user_question` / `request_user_input` 或反问等待确认。若 Pi 会话中 4 个 `hub_*` 工具缺失，说明扩展未加载或当前不是托管交付会话，停止写入并在 `hub_escalate` 或回复中如实报告，不要手工拼 HTTP 伪造状态。
+- **Codex CLI**：`codex-hub-bridge` 托管 Worker（SSE 连接 `?client=codex_bridge`），只在 `seats.tech_leads` 包含 `codex_cli` 时抢单；首次执行 `codex exec --json`、续推 `codex exec resume`，通过 `-c` 覆写 `mcp_servers.agent-hub` 并保留用户 `config.toml` 其余内容（不传 `--ignore-user-config`），只暴露 `agent-hub mcp --role lead` 的 4 个硬绑定工具，按 4 桶 Token 精确上报；`hub_save_handoff` 后按水位轮转起全新会话并注入最新接力单；托管模式（`AGENT_HUB_MANAGED_BY_HUB=1`）下 Hub 关闭 stdin 时 Worker 自退。
+- **Claude Code**：`claude-hub-bridge` 托管 Worker（SSE 连接 `?client=claude_bridge`），只在 `seats.tech_leads` 包含 `claude_code` 时抢单；以 `claude -p --output-format stream-json --verbose --strict-mcp-config` + 临时单包 MCP JSON 配置 + `--permission-mode`（默认 `bypassPermissions`）+ `--disallowedTools AskUserQuestion` + `--append-system-prompt` 启动，Prompt 写入子进程 stdin 后立即 `stdin.end()` 关闭；续推使用 `--resume <session_id>`；只暴露 `agent-hub mcp --role lead` 的 4 个硬绑定工具，`result.modelUsage` 4 桶直报（`harness=claude_code`、`seat=lead`、`source=exact_events`）；`hub_save_handoff` 后按水位轮转起全新会话并注入最新接力单；托管模式（`AGENT_HUB_MANAGED_BY_HUB=1`）下 Hub 关闭 stdin 时 Worker 自退。
+- 无论运行在哪个执行端，**工具名称、工作流步骤、门禁与裁决语义完全相同**：先 `hub_get_context()`，再按本 Skill 执行；所有会话同样严禁 `ask_user_question` / `request_user_input` 或反问等待确认（Claude Code 桥接还通过 `--disallowedTools AskUserQuestion` 禁用该工具）。若 DSH Desktop / Pi Agent / Codex CLI / Claude Code 会话中 4 个 `hub_*` 工具缺失，说明桥接未加载或当前不是托管交付会话，停止写入并在 `hub_escalate` 或回复中如实报告，不要手工拼 HTTP 伪造状态。
 
 ## 每次开工先读最新上下文
 
@@ -58,7 +60,7 @@ description: >-
 
 ## 实现、自检与交工
 
-1. 以 `work_package.description`、`scope`、`non_goals`、`verify_cmd` 以及只读蓝图作为验收清单。用 DSH 原生能力完成工作：复杂的独立调查、实现或测试可派 sub-agent，但要在提示里给全工作目录、边界、上下文与验收标准；最终改动、复核、Git 操作和 `hub_submit` 由你负责。
+1. 以 `work_package.description`、`scope`、`non_goals`、`verify_cmd` 以及只读蓝图作为验收清单。用当前执行端原生能力完成工作：复杂的独立调查、实现或测试可派 sub-agent，但要在提示里给全工作目录、边界、上下文与验收标准；最终改动、复核、Git 操作和 `hub_submit` 由你负责。
 2. 在工作目录内做最小、完整的改动和必要的真实测试。只使用工作包需要的文件；别把日志、临时文件或凭据带进提交。
 3. 交工前逐项自检，**全过才可调用 `hub_submit`**：
 
@@ -82,7 +84,7 @@ description: >-
 
 - **什么时候派**：只读调查/定位（根因、现有实现、测试缺口）、互不依赖的独立实现或文档更新、可并行的测试补全。需要顺序推理或共享同一文件的改动不要并行派，避免互相覆盖。
 - **提示里必须给全**：绑定 worktree 的绝对路径、工作包 `scope` 与 `non_goals`、只读蓝图关键约束、要改/要读的具体文件、验收命令（`verify_cmd` 原样）、交付格式（改了哪些文件、跑了什么命令、真实结果如何）。
-- **子代理禁止事项**：不得 `git push`、不得合并到 `main`、不得改写 Git 历史或切换分支、不得超出 `scope` 改文件、不得触碰宿主安装目录或真实 DSH/Pi 配置、不得把私人本机路径写进源码/文档/测试、不得调用 `hub_*` 工具改变工作包状态（Hub 工具只属于交付席会话）。
+- **子代理禁止事项**：不得 `git push`、不得合并到 `main`、不得改写 Git 历史或切换分支、不得超出 `scope` 改文件、不得触碰宿主安装目录或真实 DSH/Pi/Codex/Claude 配置、不得把私人本机路径写进源码/文档/测试、不得调用 `hub_*` 工具改变工作包状态（Hub 工具只属于交付席会话）。
 - **回收与验证**：子代理返回后由交付席 `git diff` 逐文件复核、检查越界与残留，再统一运行 `verify_cmd`；子代理自报“已通过”不能替代交付席的真实执行结果。一个需求形成一条真实提交，提交前看完整 diff。
 - **失败处理**：子代理超时、结果不完整或与你冲突时，优先收窄任务重新委派或在交付席内直接修复，不要把失败或未验证的改动提交进分支。
 
@@ -119,7 +121,7 @@ description: >-
 
 ## 水位轮转：立即整理接力单
 
-桥接在每次交工边界/正常完成边界读取水位；同一 DSH 会话达到 `handoffTokenThreshold`（默认 `400,000` tokens）或 `rounds_in_session` 满 `3` 时，会发来带 `[Agent Hub 水位轮转]` 的提示。**这是本会话最后一条指令：停止新开发，马上归档。** 不要先再写一轮代码、再交一次工或等待自动压缩。
+桥接在每次交工边界/正常完成边界读取水位；同一会话达到 `handoffTokenThreshold`（默认 `400,000` tokens）或 `rounds_in_session` 满 `3` 时，会发来带 `[Agent Hub 水位轮转]` 的提示。**这是本会话最后一条指令：停止新开发，马上归档。** 不要先再写一轮代码、再交一次工或等待自动压缩。
 
 阈值以中台 `/api/config`（`GET` / `PATCH`）与 `/api/work-packages/:id/sessions` 返回的 `should_rotate` 为**单一事实来源**：DSH 设置页保存 `handoffTokenThreshold` / `handoffRoundThreshold` 时会同步 `PATCH /api/config` 并镜像中台响应，不再各自取 `min(server, local)` 或维护 400,000 vs 600,000 两套值。不要手改本地默认值绕过中台，也不要假设 DSH 设置页会覆盖中台阈值。`BLOCKED_ON_HUMAN` / `PAUSED` / `DONE` / `CANCELLED` 状态下桥接不会触发水位轮转，收到轮转提示前也不要自行归档。
 
@@ -136,7 +138,7 @@ hub_save_handoff(
 ```
 
 - `progress_summary` 与 `next_actions` 必须非空，`changed_files` 要列真实已改/新建文件；`key_decisions` 与 `remaining_risks` 也要诚实填写，不能只写空话。
-- 一次调用足够：中台会在同一事务中保存**接力单**并把当前 DSH 会话标为 `ROTATED`。成功后不要重复调用、不要继续 `hub_submit`；桥接会让新会话带着最新接力单接手。若调用失败，按真实错误报告，不要假装已归档。
+- 一次调用足够：中台会在同一事务中保存**接力单**并把当前会话标为 `ROTATED`。成功后不要重复调用、不要继续 `hub_submit`；桥接会让新会话带着最新接力单接手。若调用失败，按真实错误报告，不要假装已归档。
 
 ## 主动升级：不猜需求，不带病硬撑
 

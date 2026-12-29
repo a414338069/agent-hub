@@ -1151,6 +1151,15 @@ async function main() {
   }
   process.on('SIGINT', () => shutdown('SIGINT'))
   process.on('SIGTERM', () => shutdown('SIGTERM'))
+  if (process.env.AGENT_HUB_MANAGED_BY_HUB === '1') {
+    // Hub-managed mode: the Hub keeps the write end of our stdin pipe open as
+    // a parent lifeline. When the Hub dies the kernel closes that end, so EOF
+    // must trigger an orderly shutdown. Manual runs keep their old behavior.
+    const onStdinEof = () => shutdown('stdin EOF')
+    process.stdin.on('end', onStdinEof)
+    process.stdin.on('close', onStdinEof)
+    process.stdin.resume()
+  }
   worker.start()
   console.error(`pi-hub-bridge: worker started for ${config.baseUrl}`)
 }

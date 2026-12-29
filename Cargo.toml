@@ -1,6 +1,6 @@
 [package]
 name = "agent-hub"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 description = "Local R&D collaboration hub: domain core, SQLite WAL persistence and WBS DAG kernel"
 license = "MIT"
@@ -23,7 +23,7 @@ required-features = ["desktop"]
 
 [features]
 default = []
-desktop = ["dep:tao", "dep:wry", "dep:tray-icon", "dep:muda", "dep:windows-sys", "dep:getrandom"]
+desktop = ["dep:tao", "dep:wry", "dep:tray-icon", "dep:muda", "dep:getrandom"]
 
 [dependencies]
 async-stream = "0.3"
@@ -54,7 +54,9 @@ muda = { version = "=0.22.3", optional = true }
 getrandom = { version = "0.4", optional = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", optional = true, features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging"] }
+# Non-optional: the managed-runner Win32 Job Object support is part of the
+# core library (`agent-hub serve` as well as the desktop binary).
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 tempfile = "3"

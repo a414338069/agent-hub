@@ -95,7 +95,7 @@ fn embedded_pi_bridge_ships_ten_runtime_files_without_tests() {
         .find(|(path, _)| path == "package.json")
         .expect("embedded package.json");
     let text = std::str::from_utf8(&package.1).expect("package.json is UTF-8");
-    assert!(text.contains("\"version\": \"0.5.0\""), "{text}");
+    assert!(text.contains("\"version\": \"0.6.0\""), "{text}");
     assert!(text.contains("\"extensions\""), "pi extension manifest is preserved: {text}");
 
     // DSH bridge remains 17 files and never embeds its test trees either.
@@ -243,34 +243,43 @@ fn pi_agent_architect_only_assembly_never_releases_or_removes_delivery_extension
 
 #[test]
 fn v050_versions_and_packaging_scripts_are_aligned() {
-    assert_eq!(env!("CARGO_PKG_VERSION"), "0.5.0");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "0.6.0");
 
     let cargo_toml = include_str!("../Cargo.toml");
-    assert!(cargo_toml.contains("version = \"0.5.0\""), "Cargo.toml must be 0.5.0");
+    assert!(cargo_toml.contains("version = \"0.6.0\""), "Cargo.toml must be 0.6.0");
     let cargo_lock = include_str!("../Cargo.lock");
     let agent_hub_entry = cargo_lock
         .split("name = \"agent-hub\"")
         .nth(1)
         .expect("Cargo.lock agent-hub entry");
     assert!(
-        agent_hub_entry.trim_start().starts_with("version = \"0.5.0\""),
-        "Cargo.lock agent-hub must be 0.5.0: {:.120}",
+        agent_hub_entry.trim_start().starts_with("version = \"0.6.0\""),
+        "Cargo.lock agent-hub must be 0.6.0: {:.120}",
         agent_hub_entry
     );
     let dsh_pkg = include_str!("../dsh-hub-bridge/package.json");
     let pi_pkg = include_str!("../pi-hub-bridge/package.json");
-    for (label, source) in [("dsh-hub-bridge/package.json", dsh_pkg), ("pi-hub-bridge/package.json", pi_pkg)] {
-        assert!(source.contains("\"version\": \"0.5.0\""), "{label} must be 0.5.0");
-        assert!(!source.contains("\"version\": \"0.4.0\""), "{label} still carries 0.4.0");
+    let codex_pkg = include_str!("../codex-hub-bridge/package.json");
+    let claude_pkg = include_str!("../claude-hub-bridge/package.json");
+    for (label, source) in [
+        ("dsh-hub-bridge/package.json", dsh_pkg),
+        ("pi-hub-bridge/package.json", pi_pkg),
+        ("codex-hub-bridge/package.json", codex_pkg),
+        ("claude-hub-bridge/package.json", claude_pkg),
+    ] {
+        assert!(source.contains("\"version\": \"0.6.0\""), "{label} must be 0.6.0");
+        assert!(!source.contains("\"version\": \"0.5.0\""), "{label} still carries 0.5.0");
     }
     let iss = include_str!("../scripts/agent-hub.iss");
-    assert!(iss.contains("#define MyAppVersion \"0.5.0\""), "installer version must be 0.5.0");
-    assert!(!iss.contains("\"0.4.0\""), "installer must not keep the old version");
+    assert!(iss.contains("#define MyAppVersion \"0.6.0\""), "installer version must be 0.6.0");
+    assert!(!iss.contains("\"0.5.0\""), "installer must not keep the old version");
 
     let package_script = include_str!("../scripts/package-desktop.ps1");
     let build_script = include_str!("../scripts/build-installer.ps1");
     for (label, script) in [("package-desktop.ps1", package_script), ("build-installer.ps1", build_script)] {
         assert!(script.contains("pi-hub-bridge"), "{label} must package pi-hub-bridge");
+        assert!(script.contains("codex-hub-bridge"), "{label} must package codex-hub-bridge");
+        assert!(script.contains("claude-hub-bridge"), "{label} must package claude-hub-bridge");
         assert!(script.contains("dsh-hub-bridge"), "{label} must keep packaging dsh-hub-bridge");
         assert!(script.contains("test-kit"), "{label} must keep excluding test-kit");
         assert!(script.contains("piExcludedPath") || script.contains("pi-hub-bridge\\$excluded") || script.contains("pi-hub-bridge\\$excluded"), "{label} must reject excluded Pi test trees in the output");

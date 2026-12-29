@@ -15,16 +15,17 @@
 
 ## Solution
 
-构建一个名为 `agent-hub` 的本地研发协同中台（Rust 单二进制 + SQLite WAL + 内嵌 Web 看板），配合一个纯代码的 DSH Cordis 桥接插件 `dsh-hub-bridge` 与两份通用角色 Skill（`hub-architect` / `hub-tech-lead`），将研发协作收敛为**「人只在起点定蓝图、红线点拍板、终点做验收」**的闭环：
+构建一个名为 `agent-hub` 的本地研发协同中台（Rust 单二进制 + SQLite WAL + 内嵌 Web 看板 + 本地 Worker 托管器），配合四套纯代码桥接（`dsh-hub-bridge` / `pi-hub-bridge` / `codex-hub-bridge` / `claude-hub-bridge`）与两份通用角色 Skill（`hub-architect` / `hub-tech-lead`），将研发协作收敛为**「人只在起点定蓝图、红线点拍板、终点做验收」**的闭环：
 
 1. **席位与执行端解耦**：中台只识别**审阅席**与**交付席**两个**席位**以及统一的**工作包**协议，不绑定具体工具。
 2. **WBS 并行与物理隔离**：**需求单**按有向无环依赖图（DAG）拆解为**工作包**；无依赖工作包在并发上限内并行派发，各自独占独立 `git worktree`；前置依赖通过**审阅席**验收且合入**集成分支**后才解锁下游；单包合入即删临时 worktree 与分支，收口时兜底清零。
 3. **交工前置机械门禁**：**交付席**交工时由 Rust 中台先做确定性核验（干净提交、真实 diff 统计、`verify_cmd` 通过），低级失败直接退回自修，0 高阶 Token 浪费。
-4. **零 Token 事件唤醒**：**审阅席**通过后台阻塞命令 `agent-hub wait` 监听 SSE，**交付席**（DSH）由 `dsh-hub-bridge` 插件监听 SSE 并原生创建/续推桌面可见会话，等待期均不消耗模型 Token。
+4. **零 Token 事件唤醒**：**审阅席**通过后台阻塞命令 `agent-hub wait` 监听 SSE；**交付席**由对应桥接监听 SSE 并自动抢单——DSH Desktop 由 `dsh-hub-bridge` 插件原生创建/续推桌面可见会话，Pi Agent / Codex CLI / Claude Code 由各自桥接 Worker 托管 CLI 会话（内嵌桌面端由本地 Worker 托管器随席位自动拉起并保活），等待期均不消耗模型 Token。
 5. **交工边界主动轮转（统一水位）**：每次**推进轮**交工时由 DSH 插件读取**统一配置**的水位阈值（`handoff_token_threshold` 默认 `400,000 tokens`、`handoff_round_threshold` 默认 `3` 个**推进轮**），达到即在 DSH `550,464` 自动压缩线之前主动生成**接力单**并归档旧会话，下一轮自动拉起新会话接力并完整记录进**会话链**。阈值通过 `GET/PATCH /api/config` 持久化到 `hub_control` 并即时刷新运行中的 `HubConfig`，`should_rotate` 与 DSH 设置页共用同一事实来源，不再出现 400,000 与 600,000 两套阈值。
 6. **两级裁决与权限硬隔离**：纯技术/环境故障（门禁连败、合入冲突、执行异常/超时）先由**审阅席**在每工作包预算内（`max_architect_interventions` 默认 `2`）自主处置；审阅 3 次打回、DSH 弹窗阻塞、蓝图越界、高风险以及超出预算的技术项永远直达**主人**。`ARCHITECT` 层级裁决只能由 `hub_handle_technical_decision` 处置或原地升级；`POST /api/decisions/:id/resolve` 是主人路由，硬拒绝 `X-Agent-Hub-Client: mcp-architect`（403）。
 7. **双席 Token 账本**：持久化精确 4 桶 Token（`input / output / cache_read / cache_write`）与峰值上下文，按需求单 → 工作包 → 席位（审阅席 / 交付席）→ 模型拆分，明确区分「累计消耗」与「当前上下文水位」；交付席由桥接精确折叠上报，审阅席通过只读解析 Antigravity transcript 同步，找不到日志时诚实标记 `collected: false`。
 8. **可控红线与急停**：5 类人工介入红线自动冻结**工作包**并生成结构化**裁决单**；主人层级裁决置顶在「待主人拍板」，以「人话视图」展示发生了什么 / 影响范围 / 为什么需要你拍板与选项后果，`raw_evidence` 默认折叠；审阅席处置中的在下方折叠区，托盘仅在 `open_human > 0` 时亮红点。任意时刻支持单包或全局一键急停。
+9. **本地 Worker 托管器（v0.6.0）**：Rust `src/runner/` 随内嵌桌面端生命周期运行，按交付席池 `tech_leads` 自动拉起并保活 Pi Agent / Codex CLI / Claude Code 的桥接 Worker；状态机、失败退避与熔断、环形日志、跨平台进程树回收（Windows Job Object / macOS Unix 进程组 + stdin 生命线）与 macOS GUI PATH 补全统一由服务端负责。`--smoke` 禁用托管器、不拉起外部 Worker。
 
 ## User Stories
 
@@ -69,6 +70,9 @@
 28. 作为**审阅席**，我希望在收到 `ARCHITECT` 层级技术裁决时能用 `hub_handle_technical_decision` 给指引重试或附带人话摘要原地升级主人，且不能越权处理 `HUMAN` 层级项，以便技术问题快速自愈、主人只在真正需要拍板时被打扰。
 29. 作为**主人**，我希望在需求单、工作包和席位维度看到准确的 4 桶 Token 累计消耗、缓存命中率、峰值上下文与需求级公共开销，并能在收口前同步审阅席 Token，以便区分「累计消耗」与「当前上下文水位」并掌握真实成本。
 30. 作为**交付席**，我希望最新裁决指令置顶出现在任务消息顶部并优先于旧意见执行，且桥接不会在阻塞态误触发轮转或吞掉 `decision_resolved`，以便裁决真正生效、推进不撞车。
+31. 作为**主人**，我希望在「执行端装配」里把 Pi Agent / Codex CLI / Claude Code 勾进交付席池后，服务端自动静默拉起对应桥接 Worker 并保活，退出或取消勾选时回收整个进程树，以便不必手工开终端跑 Worker。
+32. 作为**主人**，我希望在 Pi / Codex / Claude 行内看到托管状态徽标、模型 / 思考深度 / 权限档位、暂停恢复、重启与最近 100 行托管日志，以便异常时不用翻终端就能定位。
+33. 作为**主人**，我希望看板顶栏与悬浮窗实时显示 DSH / Pi / Codex / Claude 四端桥接在线情况，且主看板按已勾选交付席或在线端紧凑展示，以便一眼判断哪一端没连上。
 
 ## Implementation Decisions
 
@@ -80,6 +84,7 @@
   - **Git & Gate 执行器**：基于本机 `git` 管理**集成分支**、每**工作包**独立 `git worktree` 创建/合入/冲突检测/两级清理，以及交工前置机械门禁（干净工作区 + 新 commit + 真实 `git diff --stat` + 实跑 `verify_cmd`）。
   - **HTTP + SSE 服务与内嵌 Web 看板**：仅绑定 `127.0.0.1`（默认端口配置化）；提供完整 REST API、SSE 事件流（含 `Last-Event-ID` 断点续传或启动全量状态对账），并将轻量单页看板静态资源编译嵌入二进制。
   - **MCP Server（stdio）**：薄代理本地 HTTP API，供 Antigravity 等外部**执行端**挂载使用。
+  - **本地 Worker 托管器（`src/runner/`）**：`RUNNER_IDS = [pi_agent, codex_cli, claude_code]`（DSH Desktop 由自身插件运行，不在托管范围）；`registry.rs` 解析各 CLI 与桥接 Worker 候选路径，`supervisor.rs` 串行状态机（启动 / 停止 / 退避 / 熔断 / 重启 / 暂停恢复 / 平滑重配），`child.rs` 负责跨平台进程树与 stdin 生命线，`logbuf.rs` 保留最近 100 行 stdout / stderr，`path.rs` 生成托管 Worker 的有效 PATH。默认退避 `2s → 5s → 15s`、连续失败 5 次熔断 `crashed`、`SIGTERM` 后宽限 5 秒升级 `SIGKILL`。仅内嵌桌面端（非 `--smoke`）调用 `AppState::start_runners()` 启用；`Drop` / 退出时发送 `Shutdown` 停止全部 Worker 并回收进程树。
   - **CLI 入口**：提供 `serve`、`mcp`、`wait`、`status`、`pause`、`resume`、`cleanup` 子命令。
   - **`Notifier` 扩展接口**：预留可插拔 Trait，v1 提供空实现（仅落日志与看板），为 v2 接入企微/QQ 通知预留稳定接缝。
 - **`dsh-hub-bridge`（DSH Cordis Host 插件）**：
@@ -89,9 +94,17 @@
   - 零外部 npm 依赖，仅用 Node 24 内置模块；运行期共 10 个文件（`index.js`、`worker.mjs`、`package.json`、`README.md` 与 6 个 `lib/*.js`），`test/` 与 `test-kit/` 不进入嵌入式资产与安装包。
   - **Pi Extension（`index.js`）**：仅当环境变量 `AGENT_HUB_WORK_PACKAGE_ID` 存在且为正整数时激活托管交付模式，注册 4 个原生工具 `hub_get_context / hub_submit / hub_save_handoff / hub_escalate`、注入无人值守系统约束，并在 `turn_end` 把 `event.message.usage` 折叠为精确 4 桶（`harness: "pi_agent"`、`seat: "lead"`、`source: "exact_events"`）上报 `POST /api/usage/report`。普通交互式 `pi` 会话保持静默，仅保留 `/hub` 查询命令。
   - **SSE/RPC Worker（`worker.mjs`）**：连接 `GET /api/events?client=pi_bridge`，抢单前读取 `/api/harness/status` 并要求 `seats.tech_leads` 包含 `pi_agent`；只对 `READY_FOR_DEV` 且 `claimed_harness` 为空或 `pi_agent` 的工作包调用 `POST /api/work-packages/:id/claim`（请求体 `{"harness":"pi_agent"}`）。在绑定 worktree 内启动 `pi --mode rpc`，处理续推、最新裁决指令置顶、水位轮转接力与 DONE/CANCELLED 优雅退出；Windows 上自动解析 `pi.cmd`/`pi.exe` 或回退 `cmd.exe /d /s /c pi ...`。
+- **`codex-hub-bridge`（Codex Desktop / CLI 交付席桥接包）**：
+  - 零外部 npm 依赖，仅用 Node 24 内置模块；运行期共 9 个文件（`package.json`、`README.md`、`worker.mjs` 与 6 个 `lib/*.js`：`config / http / sse / messages / codex-runner / usage`），`test/` 与 `test-kit/` 不进入嵌入式资产与安装包；内嵌为 `EmbeddedCodexBridge`，交付席装配释放到 `<local_appdata>/agent-hub/codex-hub-bridge/`。
+  - **SSE/执行 Worker（`worker.mjs`）**：连接 `GET /api/events?client=codex_bridge`，抢单前要求 `seats.tech_leads` 包含 `codex_cli`；只认领 `READY_FOR_DEV` 且 `claimed_harness` 为空或 `codex_cli` 的工作包，写入 `{"harness":"codex_cli"}`；会话链登记 `harness: "codex"`、`seat: "lead"`，Token 账本上报 `harness: "codex_cli"`、`source: "exact_events"`。在 worktree 内首跑 `codex exec --json --cd <worktree> ... -`，续推 `codex exec resume <thread_id> --json ... -`；从 `thread.started.thread_id` 记录 thread id 到用户临时数据目录 `agent-hub-codex-bridge/threads.json`，从 `turn.completed.usage` 提取 4 桶（`non_cached_input = max(0, input_tokens - cached_input_tokens)` → `input_tokens`；`cached_input_tokens` → `cache_read_tokens`；`cache_write_input_tokens` → `cache_write_tokens`；`output_tokens` → `output_tokens`，`reasoning_output_tokens` 已含其中不重复加）。
+  - **协议**：绝不传 `--ignore-user-config`，保留用户 `config.toml` 的模型与 `model_providers`；固定 `-c approval_policy="never"`、`-c sandbox_mode="<mode>"`（默认 `workspace-write`，可切 `read-only` / `danger-full-access`）、`-c mcp_servers.agent-hub.command/args` 指向 `agent-hub mcp --role lead --work-package-id <wpId> --session-id <sid> --url <hubUrl>`；Prompt 写入 stdin 后立即关闭（`-` 读取）；支持最新裁决置顶、`gate_failed` 回声抑制、水位轮转、DONE / CANCELLED 优雅退出与托管模式 stdin EOF 自退。
+- **`claude-hub-bridge`（Claude Code 交付席桥接包）**：
+  - 零外部 npm 依赖，仅用 Node 24 内置模块；运行期共 9 个文件（`package.json`、`README.md`、`worker.mjs` 与 6 个 `lib/*.js`：`config / http / sse / messages / claude-runner / usage`），`test/` 与 `test-kit/` 不进入嵌入式资产与安装包；内嵌为 `EmbeddedClaudeBridge`，交付席装配释放到 `<local_appdata>/agent-hub/claude-hub-bridge/`。
+  - **SSE/执行 Worker（`worker.mjs`）**：连接 `GET /api/events?client=claude_bridge`，抢单前要求 `seats.tech_leads` 包含 `claude_code`；只认领 `READY_FOR_DEV` 且 `claimed_harness` 为空或 `claude_code` 的工作包，写入 `{"harness":"claude_code"}`；会话链登记 `harness: "claude"`、`seat: "lead"`，Token 账本上报 `harness: "claude_code"`、`source: "exact_events"`。每工作包/会话生成只含单包绑定 `agent-hub mcp --role lead ...` 的临时 MCP JSON（系统临时目录，退出即删，不写 worktree），执行 `claude -p --output-format stream-json --verbose --strict-mcp-config --mcp-config <tmp> --permission-mode <mode> --disallowedTools AskUserQuestion --append-system-prompt <无人值守约束>`；Prompt 写入 `child.stdin` 后立即 `end`；续推带 `--resume <claude_session_id>`（从 `system` / `init` 事件提取并持久化到临时目录 `agent-hub-claude-bridge/sessions.json`）。
+  - **权限与 Token**：`--permission-mode` 默认 `bypassPermissions`，可切 `acceptEdits` / `auto` / `dontAsk`；忽略可能全 0 的 `assistant.message.usage`，只从 `type: "result"` 的 `result.modelUsage` 取跨 `--resume` 累计 4 桶（`inputTokens` → `input_tokens`、`outputTokens` → `output_tokens`（已含 `thinkingTokens`，不重复加）、`cacheReadInputTokens` → `cache_read_tokens`、`cacheCreationInputTokens` → `cache_write_tokens`），每次 result 以最新累计快照幂等上报 `/api/usage/report`；`modelUsage` 缺失时降级用 `result.usage` 累加。支持最新裁决置顶、水位轮转、DONE / CANCELLED 与 stdin 生命线自退。
 - **通用角色 Skills**：
   - `hub-architect`（约束**审阅席**的蓝图锁定、拆单规范、`agent-hub wait --until BLOCKED_ON_ARCHITECT` 用法、精简证据审阅、两级技术裁决与 `hub_handle_technical_decision`、禁止直调 `/api/decisions/:id/resolve`、10 轮换班提示与收口前同步审阅席 Token）；
-  - `hub-tech-lead`（约束**交付席**的上下文读取、置顶裁决指令优先执行、只读蓝图红线、机械门禁自修、交工与**接力单**模板、统一水位阈值、子代理委派指引与 Pi Agent 交付席兼容说明）。
+  - `hub-tech-lead`（约束**交付席**的上下文读取、置顶裁决指令优先执行、只读蓝图红线、机械门禁自修、交工与**接力单**模板、统一水位阈值、子代理委派指引与 DSH / Pi Agent / Codex / Claude Code 四端交付席兼容说明）。
 
 ### 2. 工作包状态机
 
@@ -134,6 +147,7 @@
 - **`work_packages` 认领归属**：新增 `claimed_harness TEXT NULL`（Migration v6，列级幂等守卫）；交付席认领时写入所属执行端（`dsh_desktop` / `pi_agent` 等），并发抢单与 SSE 续推都据此过滤，旧记录 `NULL` 保持兼容。
 - **`token_usage_ledger`（双席 Token 账本）**：所属**需求单**、可选**工作包**（为空归入需求级公共开销）、席位（`architect / lead`）、`session_id`、`harness`（`dsh_desktop` / `pi_agent` 等，Migration v6 新增）、`model`、4 桶 Token（`input_tokens / output_tokens / cache_read_tokens / cache_write_tokens`）、`context_peak_tokens`、`turns_count`、`source`（如 `exact_events` / `transcript`）、`updated_at`；唯一索引 `(initiative_id, COALESCE(work_package_id, 0), seat, session_id, model)` 用于幂等 upsert。
 - **`hub_control`（运行控制）**：除全局急停外，持久化 `handoff_token_threshold` 与 `handoff_round_threshold`；服务重开与运行期 `PATCH /api/config` 均以它为准。
+- **`harness-prefs.json`（执行端装配偏好）**：与数据库同目录；保存 `architect`、`tech_lead`（兼容镜像）、`tech_leads` 数组、`dsh_home`、`pi_agent_dir`、`codex_home`、`claude_config_dir` 与 `runner_configs`。`runner_configs` 按 `pi_agent / codex_cli / claude_code` 保存 `{model, thinking_effort, permission_mode, paused}`，由托管器实时读取；保存席位指派后 `AppState::reconcile_runners()` 触发平滑重启（plan 变化才重启，同配置不扰动）。
 
 ### 4. 统一契约接口
 
@@ -143,11 +157,12 @@
   - 会话与接力单：`GET /api/work-packages/:id/sessions`（返回 `sessions` 与 `should_rotate`）、`POST /api/work-packages/:id/sessions`（注册/更新状态与 token）、`GET /api/work-packages/:id/handoffs`、`POST /api/work-packages/:id/handoffs`、`GET /api/work-packages/:id/handoffs/latest`
   - 裁决单与控制：`GET /api/decisions`（支持 `status`、`work_package_id` / `work_package`、可选 `owner_tier=HUMAN|ARCHITECT`）、`POST /api/decisions/:id/resolve`（主人路由，可批任意层级；硬拒绝 `X-Agent-Hub-Client: mcp-architect`，返回 `403`）、`POST /api/decisions/:id/architect-resolve`（审阅席受限路由：硬编码 `Actor::Architect`，校验 `status=OPEN`、`owner_tier=ARCHITECT`、动作白名单、非空 `comment`、非主人专属触发源，并在事务内原子检查 `architect_interventions < max` 后自增）、`POST /api/decisions/:id/escalate`（审阅席主动原地 `ARCHITECT -> HUMAN`，写入人话摘要/备选/建议与 `escalated_from_tier`/`escalated_at`，发 `decision_escalated_to_human`）、`POST /api/control/pause`、`POST /api/control/resume`、`GET /api/status`（保持 `StatusSummary` 既有字段不变，HTTP 响应以 `#[serde(flatten)]` 追加 `sse_subscribers`；`decisions` 返回 `{ open, resolved, open_human, open_architect }`；另返回 `architect_review_count` 与 `architect_rotate_hint`。审阅裁定轮数按已持久化的 `review_approved` / `review_rejected` 事件累计，每次 `approve` 或 `reject` 记一轮，跨工作包、跨服务重启保留；达到 `architect_rotate_hint_rounds`（默认 10）后 `architect_rotate_hint` 为 `true`）
   - 配置与 Token 账本：`GET /api/config`、`PATCH /api/config`（运行期更新并持久化 `handoff_token_threshold` 与 `handoff_round_threshold`，正整数校验，立即刷新运行中 `HubConfig`）、`POST /api/usage/report`（幂等 upsert 4 桶 Token、峰值上下文、轮数、模型与来源）、`GET /api/initiatives/:id/usage`（需求单总计、`by_seat`（`architect` / `lead`）、`by_model`、`by_work_package`、`initiative_overhead`、缓存命中率与峰值上下文）、`POST /api/usage/sync-architect`（只读解析 Antigravity `transcript.jsonl`，可指定 `conversation_id` 或自动扫描近期含该需求单 `hub_*` 调用的会话，按 `hub_get_work_package` / `hub_review_work_package` / `hub_handle_technical_decision` 归因到工作包，其余归需求级公共开销；找不到日志返回 `collected: false`）
-  - 事件流：`GET /api/events`（SSE，携带单调递增事件 ID，支持按 `initiative`、`work_package`、`seat`、`event_type` 过滤）
+  - 事件流：`GET /api/events`（SSE，携带单调递增事件 ID，支持按 `initiative`、`work_package`、`seat`、`event_type` 过滤；桥接订阅以 `?client=dsh_bridge|pi_bridge|codex_bridge|claude_bridge` 分类，订阅变化时广播 `subscribers_changed` 快照，驱动四端徽标实时刷新）
 - **MCP Server（`agent-hub mcp`）**：向外部**审阅席**提供 12 个薄代理工具：`hub_create_initiative`、`hub_upsert_work_packages`（v1 仅原子批量创建，重复 code 返回 409）、`hub_get_initiative`、`hub_lock_blueprint`、`hub_list_work_packages`、`hub_get_work_package`、`hub_get_work_package_timeline`、`hub_review_work_package`、`hub_create_decision`、`hub_list_decisions`（支持可选 `owner_tier`）、`hub_handle_technical_decision`、`hub_complete_initiative`。`hub_lock_blueprint` 代理 `POST /api/initiatives/:id/lock-blueprint`；`hub_list_work_packages` 的 `initiative_id` 省略时列出全部工作包；`hub_get_work_package_timeline` 代理 `GET /api/work-packages/:id/timeline`，返回 `{ work_package_id, latest_submission, events }`：`latest_submission` 是最近一条 `submission_received` 事件的 `payload`（无则 `null`），`events` 按时间升序取最后 `limit` 条（默认 20，最多 100）。`ApiClient` 默认带 `X-Agent-Hub-Client: mcp-architect`；`hub_handle_technical_decision(decision_id, action)` 只接受 `retry_with_guidance`（映射 `/api/decisions/:id/architect-resolve` 的 `RESET_RETRIES_AND_CONTINUE`，必须带非空 `comment`）或 `escalate_to_human`（映射 `/api/decisions/:id/escalate`，支持 `human_summary / impact / why_human / options / architect_advice`）。
 - **CLI（`agent-hub`）**：`serve`、`mcp`、`wait`（阻塞订阅 SSE，匹配条件即输出精简 JSON/Markdown 摘要并以退出码 `0` 退出；`--until` 支持状态名、时间轴事件与虚拟目标 `BLOCKED_ON_ARCHITECT`，仅匹配存在 `OPEN` 且 `owner_tier == ARCHITECT` 裁决单的工作包；`BLOCKED_ON_HUMAN` 保持兼容；全局急停或超时可返回区分退出码）、`status`、`pause`、`resume`、`cleanup`。
 - **DSH 原生 Host Tool（`dsh-hub-bridge`）**：`hub_get_context`（返回蓝图 + 工作包 + 最新接力单 + 最新打回/门禁/裁决意见）、`hub_submit`（交工触发机械门禁）、`hub_save_handoff`（保存接力单并触发旧会话归档标记）、`hub_escalate`（主动发起裁决单）。所有调用自动附带 `exec.agent?.id` 供中台核验会话绑定一致性。设置页保存阈值时同步 `PATCH /api/config`；桥接按 `(turn, step)` 折叠 `assistant/chunk(usage)` 与 `assistant/message(usage)` 后 `POST /api/usage/report`。
-- **交付席装配 HTTP API**：`GET /api/harness/status`（只读探测 5 个执行端，返回 `seats` 含 `architect` 单选、`tech_leads` 数组、`tech_lead` 兼容镜像、`dsh_home` 与 `pi_agent_dir`；DSH 返回 `bridge` 释放/插件状态，Pi Agent 返回 `cli_path` 与 `extension{dir,installed,files,released}`；`sse_subscribers_by_client` 含 `dsh_bridge` / `pi_bridge` 等分端计数）、`POST /api/harness/preview`、`POST /api/harness/apply`、`POST /api/harness/uninstall`（写操作要求桌面令牌 + 同源校验）、`PUT /api/harness/seats`（接受 `tech_leads` 数组并去重保序、至少 1 项；仅传旧 `tech_lead` 时降为单元素池，`tech_lead` 镜像首项；`pi_agent_dir` 必须是绝对路径）。Pi Agent 的装配在交付席时额外释放内嵌 `pi-hub-bridge` 扩展、增量校验并在卸载时备份移除。
+- **交付席装配 HTTP API**：`GET /api/harness/status`（只读探测 5 个执行端，返回 `write_enabled`、`hub_url`、`cli_path`、`cli_exists`、`node_path`、`codex_home`、`claude_config_dir`、`sse_subscribers`、`sse_subscribers_by_client`（含 `dsh_bridge` / `pi_bridge` / `codex_bridge` / `claude_bridge` / `desktop` / `dashboard` / `panel` 等分端计数）、`seats` 与 `harnesses[]`；`seats` 含 `architect` 单选、`tech_leads` 数组、`tech_lead` 兼容镜像、`dsh_home`、`pi_agent_dir`、`codex_home`、`claude_config_dir` 与 `runner_configs`；DSH 返回 `bridge` 释放/插件状态，Pi Agent 返回 `cli_path` 与 `extension{dir,installed,files,released}`，Codex CLI / Claude Code 返回 `cli_path` 与 `worker{dir,installed,files,released}`）、`POST /api/harness/preview`、`POST /api/harness/apply`、`POST /api/harness/uninstall`（写操作要求桌面令牌 + 同源校验，缺令牌 403 `desktop_write_disabled`，令牌或 Origin 不符 403 `desktop_write_forbidden`）、`PUT /api/harness/seats`（接受 `tech_leads` 数组并去重保序、至少 1 项；仅传旧 `tech_lead` 时降为单元素池，`tech_lead` 镜像首项；`dsh_home`、`pi_agent_dir`、`codex_home`、`claude_config_dir` 必须是绝对路径；`runner_configs` 按执行端保存 `{model, thinking_effort, permission_mode, paused}`，保存成功后调用 `reconcile_runners()` 让托管器平滑重启生效）。Pi Agent 的装配在交付席时额外释放内嵌 `pi-hub-bridge` 扩展、增量校验并在卸载时备份移除；Codex / Claude 在交付席时分别释放内嵌 `codex-hub-bridge` / `claude-hub-bridge` 各 9 个运行期文件到 `<local_appdata>/agent-hub/<bridge>/`，增量校验并备份卸载。
+- **本地 Worker 托管 API**：`GET /api/runners/status` → `{enabled, hub_url, runners[]}`（`RunnerInfo{id, label, status, pid, restart_count, last_error, recent_logs_count, effective_config}`；`effective_config` 含 `hub_url / model / thinking_effort / permission_mode / paused / selected / node_path / cli_path / bridge_worker / path`）；`GET /api/runners/:id/logs` → `{id, label, status, capacity, count, logs[{stream,line}]}`（默认 100 行环形缓冲，单行最长 4000 字符）；`POST /api/runners/:id/toggle` 切换 `runner_configs.<id>.paused` 并立即停止 / 拉起；`POST /api/runners/:id/restart` 清空失败计数与熔断并重启。`:id` 仅接受 `pi_agent / codex_cli / claude_code`，其他返回 404；写接口走与装配相同的桌面令牌 + 同源校验（缺令牌 403 `desktop_write_disabled`）；托管器未启用时（`--smoke` / 纯 CLI serve）读接口返回 `enabled: false` 且不拉起 Worker，写接口返回 `409 runners_disabled`。
 - **嵌入式桥接资产**：`src/harness/assets.rs` 同时提供 `EmbeddedBridge`（`dsh-hub-bridge/`，17 个运行期文件，`cordis.patch.yml` 按 `hub_url` 渲染）与 `EmbeddedPiBridge`（`pi-hub-bridge/`，10 个运行期文件），两者均排除 `test/` 与 `test-kit/`。
 
 ### 5. WBS、Worktree、机械门禁与配置阈值
@@ -218,6 +233,29 @@
 - **DSH 思考深度常驻配置**：`reasoningEffort` 在所有模型选择下常驻显示，含「跟随全局默认」单独覆盖与目录缺字段兜底；切换模型按 `high → medium → defaultEffort` 取智能默认，绝不误落 `low`；认领请求携带 `harness: "dsh_desktop"`。
 - **打包与版本收口**：`scripts/package-desktop.ps1` 与 `scripts/build-installer.ps1` 显式纳入 `pi-hub-bridge` 运行期文件并禁止 `test/`、`test-kit/`；版本号在 `Cargo.toml`、`Cargo.lock`、`dsh-hub-bridge/package.json`、`pi-hub-bridge/package.json`、`scripts/agent-hub.iss` 统一为 `0.5.0`；DSH 桥接 17 个文件与 Pi 桥接 10 个文件均不得进入安装包的测试目录。
 
+### 9. v0.6.0 本地 Worker 托管器、Codex 双轨、Claude 自动交付与四端徽标
+
+- **托管器生命周期**：内嵌桌面端在非 `--smoke` 时调用 `AppState::start_runners()` 启动 `RunnerSupervisor`（`--smoke` 与独立 `agent-hub serve` 不启动，`/api/runners/*` 返回 `enabled: false`）。`Drop` 与退出流程发送 `Shutdown`，停止全部子进程并回收进程树。托管器在 `reconcile` 时重新读取 `harness-prefs.json` 与探测环境：`selected = tech_leads.contains(id)`、`paused = runner_configs[id].paused`；只有 `selected && !paused && 桥接已释放 && node 与对应 CLI 可执行` 才 `Ready` 并拉起 `node <worker.mjs> --base-url <hub_url>`。启动参数通过环境变量传递：`AGENT_HUB_BASE_URL / AGENT_HUB_MANAGED_BY_HUB=1 / AGENT_HUB_RUNNER_ID / AGENT_HUB_CLI_PATH / PATH`，以及按端隔离的 `AGENT_HUB_MODEL`、`AGENT_HUB_THINKING_EFFORT`、`AGENT_HUB_PERMISSION_MODE`、`AGENT_HUB_PI_* / AGENT_HUB_CODEX_* / AGENT_HUB_CLAUDE_*`（含各端 `_CMD` 指向已探测 CLI）；启动前移除可能继承的 `AGENT_HUB_WORK_PACKAGE_ID / AGENT_HUB_SESSION_ID / AGENT_HUB_INITIATIVE_ID`，cwd 为 `<home_dir>` 而非桥接目录。
+- **状态机与退避**：`RunnerState = running | paused | stopped | missing_prereq | missing_bridge | crashed`；`info()` 优先级：有子进程 → `running`；`paused` → `paused`；未选中 → `stopped`；选中未暂停则按前置 → `missing_prereq` / `missing_bridge`，前置就绪但熔断 → `crashed`，否则 `stopped`。子进程异常退出或启动失败累计失败次数，运行满 30 秒视为稳定并清零；失败按 `2s → 5s → 15s` 退避重试，连续 5 次熔断 `crashed`；`restart` / `toggle` 重置失败与熔断。`last_error` 暴露最近错误或缺失前置原因；`recent_logs_count` 反映环形日志条数。
+
+  | RunnerState | 界面徽标（中文映射） | 触发条件 |
+  |---|---|---|
+  | `running` | 托管运行中 | 托管 Worker 进程存活 |
+  | `paused` | 已暂停 | 用户点「暂停托管」，`runner_configs.<id>.paused = true` |
+  | `stopped` | 未启用 | 该执行端不在 `tech_leads` 中，或托管器在当前模式未启用 |
+  | `missing_prereq` | 缺少前置 | 未探测到 `node` 或对应 CLI |
+  | `missing_bridge` | 缺少前置（桥接未释放） | 桥接 Worker 文件尚未释放到预期目录 |
+  | `crashed` | 启动异常 | 连续失败 5 次触发熔断 |
+
+  行内控制台通过 `GET /api/runners/:id/logs` 读取最近 100 行 stdout / stderr，折叠区标题为「查看托管日志（最近 N 条）」；`POST /api/runners/:id/toggle` 在暂停 / 恢复之间切换，`POST /api/runners/:id/restart` 清零退避与熔断后重启。
+- **跨平台进程树与生命线**：`ManagedChild::spawn` 使用 `stdin/stdout/stderr` 管道、`kill_on_drop(true)`；Windows 加 `CREATE_NO_WINDOW` 并将子进程挂入 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 的 Job Object；Unix 用 `Command::process_group(0)` 建独立进程组。停止时 Unix 向进程组发 `SIGTERM`，5 秒未退升级 `SIGKILL`，Windows 先关闭 stdin 写端触发 EOF，再 `TerminateJobObject`。`ManagedChild` 持有一个不关闭的 stdin 写端：Hub 崩溃时内核关闭它，托管模式下的桥接 Worker 读到 EOF 后立即回收自己的 CLI 子进程并退出。日志读取按行写入 `LogBuffer`（容量 100，单行 4000 字符上限）。
+- **macOS PATH 与目录**：`src/runner/path.rs` 生成的 `PATH` 先放探测到的 `node` 与各 CLI 所在目录，再合并 macOS 登录 shell PATH 缓存与 `macos_probe_path` 的 `preferred / fallback`（`/opt/homebrew/bin`、`/usr/local/bin`、`~/.volta/bin`、`~/.local/bin`、`~/.nvm/versions/node/*/bin`），去重后传给托管 Worker。macOS 的 `local_appdata` 回退为 `~/Library/Application Support`，桥接释放目录为 `~/Library/Application Support/agent-hub/{dsh-hub-bridge,codex-hub-bridge,claude-hub-bridge}`；`pi-hub-bridge` 释放到 `<pi_agent_dir>/extensions/pi-hub-bridge/`。
+- **Codex 双轨**：同一执行端既可作为审阅席 MCP 接入（`<codex_home>/config.toml` 的 `[mcp_servers.agent-hub]`，Skill 写入 `<codex_home>/skills/`，不后台抢单），也可进入交付席执行池（释放 `codex-hub-bridge` 9 个文件、由托管器或手动 Worker 自动抢单）。目录解析：`prefs.codex_home` > `CODEX_HOME` > `~/.codex`（`HarnessEnv::resolve_codex_home`）；`config.toml` 写入用 `toml_edit` 无损合并，保留用户 `openai_base_url`、`model`、`model_providers` 等既有配置；卸载先备份 `config.toml.bak-<时间戳>` 再移除 `agent-hub` 表。Bridge 的 SSE 客户端为 `codex_bridge`，会话链 `harness: "codex"`，Token 账本 `harness: "codex_cli"`；4 桶与协议见 Implementation Decisions §1 的 `codex-hub-bridge` 条目。
+- **Claude Code 自动交付**：目录解析：`prefs.claude_config_dir` > `CLAUDE_CONFIG_DIR` > `~/.claude`；MCP 配置写入 `claude_config_path()`（自定义配置目录时为 `<claude_config_dir>/.claude.json`，否则为 `~/.claude.json`），Skill 写入 `<claude_config_dir>/skills/`，装配为保序 JSON 合并，保留其他 server 与字段。交付席释放 `claude-hub-bridge` 9 个文件；SSE 客户端为 `claude_bridge`，会话链 `harness: "claude"`，Token 账本 `harness: "claude_code"`；每次执行为当前工作包生成临时单包 MCP JSON 并通过 `--strict-mcp-config` 隔离用户级 MCP，退出即删。
+- **执行端装配 UI 真相校准**：席位编排区把交付席池拆成「自动交付执行池」（DSH Desktop / Pi Agent / Codex（Desktop / CLI） / Claude Code，全部带桥接自动抢单）与「手动 MCP 接入」（Antigravity，仅 MCP + Skill，不自动抢单）两组；主体仍为 5 行紧凑清单与「详情 ▾」手风琴。Pi / Codex / Claude 行内托管控制台读取 `/api/runners/status`，展示状态徽标、PID / 重启次数 / 最近日志条数、模型、思考深度（effort）、权限档位（Codex 为 `workspace-write / read-only / danger-full-access`，Claude 为 `bypassPermissions / acceptEdits / auto / dontAsk`，Pi 无独立权限档位），提供「暂停托管 / 恢复托管」「重启托管」「刷新状态」与可折叠「查看托管日志（最近 N 条）」「刷新日志」；模型 / effort / 权限修改后随「保存席位指派」平滑重启生效。Codex / Claude 详情展示 `CODEX_HOME` / `CLAUDE_CONFIG_DIR` 探测路径、自定义目录覆写输入（绝对路径）、MCP 状态、`codex-hub-bridge` / `claude-hub-bridge` 释放状态与托管状态徽标；降级手动启动命令保留在排障折叠区（`<details>`）。无桌面写令牌（普通浏览器 / 附着模式）时，所有写按钮、席位保存与托管参数 / 暂停恢复 / 重启均禁用并明确提示只读；托管器未启用时仍可看状态与日志，但暂停/重启按钮禁用并提示原因。
+- **四端桥接徽标**：`/api/status` 与 `/api/harness/status` 的 `sse_subscribers_by_client` 固定包含 `dsh_bridge / pi_bridge / codex_bridge / claude_bridge` 以及 `desktop / dashboard / panel` 等分类；主看板顶栏按已勾选交付席（`tech_leads`）或当前在线端渲染紧凑徽标，不挤爆；悬浮窗展示四端在线连接数并由轮询 / `subscribers_changed` 更新。任一在线显示在线态，任一离线显示离线态，全未知显示未知。
+- **macOS 打包与资产**：`scripts/package-macos.sh` 在 `.app/Contents/Resources/` 随带 `dsh-hub-bridge`（17 个文件）、`codex-hub-bridge`（9 个文件）与 `claude-hub-bridge`（9 个文件）三套桥接，显式排除 `test/` 与 `test-kit/`；`pi-hub-bridge`（10 个文件）不落盘到 `.app`，而是与其余桥接一样内嵌在二进制中，由执行端装配在运行期释放。`src/harness/assets.rs` 的嵌入计数常量为 `BRIDGE_RUNTIME_FILE_COUNT = 17`、`PI_BRIDGE_RUNTIME_FILE_COUNT = 10`、`CODEX_BRIDGE_RUNTIME_FILE_COUNT = 9`、`CLAUDE_BRIDGE_RUNTIME_FILE_COUNT = 9`。
+
 ## Testing Decisions
 
 ### 什么构成好测试
@@ -230,11 +268,17 @@
 1. **Seam 1 — Hub 端到端集成接缝（核心接缝）**：启动真实 `agent-hub` HTTP/SSE/SQLite 服务与真实临时 Git 仓库，验证 WBS DAG 无环校验、并行解锁与并发上限、worktree 隔离创建、机械门禁（脏工作区 / 无新 commit / `verify_cmd` 非 0 拦截 3 次熔断）、**审阅席**打回与通过、合入冲突退回 1 轮与升级**裁决单**、单包合入即清与需求收口兜底清零、5 类**裁决单**触发与两级路由、`ARCHITECT` 处置与越权 403、`decision_escalated_to_human` SSE 刷新、统一水位阈值 `GET/PATCH /api/config` 持久化与即时刷新、双席 Token 汇总（`/api/usage/report`、`/api/initiatives/:id/usage`、`/api/usage/sync-architect`）、全局/单包急停、**蓝图**只读保护。
 2. **Seam 2 — CLI 与 MCP 契约接缝**：针对运行中的测试态 `agent-hub serve`，拉起真实 `agent-hub wait` 子进程和 `agent-hub mcp` stdio 会话，验证 0 Token 阻塞等待在目标事件到来时立即唤醒并输出精简摘要、`--until BLOCKED_ON_ARCHITECT` 虚拟目标、急停/超时退出语义、以及 MCP 工具（含 `hub_handle_technical_decision` 与 `hub_list_decisions(owner_tier=...)`）的参数校验与错误传递。
 3. **Seam 3 — `dsh-hub-bridge` 桥接插件接缝**：构建轻量 Fake Cordis `ctx`（模拟 `agents`、`agentPresets`、`sessionTitle`、`workspace`、`tokenMeter`、`sessionController`、`tools` 与事件总线）连接 Mock `agent-hub` HTTP/SSE 服务，验证 `fetch` SSE 解析与断线重连、`create`/`mount('standard')`/`rename`/`attachSession`/`followup` 调用链、运行中排队、`400K` 与 `3` 轮边界触发写**接力单**并归档切换新会话、阻塞态不轮转、`decision_resolved` 不吞事件、`hub_submit` 与 `gate_failed` 不撞车、最新裁决指令置顶渲染、设置页阈值同步 `PATCH /api/config`、精确 4 桶 Token 折叠上报、`turn/end (error)` 与 `pendingInput` 看门狗上报、以及 `hub_*` 原生工具自动绑定 `exec.agent.id`。
+4. **Seam 4 — 本地 Worker 托管器与 CLI 桥接接缝（v0.6.0）**：`tests/runners.rs` 用注入的假 `node` / 假桥接 Worker 覆盖托管器状态机（选中、暂停、重启、平滑重配、退避 `2s → 5s → 15s`、连续 5 次熔断 `crashed`、100 行环形日志、`--smoke` 禁用、写接口令牌 / 同源校验、退出回收进程树与 stdin 生命线 EOF）；`tests/harness_codex_bridge.rs`、`tests/harness_claude_bridge.rs` 覆盖 Codex / Claude 的目录解析优先级、MCP 无损合并、9 文件桥接释放与卸载备份、macOS / Windows 打包脚本纳入桥接资产；`codex-hub-bridge/test/*.test.mjs` 与 `claude-hub-bridge/test/*.test.mjs` 用真实回环 mock hub 与 fake CLI 覆盖协议参数、JSONL 解析、4 桶 Token、裁决置顶、水位轮转与 DONE/CANCELLED 退出。
 
 ### 先例与运行环境
 
 - 本子项目为新建独立 Rust + DSH 插件工程，仓库内暂无 Rust 测试先例。
 - 本机已核实具备 `rustc 1.100.1` / `cargo 1.100.1` 以及 Node 24 / DSH `0.4.0-alpha.1` Desktop profile 环境。
+- **v0.6.0 验收命令**：
+  ```powershell
+  cargo test --quiet && cargo test --features desktop --lib desktop:: --quiet && node --test pi-hub-bridge/test/*.test.mjs && node --test codex-hub-bridge/test/*.test.mjs && node --test claude-hub-bridge/test/*.test.mjs
+  ```
+  另可运行 `cargo test --test runners`、`cargo test --test harness_codex_bridge`、`cargo test --test harness_claude_bridge`、`cargo test --test harness_adapters`、`cargo test --test harness_api` 做专项回归。
 
 ## Out of Scope
 
@@ -251,5 +295,6 @@
 - **技术核实基线**：针对 DSH `0.4.0-alpha.1` Desktop profile 只读核实的桥接调研记录（2026-12-24）。
 - **v0.4.0 变更基线**：schema v5、两级裁决、统一水位阈值、双席 Token 账本与桥接可靠性根治；嵌入式桥接运行期文件 17 个（含 `lib/usage.js`），版本号在 `Cargo.toml`、`dsh-hub-bridge/package.json`、`scripts/agent-hub.iss` 统一为 `0.4.0`。
 - **v0.5.0 变更基线**：schema v6（`work_packages.claimed_harness`、`token_usage_ledger.harness`）、多交付席执行池（DSH Desktop + Pi Agent）、`pi-hub-bridge` 10 个嵌入式运行期文件、执行端装配弹窗按审定原型重设计、思考深度常驻配置；版本号在 `Cargo.toml`、`Cargo.lock`、`dsh-hub-bridge/package.json`、`pi-hub-bridge/package.json`、`scripts/agent-hub.iss` 统一为 `0.5.0`；`tests/v05_release.rs` 与 `tests/web_assets.rs` 锁定 UI 结构、多交付席池、双桥接嵌入式文件数与全量回归。
+- **v0.6.0 变更基线**：`src/runner/` 本地 Worker 托管器（Pi / Codex / Claude 三个 CLI runner，`harness-prefs.json.runner_configs`，`/api/runners/*`）、`codex-hub-bridge` 与 `claude-hub-bridge` 各 9 个嵌入式运行期文件、四端桥接徽标（`dsh_bridge / pi_bridge / codex_bridge / claude_bridge`）、执行端装配托管控制台与只读模式、macOS PATH 补全 / 进程组 / stdin 生命线与打包资产（`.app` 随带 dsh 17 + codex 9 + claude 9，pi 10 走内嵌运行期释放）；版本统一为 `0.6.0`。
 - **本地文档落盘说明**：因 `agent-hub` 为新建本地子项目，尚未配置外部 Issue Tracker，本全局 SPEC 直接落盘为仓库内权威文档；若后续希望接入外部 Issue Tracker 发布，可按需运行 `/setup-matt-pocock-skills`。
 - **分阶段推进**：完整 WBS 拆解及 Phase 1（`WP-01`）编码派发指令见 [WBS.md](./WBS.md)。

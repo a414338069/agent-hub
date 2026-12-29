@@ -3,6 +3,28 @@ use serde_json::{Map, Value, json};
 
 use crate::cli::client::{ApiClient, ClientError};
 
+use super::{LeadBinding, McpRole};
+
+/// The only tools a `--role lead` proxy exposes, in pi-hub-bridge order.
+pub const LEAD_TOOL_NAMES: [&str; 4] = [
+    "hub_get_context",
+    "hub_submit",
+    "hub_save_handoff",
+    "hub_escalate",
+];
+
+/// Timeline events surfaced to the delivery seat as review/gate/conflict
+/// feedback; kept isomorphic with pi-hub-bridge `selectFeedback`.
+const FEEDBACK_EVENT_TYPES: [&str; 5] = [
+    "review_rejected",
+    "gate_failed",
+    "merge_conflict",
+    "decision_created",
+    "decision_resolved",
+];
+
+const MAX_FEEDBACK_EVENTS: usize = 12;
+
 #[derive(Debug)]
 pub enum ToolError {
     InvalidParams(String),
@@ -165,6 +187,94 @@ struct HandleTechnicalDecisionArgs {
     architect_advice: Option<String>,
 }
 
+/// Lead mode rejects every extra property, including forged binding ids.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LeadNoArgs {}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LeadSubmitArgs {
+    summary: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LeadSaveHandoffArgs {
+    progress_summary: String,
+    #[serde(default)]
+    changed_files: Vec<String>,
+    #[serde(default)]
+    key_decisions: String,
+    #[serde(default)]
+    remaining_risks: String,
+    next_actions: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct LeadEscalateArgs {
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    background: Option<String>,
+    #[serde(default)]
+    options: Option<Vec<String>>,
+    #[serde(default)]
+    architect_advice: Option<String>,
+    #[serde(default)]
+    anomaly: Option<String>,
+    #[serde(default)]
+    detail: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// Build the POST /api/work-packages/:id/escalate body. Kept isomorphic with
+/// pi-hub-bridge `escalationBody`: the bound work package comes from the host
+/// and a blueprint-boundary escalation always identifies the lead seat.
+fn lead_escalation_body(args: LeadEscalateArgs) -> Value {
+    match args.kind.as_deref() {
+        Some("execution_anomaly" | "anomaly") => json!({
+            "kind": "execution_anomaly",
+            "anomaly": args.anomaly.unwrap_or_else(|| "error".to_owned()),
+            "detail": args.detail.or(args.background).unwrap_or_default(),
+        }),
+        Some("high_risk" | "risk") => json!({
+            "kind": "high_risk",
+            "reason": args.reason.or(args.background).unwrap_or_default(),
+        }),
+        _ => json!({
+            "kind": "blueprint_boundary",
+            "seat": "lead",
+            "background": args.background.unwrap_or_default(),
+            "options": args.options.unwrap_or_default(),
+            "architect_advice": args.architect_advice.unwrap_or_default(),
+        }),
+    }
+}
+
+/// Keep only review/gate/conflict/decision feedback, newest last, capped at
+/// the same 12 events pi-hub-bridge exposes.
+fn select_feedback(timeline: &Value) -> Vec<Value> {
+    let Some(events) = timeline.as_array() else {
+        return Vec::new();
+    };
+    let mut feedback: Vec<Value> = events
+        .iter()
+        .filter(|event| {
+            event
+                .get("event_type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| FEEDBACK_EVENT_TYPES.contains(&kind))
+        })
+        .cloned()
+        .collect();
+    let start = feedback.len().saturating_sub(MAX_FEEDBACK_EVENTS);
+    feedback.drain(..start);
+    feedback
+}
+
 fn review_decision(args: &ReviewToolArgs) -> Result<&'static str, ToolError> {
     let from_text = match args.decision.as_deref().map(normalize_token) {
         None => None,
@@ -200,12 +310,25 @@ fn insert_optional_string(map: &mut Map<String, Value>, key: &str, value: Option
 
 pub async fn call_tool(
     client: &ApiClient,
+    role: McpRole,
+    binding: Option<&LeadBinding>,
     name: &str,
     arguments: Value,
 ) -> Result<Value, ToolError> {
     if !arguments.is_object() {
         return Err(invalid("tools/call arguments must be a JSON object"));
     }
+    match role {
+        McpRole::Architect => call_architect_tool(client, name, arguments).await,
+        McpRole::Lead => call_lead_tool(client, binding, name, arguments).await,
+    }
+}
+
+async fn call_architect_tool(
+    client: &ApiClient,
+    name: &str,
+    arguments: Value,
+) -> Result<Value, ToolError> {
     match name {
         "hub_create_initiative" => {
             let args: CreateInitiativeArgs = parse_args(arguments)?;
@@ -359,9 +482,7 @@ pub async fn call_tool(
                 "retry_with_guidance" | "reset_retries_and_continue" => {
                     let comment = args.comment.unwrap_or_default();
                     if comment.trim().is_empty() {
-                        return Err(invalid(
-                            "comment is required for retry_with_guidance",
-                        ));
+                        return Err(invalid("comment is required for retry_with_guidance"));
                     }
                     let body = json!({
                         "action": "RESET_RETRIES_AND_CONTINUE",
@@ -409,6 +530,129 @@ pub async fn call_tool(
     }
 }
 
+async fn call_lead_tool(
+    client: &ApiClient,
+    binding: Option<&LeadBinding>,
+    name: &str,
+    arguments: Value,
+) -> Result<Value, ToolError> {
+    // Hard isolation: an allowlist check before any argument parsing or HTTP.
+    // Review-seat tools (and unknown names) can never reach the HTTP API.
+    if !LEAD_TOOL_NAMES.contains(&name) {
+        return Err(invalid(format!(
+            "tool {name:?} is not available in lead role; lead mode only exposes {}",
+            LEAD_TOOL_NAMES.join(", ")
+        )));
+    }
+    let Some(binding) = binding else {
+        return Err(invalid(
+            "lead mode requires a bound work package (--role lead --work-package-id <id>)",
+        ));
+    };
+    let work_package_id = binding.work_package_id;
+    match name {
+        "hub_get_context" => {
+            let _: LeadNoArgs = parse_args(arguments)?;
+            lead_get_context(client, binding).await
+        }
+        "hub_submit" => {
+            let args: LeadSubmitArgs = parse_args(arguments)?;
+            let body = json!({ "summary": args.summary });
+            client
+                .post(
+                    &format!("/api/work-packages/{work_package_id}/submit"),
+                    Some(&body),
+                )
+                .await
+                .map_err(backend)
+        }
+        "hub_save_handoff" => {
+            let args: LeadSaveHandoffArgs = parse_args(arguments)?;
+            let Some(session_id) = binding.session_id.as_deref() else {
+                return Err(invalid(
+                    "no bound session id: start `agent-hub mcp --role lead --work-package-id <id> --session-id <sid>` or set AGENT_HUB_SESSION_ID",
+                ));
+            };
+            let body = json!({
+                "source_session_id": session_id,
+                "progress_summary": args.progress_summary,
+                "changed_files": args.changed_files,
+                "key_decisions": args.key_decisions,
+                "remaining_risks": args.remaining_risks,
+                "next_actions": args.next_actions,
+            });
+            client
+                .post(
+                    &format!("/api/work-packages/{work_package_id}/handoffs"),
+                    Some(&body),
+                )
+                .await
+                .map_err(backend)
+        }
+        "hub_escalate" => {
+            let args: LeadEscalateArgs = parse_args(arguments)?;
+            let body = lead_escalation_body(args);
+            client
+                .post(
+                    &format!("/api/work-packages/{work_package_id}/escalate"),
+                    Some(&body),
+                )
+                .await
+                .map_err(backend)
+        }
+        _ => unreachable!("lead tool allowlist checked above"),
+    }
+}
+
+async fn lead_get_context(client: &ApiClient, binding: &LeadBinding) -> Result<Value, ToolError> {
+    let work_package_id = binding.work_package_id;
+    let work_package = client
+        .get(&format!("/api/work-packages/{work_package_id}"))
+        .await
+        .map_err(backend)?;
+    let initiative_id = work_package
+        .get("initiative_id")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| {
+            backend(ClientError::Decode(
+                "work package response is missing initiative_id".into(),
+            ))
+        })?;
+    let initiative = client
+        .get(&format!("/api/initiatives/{initiative_id}"))
+        .await
+        .map_err(backend)?;
+    let latest_handoff = match client
+        .get(&format!(
+            "/api/work-packages/{work_package_id}/handoffs/latest"
+        ))
+        .await
+    {
+        Ok(handoff) => handoff,
+        Err(ClientError::Http { status: 404, .. }) => Value::Null,
+        Err(error) => return Err(backend(error)),
+    };
+    let timeline = client
+        .get(&format!("/api/work-packages/{work_package_id}/timeline"))
+        .await
+        .map_err(backend)?;
+    let feedback = select_feedback(&timeline);
+    Ok(json!({
+        "work_package": work_package,
+        "blueprint": {
+            "read_only": true,
+            "initiative_id": initiative.get("id").cloned().unwrap_or(Value::Null),
+            "initiative_code": initiative.get("code").cloned().unwrap_or(Value::Null),
+            "initiative_title": initiative.get("title").cloned().unwrap_or(Value::Null),
+            "version": initiative.get("blueprint_version").cloned().unwrap_or(Value::Null),
+            "locked": initiative.get("blueprint_locked").cloned().unwrap_or(Value::Null),
+            "markdown": initiative.get("blueprint_markdown").cloned().unwrap_or(Value::Null),
+        },
+        "latest_handoff": latest_handoff,
+        "feedback": feedback,
+    }))
+}
+
 fn schema_object(properties: Value, required: &[&str]) -> Value {
     json!({
         "type": "object",
@@ -418,7 +662,14 @@ fn schema_object(properties: Value, required: &[&str]) -> Value {
     })
 }
 
-pub fn definitions() -> Vec<Value> {
+pub fn definitions(role: McpRole) -> Vec<Value> {
+    match role {
+        McpRole::Architect => architect_definitions(),
+        McpRole::Lead => lead_definitions(),
+    }
+}
+
+fn architect_definitions() -> Vec<Value> {
     let work_package_item = json!({
         "type": "object",
         "properties": {
@@ -547,4 +798,524 @@ pub fn definitions() -> Vec<Value> {
             }), &["id"])
         }),
     ]
+}
+
+/// The four hard-bound delivery tools. Their schemas are isomorphic with
+/// pi-hub-bridge: no work_package_id / session_id / source_session_id and
+/// `additionalProperties: false` everywhere, so binding ids can never be
+/// forged through tool arguments.
+fn lead_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "hub_get_context",
+            "description": "Read the Agent Hub work package bound to this lead MCP process: package details, the read-only blueprint, the latest handoff, and the latest review rejection, gate failure, merge conflict, and decision feedback.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "hub_submit",
+            "description": "Submit the bound work package to the Agent Hub mechanical gate. Returns the gate outcome, real evidence, the updated work package, and an optional escalation decision.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "summary": {
+                        "type": "string",
+                        "description": "Concise delivery summary for this submission."
+                    }
+                },
+                "required": ["summary"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "hub_save_handoff",
+            "description": "Save a structured handoff for the bound Agent Hub work package. The Hub archives the calling delivery session as ROTATED in the same transaction so a successor session can continue from the handoff.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "progress_summary": {
+                        "type": "string",
+                        "description": "What has been completed and where the work currently stands."
+                    },
+                    "changed_files": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Files already changed or created in the worktree."
+                    },
+                    "key_decisions": {
+                        "type": "string",
+                        "description": "Important implementation choices, tradeoffs, and constraints discovered."
+                    },
+                    "remaining_risks": {
+                        "type": "string",
+                        "description": "Open risks, known failures, or unresolved questions."
+                    },
+                    "next_actions": {
+                        "type": "string",
+                        "description": "Concrete ordered steps for the successor delivery session."
+                    }
+                },
+                "required": ["progress_summary", "next_actions"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "hub_escalate",
+            "description": "Escalate the bound work package to its owner: blueprint gap or out-of-bounds decision (default), execution anomaly, or high-risk notice. Returns the created Agent Hub decision.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": ["blueprint_boundary", "execution_anomaly", "high_risk"],
+                        "description": "Decision kind. Defaults to blueprint_boundary when omitted."
+                    },
+                    "background": {
+                        "type": "string",
+                        "description": "For blueprint_boundary: why the blueprint is insufficient; for anomaly/high_risk it is a fallback for detail/reason."
+                    },
+                    "options": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Blueprint-boundary candidate options for the owner."
+                    },
+                    "architect_advice": {
+                        "type": "string",
+                        "description": "Blueprint-boundary recommendation from the delivery seat (lead) submitting the escalation: the suggested option and its tradeoff for the owner."
+                    },
+                    "anomaly": {
+                        "type": "string",
+                        "enum": ["error", "blocked", "timeout"],
+                        "description": "Anomaly category for execution_anomaly. Defaults to error."
+                    },
+                    "detail": {
+                        "type": "string",
+                        "description": "Concrete execution anomaly detail when kind is execution_anomaly."
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Reason for a high_risk escalation."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp::McpOptions;
+    use std::collections::BTreeSet;
+
+    fn tool<'a>(tools: &'a [Value], name: &str) -> &'a Value {
+        tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("missing tool {name}"))
+    }
+
+    #[test]
+    fn mcp_lead_definitions_expose_only_four_hard_bound_tools() {
+        let tools = definitions(McpRole::Lead);
+        let names: Vec<&str> = tools
+            .iter()
+            .map(|tool| tool["name"].as_str().expect("tool name"))
+            .collect();
+        assert_eq!(names, LEAD_TOOL_NAMES);
+        assert_eq!(names.len(), 4);
+
+        for tool in &tools {
+            let name = tool["name"].as_str().unwrap();
+            let schema = &tool["inputSchema"];
+            assert_eq!(schema["type"], "object", "{name}");
+            assert_eq!(schema["additionalProperties"], false, "{name}");
+            let properties = schema["properties"]
+                .as_object()
+                .unwrap_or_else(|| panic!("{name} properties must be an object"));
+            for forbidden in ["work_package_id", "session_id", "source_session_id", "id"] {
+                assert!(
+                    !properties.contains_key(forbidden),
+                    "{name} must not expose {forbidden}"
+                );
+            }
+            // The raw schema must not mention binding fields anywhere either.
+            let rendered = serde_json::to_string(schema).unwrap();
+            for forbidden in ["work_package_id", "session_id", "source_session_id"] {
+                assert!(
+                    !rendered.contains(forbidden),
+                    "{name} schema leaks {forbidden}: {rendered}"
+                );
+            }
+        }
+
+        let context = tool(&tools, "hub_get_context");
+        assert_eq!(context["inputSchema"]["properties"], json!({}));
+        assert!(context["inputSchema"].get("required").is_none());
+
+        let submit = tool(&tools, "hub_submit");
+        assert_eq!(submit["inputSchema"]["required"], json!(["summary"]));
+        assert_eq!(
+            submit["inputSchema"]["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            vec!["summary"]
+        );
+
+        let handoff = tool(&tools, "hub_save_handoff");
+        assert_eq!(
+            handoff["inputSchema"]["required"],
+            json!(["progress_summary", "next_actions"])
+        );
+        let handoff_properties: BTreeSet<&str> = handoff["inputSchema"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            handoff_properties,
+            BTreeSet::from([
+                "progress_summary",
+                "changed_files",
+                "key_decisions",
+                "remaining_risks",
+                "next_actions"
+            ])
+        );
+        assert_eq!(
+            handoff["inputSchema"]["properties"]["changed_files"]["items"],
+            json!({"type": "string"})
+        );
+
+        let escalate = tool(&tools, "hub_escalate");
+        assert!(escalate["inputSchema"].get("required").is_none());
+        let escalate_properties: BTreeSet<&str> = escalate["inputSchema"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            escalate_properties,
+            BTreeSet::from([
+                "kind",
+                "background",
+                "options",
+                "architect_advice",
+                "anomaly",
+                "detail",
+                "reason"
+            ])
+        );
+        assert_eq!(
+            escalate["inputSchema"]["properties"]["kind"]["enum"],
+            json!(["blueprint_boundary", "execution_anomaly", "high_risk"])
+        );
+        assert_eq!(
+            escalate["inputSchema"]["properties"]["anomaly"]["enum"],
+            json!(["error", "blocked", "timeout"])
+        );
+    }
+
+    #[test]
+    fn mcp_architect_definitions_stay_unchanged_with_twelve_tools() {
+        let tools = definitions(McpRole::Architect);
+        let names: Vec<&str> = tools
+            .iter()
+            .map(|tool| tool["name"].as_str().expect("tool name"))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "hub_create_initiative",
+                "hub_upsert_work_packages",
+                "hub_get_initiative",
+                "hub_lock_blueprint",
+                "hub_list_work_packages",
+                "hub_get_work_package",
+                "hub_get_work_package_timeline",
+                "hub_review_work_package",
+                "hub_create_decision",
+                "hub_list_decisions",
+                "hub_handle_technical_decision",
+                "hub_complete_initiative",
+            ]
+        );
+        let review = tool(&tools, "hub_review_work_package");
+        assert_eq!(
+            review["inputSchema"]["required"],
+            json!(["work_package_id", "decision"])
+        );
+        let timeline = tool(&tools, "hub_get_work_package_timeline");
+        assert_eq!(
+            timeline["inputSchema"]["properties"]["limit"]["default"],
+            20
+        );
+        assert_eq!(
+            timeline["inputSchema"]["properties"]["limit"]["maximum"],
+            100
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_lead_denies_review_and_unknown_tools_before_http() {
+        // Port 1 is unreachable; any leaked HTTP call would surface as a
+        // Backend error instead of the JSON-RPC InvalidParams rejection.
+        let client = ApiClient::new("http://127.0.0.1:1").expect("api client");
+        let binding = LeadBinding {
+            work_package_id: 41,
+            session_id: Some("sid-bound".into()),
+        };
+        for name in [
+            "hub_review_work_package",
+            "hub_create_initiative",
+            "hub_handle_technical_decision",
+            "hub_upsert_work_packages",
+            "hub_get_work_package",
+            "hub_list_work_packages",
+            "hub_get_initiative",
+            "hub_lock_blueprint",
+            "hub_get_work_package_timeline",
+            "hub_create_decision",
+            "hub_list_decisions",
+            "hub_complete_initiative",
+            "hub_unknown_tool",
+        ] {
+            let error = call_tool(&client, McpRole::Lead, Some(&binding), name, json!({}))
+                .await
+                .expect_err("non-lead tool must be rejected");
+            match error {
+                ToolError::InvalidParams(message) => {
+                    assert!(message.contains("not available in lead role"), "{message}");
+                    assert!(message.contains(name), "{message}");
+                }
+                other => panic!("expected InvalidParams for {name}, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_lead_rejects_forged_binding_arguments_before_http() {
+        let client = ApiClient::new("http://127.0.0.1:1").expect("api client");
+        let binding = LeadBinding {
+            work_package_id: 41,
+            session_id: Some("sid-bound".into()),
+        };
+        let cases = [
+            ("hub_get_context", json!({"work_package_id": 7})),
+            ("hub_get_context", json!({"session_id": "forged"})),
+            ("hub_submit", json!({"summary": "x", "work_package_id": 7})),
+            (
+                "hub_submit",
+                json!({"summary": "x", "source_session_id": "forged"}),
+            ),
+            (
+                "hub_save_handoff",
+                json!({
+                    "progress_summary": "p",
+                    "next_actions": "n",
+                    "source_session_id": "forged"
+                }),
+            ),
+            (
+                "hub_save_handoff",
+                json!({
+                    "progress_summary": "p",
+                    "next_actions": "n",
+                    "session_id": "forged"
+                }),
+            ),
+            (
+                "hub_escalate",
+                json!({"kind": "high_risk", "reason": "r", "work_package_id": 7}),
+            ),
+            (
+                "hub_escalate",
+                json!({"kind": "high_risk", "reason": "r", "session_id": "forged"}),
+            ),
+            ("hub_submit", json!({})),
+            ("hub_save_handoff", json!({"progress_summary": "p"})),
+        ];
+        for (name, arguments) in cases {
+            let error = call_tool(
+                &client,
+                McpRole::Lead,
+                Some(&binding),
+                name,
+                arguments.clone(),
+            )
+            .await
+            .expect_err(&format!("expected rejection for {name} {arguments}"));
+            match error {
+                ToolError::InvalidParams(message) => {
+                    assert!(
+                        message.contains("invalid tool arguments"),
+                        "{name}: {message}"
+                    );
+                }
+                other => panic!("expected InvalidParams for {name}, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_lead_save_handoff_requires_bound_session_id() {
+        let client = ApiClient::new("http://127.0.0.1:1").expect("api client");
+        let binding = LeadBinding {
+            work_package_id: 41,
+            session_id: None,
+        };
+        let error = call_tool(
+            &client,
+            McpRole::Lead,
+            Some(&binding),
+            "hub_save_handoff",
+            json!({"progress_summary": "p", "next_actions": "n"}),
+        )
+        .await
+        .expect_err("missing bound session id must be rejected");
+        match error {
+            ToolError::InvalidParams(message) => {
+                assert!(message.contains("no bound session id"), "{message}");
+                assert!(message.contains("AGENT_HUB_SESSION_ID"), "{message}");
+            }
+            other => panic!("expected InvalidParams, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mcp_lead_escalation_body_matches_pi_bridge_contract() {
+        let blueprint = lead_escalation_body(LeadEscalateArgs {
+            kind: Some("blueprint_boundary".into()),
+            background: Some("gap".into()),
+            options: Some(vec!["A".into(), "B".into()]),
+            architect_advice: Some("pick B".into()),
+            ..LeadEscalateArgs::default()
+        });
+        assert_eq!(
+            blueprint,
+            json!({
+                "kind": "blueprint_boundary",
+                "seat": "lead",
+                "background": "gap",
+                "options": ["A", "B"],
+                "architect_advice": "pick B"
+            })
+        );
+
+        let default = lead_escalation_body(LeadEscalateArgs::default());
+        assert_eq!(
+            default,
+            json!({
+                "kind": "blueprint_boundary",
+                "seat": "lead",
+                "background": "",
+                "options": [],
+                "architect_advice": ""
+            })
+        );
+
+        let anomaly = lead_escalation_body(LeadEscalateArgs {
+            kind: Some("execution_anomaly".into()),
+            background: Some("tool crashed".into()),
+            ..LeadEscalateArgs::default()
+        });
+        assert_eq!(
+            anomaly,
+            json!({
+                "kind": "execution_anomaly",
+                "anomaly": "error",
+                "detail": "tool crashed"
+            })
+        );
+        let anomaly_explicit = lead_escalation_body(LeadEscalateArgs {
+            kind: Some("execution_anomaly".into()),
+            anomaly: Some("blocked".into()),
+            detail: Some("waiting on fixture".into()),
+            background: Some("ignored".into()),
+            ..LeadEscalateArgs::default()
+        });
+        assert_eq!(
+            anomaly_explicit,
+            json!({
+                "kind": "execution_anomaly",
+                "anomaly": "blocked",
+                "detail": "waiting on fixture"
+            })
+        );
+
+        let high_risk = lead_escalation_body(LeadEscalateArgs {
+            kind: Some("high_risk".into()),
+            background: Some("touches schema".into()),
+            reason: Some("needs owner release".into()),
+            ..LeadEscalateArgs::default()
+        });
+        assert_eq!(
+            high_risk,
+            json!({
+                "kind": "high_risk",
+                "reason": "needs owner release"
+            })
+        );
+    }
+
+    #[test]
+    fn mcp_lead_feedback_filters_event_types_and_caps_at_twelve() {
+        let mut timeline = vec![
+            json!({"id": 1, "event_type": "work_package_created", "payload": {}}),
+            json!({"id": 2, "event_type": "gate_passed", "payload": {}}),
+            json!({"id": 3, "event_type": "submission_received", "payload": {}}),
+            json!({"id": 4, "event_type": "handoff_saved", "payload": {}}),
+        ];
+        for index in 0..18 {
+            let event_type = if index % 2 == 0 {
+                "review_rejected"
+            } else {
+                "gate_failed"
+            };
+            timeline.push(json!({
+                "id": 100 + index,
+                "event_type": event_type,
+                "payload": {"index": index}
+            }));
+        }
+        timeline.push(json!({"id": 200, "event_type": "merge_conflict", "payload": {}}));
+        timeline.push(json!({"id": 201, "event_type": "decision_created", "payload": {}}));
+        timeline.push(json!({"id": 202, "event_type": "decision_resolved", "payload": {}}));
+        let feedback = select_feedback(&Value::Array(timeline));
+        assert_eq!(feedback.len(), 12);
+        assert_eq!(feedback[0]["id"], 109);
+        assert_eq!(feedback[9]["event_type"], "merge_conflict");
+        assert_eq!(feedback[10]["event_type"], "decision_created");
+        assert_eq!(feedback[11]["event_type"], "decision_resolved");
+        assert!(feedback.iter().all(|event| {
+            FEEDBACK_EVENT_TYPES.contains(&event["event_type"].as_str().unwrap())
+        }));
+
+        assert!(select_feedback(&json!({"not": "an array"})).is_empty());
+        assert!(select_feedback(&json!([])).is_empty());
+    }
+
+    #[test]
+    fn mcp_options_expose_bound_client_kind() {
+        assert_eq!(
+            McpOptions::from_parts(McpRole::Lead, Some(1), None)
+                .unwrap()
+                .client_kind(),
+            "mcp-lead"
+        );
+        assert_eq!(
+            McpOptions::from_parts(McpRole::Architect, None, None)
+                .unwrap()
+                .client_kind(),
+            "mcp-architect"
+        );
+    }
 }

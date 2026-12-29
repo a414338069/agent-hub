@@ -1,0 +1,315 @@
+/* WP-V06-06 · 四端桥接徽标与执行端装配托管控制台（在 app.css / panel.css 之上增量声明） */
+
+/* ------------------------------------------------------------------ */
+/* 1. 主看板顶栏：四端桥接紧凑徽标（按已勾选交付席或在线端展示）        */
+/* ------------------------------------------------------------------ */
+
+.bridge-badge.has-chips {
+  gap: 6px;
+  padding: 4px 8px;
+  max-width: min(520px, 46vw);
+  overflow: hidden;
+}
+
+.bridge-badge.has-chips .bridge-badge-dot {
+  display: none;
+}
+
+.bridge-badge.has-chips #bridge-badge-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.bridge-badge-items {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.bridge-end {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+  padding: 1px 5px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: var(--fs-11);
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.bridge-end-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: currentColor;
+}
+
+.bridge-end--online {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.bridge-end--offline {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.bridge-end--unknown {
+  color: var(--muted);
+}
+
+.bridge-end-count {
+  font-variant-numeric: tabular-nums;
+  opacity: 0.85;
+}
+
+@media (max-width: 1180px) {
+  .bridge-badge.has-chips {
+    max-width: 240px;
+  }
+
+  .bridge-end-count {
+    display: none;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* 2. 悬浮窗：四端在线连接数                                           */
+/* ------------------------------------------------------------------ */
+
+.bridge-strip--quad #bridge-badge,
+.bridge-strip--quad #bridge-strip-note {
+  display: none;
+}
+
+.panel-bridge-cluster {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.panel-bridge-end {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+  padding: 2px 6px;
+  border: 1px solid var(--panel-line);
+  border-radius: var(--radius-pill);
+  background: var(--panel-surface);
+  color: var(--panel-muted);
+  font-size: var(--fs-11);
+  font-weight: 700;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.panel-bridge-end-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: currentColor;
+}
+
+.panel-bridge-end--online {
+  border-color: var(--panel-ok-line);
+  background: var(--panel-ok-soft);
+  color: var(--panel-ok);
+}
+
+.panel-bridge-end--offline {
+  border-color: var(--panel-danger-line);
+  background: var(--panel-danger-soft);
+  color: var(--panel-danger);
+}
+
+.panel-bridge-end-count {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ------------------------------------------------------------------ */
+/* 3. 执行端装配：自动交付执行池 vs 手动 MCP 接入                       */
+/* ------------------------------------------------------------------ */
+
+.harness-pool-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.harness-pool-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.harness-pool-group-label {
+  color: var(--muted);
+  font-size: var(--fs-11);
+  font-weight: 600;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.harness-pool-group--manual .harness-pool-chip {
+  border-style: dashed;
+}
+
+.harness-pool-group--manual .harness-pool-tag {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+/* ------------------------------------------------------------------ */
+/* 4. 托管控制台：状态徽标、参数表单、日志折叠区                        */
+/* ------------------------------------------------------------------ */
+
+.harness-runner-console {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 9px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+
+.harness-runner-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+.harness-runner-title {
+  color: var(--text);
+  font-size: var(--fs-14);
+  font-weight: 700;
+  line-height: 1.4;
+}
+
+.harness-runner-meta {
+  color: var(--muted);
+  font-size: var(--fs-11);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.harness-runner-refresh {
+  margin-left: auto;
+}
+
+.harness-runner-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+
+.harness-runner-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.harness-runner-input {
+  width: 100%;
+  min-width: 0;
+}
+
+.harness-runner-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.harness-runner-logs {
+  min-width: 0;
+  border: 1px dashed var(--line);
+  border-radius: var(--radius-xs);
+  background: var(--surface-2);
+}
+
+.harness-runner-logs > summary {
+  padding: 6px 9px;
+  color: var(--text-soft);
+  font-size: var(--fs-12);
+  font-weight: 600;
+  line-height: 1.5;
+  cursor: pointer;
+}
+
+.harness-runner-logs-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 220px;
+  min-width: 0;
+  padding: 0 9px 9px;
+  overflow: auto;
+}
+
+.harness-runner-log-line {
+  display: flex;
+  gap: 6px;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+  line-height: 1.5;
+}
+
+.harness-log-stream {
+  flex: none;
+  color: var(--muted);
+  text-transform: uppercase;
+}
+
+.harness-runner-log-line code {
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.harness-runner-empty {
+  color: var(--muted);
+  font-size: var(--fs-11);
+  line-height: 1.5;
+}
+
+.harness-runner-logs-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.harness-dsh-field .harness-dsh-meta code,
+.harness-codex-probe code,
+.harness-claude-probe code {
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+}

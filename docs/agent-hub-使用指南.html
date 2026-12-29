@@ -393,11 +393,11 @@
     <h1>Agent Hub 多执行端研发协同中台 · 使用指南</h1>
     <p class="hero-lead">
       把你从“高阶与中低阶之间的人肉消息总线”里彻底解放出来：你只在<b>起点定蓝图</b>、<b>红线点拍板</b>、<b>终点做验收</b>；
-      中间由高阶<b>审阅席</b>（<code>agent-hub wait</code> 零 Token 休眠）与中阶<b>交付席</b>（DSH 原生桌面会话 + 独立 worktree + 机械门禁）全自动闭环推进。
+      中间由高阶<b>审阅席</b>（<code>agent-hub wait</code> 零 Token 休眠）与四端<b>交付席</b>（DSH Desktop 原生桌面会话，以及 Pi Agent / Codex CLI / Claude Code 托管 CLI 会话 + 独立 worktree + 机械门禁）全自动闭环推进。
     </p>
     <div class="meta-bar">
       <span class="pill acc">默认看板：http://127.0.0.1:7788</span>
- <span class="pill ok">桌面托盘端 + 单二进制 CLI · 0.5.0 执行端装配重设计 · 多交付席执行池（DSH + Pi Agent）· 双桥接嵌入</span>
+ <span class="pill ok">桌面托盘端 + 单二进制 CLI · 0.6.0 本地 Worker 托管器 · 四端自动交付执行池（DSH / Pi / Codex / Claude）· 四桥接内嵌</span>
       <span class="pill">Rust 核心 + DSH 桥接插件 · 全量回归见仓库 README</span>
       <span class="pill warn">本地范围：仅本机 127.0.0.1 · 永不自动 git push</span>
     </div>
@@ -450,9 +450,9 @@
 
       <!-- DSH 交付席 -->
       <rect x="518" y="20" width="218" height="106" rx="12" fill="var(--ok-bg)" stroke="var(--ok)" stroke-width="1.6"/>
-      <text x="627" y="48" text-anchor="middle" fill="var(--ok)" font-size="14" font-weight="700">交付席（DSH Desktop）</text>
-      <text x="627" y="70" text-anchor="middle" fill="var(--txt-sub)" font-size="12">dsh-hub-bridge 插件 · 4 个原生工具</text>
-      <text x="627" y="90" text-anchor="middle" fill="var(--txt)" font-size="12">原生桌面会话（MCP/Skill/sub-agent）</text>
+      <text x="627" y="48" text-anchor="middle" fill="var(--ok)" font-size="14" font-weight="700">交付席（四端自动抢单）</text>
+      <text x="627" y="70" text-anchor="middle" fill="var(--txt-sub)" font-size="12">DSH / Pi / Codex / Claude · 4 个原生工具</text>
+      <text x="627" y="90" text-anchor="middle" fill="var(--txt)" font-size="12">桥接 Worker 自动抢单 + 独立 worktree</text>
       <text x="627" y="110" text-anchor="middle" fill="var(--warn)" font-size="12" font-weight="600">统一 400K / 3 轮 自动接力单轮转</text>
 
       <!-- Worktrees -->
@@ -511,7 +511,7 @@
     <div class="mini">
       <div class="k">角色 3</div>
       <div class="v zh">交付席（Lead）</div>
-      <div class="d">DSH 原生桌面会话，保留全部 MCP/Skills/sub-agent，可随时点开审阅。</div>
+      <div class="d">四端自动交付执行池：DSH Desktop 原生会话，Pi / Codex / Claude 由桥接 Worker 托管 CLI 会话；工作包独占认领。</div>
     </div>
     <div class="mini">
       <div class="k">角色 4</div>
@@ -543,12 +543,12 @@
   </details>
 
   <!-- ═══════ 2 首次三端装配 ═══════ -->
-  <h2 class="sec" id="s2">2 · 首次三端装配 <small>桌面端一键装配，约 1 分钟</small></h2>
+  <h2 class="sec" id="s2">2 · 首次装配：审阅席 + 四端交付席 <small>桌面端一键装配，约 1 分钟</small></h2>
 
   <div class="callout info">
     <b>安装目录、打包与分发脚本：</b>运行 <code>.\scripts\package-desktop.ps1</code> 会构建带折纸蜂巢图标的 release 双二进制，并自动打包到稳定目录
-<code>%LOCALAPPDATA%\Programs\agent-hub\</code>，内含三件套（<code>agent-hub-desktop.exe</code>、<code>WebView2Loader.dll</code>、<code>agent-hub.exe</code>）以及随带的 <code>skills\</code>、纯净 <code>dsh-hub-bridge\</code>（17 个运行期文件，含 <code>lib/usage.js</code>）与 <code>pi-hub-bridge\</code>（10 个运行期文件，含 <code>worker.mjs</code>），均不含 <code>test\</code> / <code>test-kit\</code>，脱离仓库即可分享。
-再跑 <code>.\scripts\build-installer.ps1</code>：检测到 Inno Setup 6 的 <code>ISCC.exe</code> 时编译免管理员单文件安装包 <code>%LOCALAPPDATA%\agent-hub-dist\AgentHub-Setup-win-x64.exe</code>（0.5.0；本机可先执行 <code>winget install JRSoftware.InnoSetup</code>）；未检测到时回退输出带 <code>SHA256SUMS.txt</code> 的便携包 <code>%LOCALAPPDATA%\agent-hub-dist\AgentHub-portable-win-x64.zip</code>。
+<code>%LOCALAPPDATA%\Programs\agent-hub\</code>，内含三件套（<code>agent-hub-desktop.exe</code>、<code>WebView2Loader.dll</code>、<code>agent-hub.exe</code>）以及随带的 <code>skills\</code>、纯净 <code>dsh-hub-bridge\</code>（17 个运行期文件，含 <code>lib/usage.js</code>）、<code>pi-hub-bridge\</code>（10 个运行期文件，含 <code>worker.mjs</code>）、<code>codex-hub-bridge\</code>（9 个运行期文件）与 <code>claude-hub-bridge\</code>（9 个运行期文件），均不含 <code>test\</code> / <code>test-kit\</code>，脱离仓库即可分享。
+再跑 <code>.\scripts\build-installer.ps1</code>：检测到 Inno Setup 6 的 <code>ISCC.exe</code> 时编译免管理员单文件安装包 <code>%LOCALAPPDATA%\agent-hub-dist\AgentHub-Setup-win-x64.exe</code>（0.6.0；本机可先执行 <code>winget install JRSoftware.InnoSetup</code>）；未检测到时回退输出带 <code>SHA256SUMS.txt</code> 的便携包 <code>%LOCALAPPDATA%\agent-hub-dist\AgentHub-portable-win-x64.zip</code>。
     <b>重要提醒：</b>切勿把桌面端放在带 <code>Low Mandatory Level</code> 标签的低完整性目录中运行，否则 Windows UIPI 会拦截对 Explorer 的托盘注册，导致右下角看不到托盘图标；请安装或解压到 <code>%LOCALAPPDATA%\Programs\agent-hub</code> 这类普通 Medium 完整性目录。
   </div>
 
@@ -564,7 +564,7 @@
           <li><b>防双开与自动附着</b>：单实例保护——重复双击会唤醒已运行实例的主窗口；若 <code>127.0.0.1:7788</code> 已被外部 <code>agent-hub.exe serve</code> 占用，桌面端自动进入<b>附着模式</b>复用现有服务。</li>
         </ul>
         <div class="addr">http://127.0.0.1:7788</div>
-<p>主看板与悬浮窗顶部的<b>实时桥接徽标</b>同时兼容展示 <code>DSH 在线 · Pi 在线</code>（任一端未知时显示「未知」，两端都离线时显示离线；悬浮窗备注分别给出连接数）。徽标由 <code>/api/status</code> 的 <code>sse_subscribers_by_client.dsh_bridge</code> 与 <code>sse_subscribers_by_client.pi_bridge</code> 推导，桥接连接或断开后实时切换、无需刷新页面；桌面端内置监控计入 <code>desktop</code> 分类，不冒充桥接连接。需要终端排查时可用：</p>
+<p>主看板与悬浮窗顶部的<b>实时桥接徽标</b>已扩展为 <b>DSH / Pi / Codex / Claude 四端</b>（v0.6.0）：徽标读取 <code>/api/status</code> 的 <code>sse_subscribers_by_client.{dsh_bridge,pi_bridge,codex_bridge,claude_bridge}</code>，每端显示在线 / 离线 / 未知，任一在线即显示在线态；主看板顶栏按<b>已勾选交付席或当前在线端</b>紧凑展示、不挤爆，悬浮窗备注分别给出各端<b>在线连接数</b>。桥接连接或断开后由 SSE <code>subscribers_changed</code> 实时切换、无需刷新页面；桌面端内置监控计入 <code>desktop</code> 分类，不冒充桥接连接。需要终端排查时可用：</p>
         <div class="pre-wrap"><pre>Invoke-RestMethod 'http://127.0.0.1:7788/api/health'
 Invoke-RestMethod 'http://127.0.0.1:7788/api/status'</pre></div>
         <details style="margin-top:10px">
@@ -588,18 +588,20 @@ New-Item -ItemType Directory -Force -Path $data | Out-Null
         <b>在主窗口点右上角「执行端装配」一键完成配置（推荐 · 5 大执行端）</b>
         <p>打开桌面端主窗口顶栏的<b>「执行端装配」</b>按钮，无需手动改 JSON / TOML 或找 Skill 文件：</p>
         <ul>
-          <li><b>顶部席位编排区</b>：<b>审阅席单选</b>（默认 <code>Antigravity</code>）+ <b>交付席执行池多选胶囊</b>（至少 1 个，默认 <code>DSH Desktop</code>）；可同时勾选 <b>DSH Desktop</b> 与 <b>Pi Agent</b>（标注「自动抢单」）组成并发执行池，<b>Antigravity / Claude Code / Codex CLI</b> 标注「MCP」（MCP + Skill 接入、不后台抢单）。编排区实时展示单席串行 / 多 Runner 并发策略与工作包由首个认领的交付席独占（<code>claimed_harness</code>），确认后点<b>「保存席位指派」</b>。</li>
-          <li><b>5 行紧凑清单 + 单行手风琴「详情 ▾」</b>：主体固定顺序 <b>Antigravity / DSH Desktop / Pi Agent / Claude Code / Codex CLI</b> 五行，只读探测客户端、MCP、Skill、端口、桥接与扩展状态；席位徽标跟随顶部编排实时变化，不再有 2×2 卡片留白或卡片内重复席位下拉。点每行「详情 ▾」展开 <b>DSH 与 Pi 的目录探测与卸载按钮</b>，排障路径、降级/启动命令默认折叠在 <code>&lt;details&gt;</code> 中。点行内<b>「预览」</b>核对精确文件路径与配置片段，再点<b>「一键装配」→「确认写入配置」</b>（写入前自动创建 <code>.bak-&lt;时间戳&gt;</code> 备份）。</li>
+          <li><b>顶部席位编排区</b>：<b>审阅席单选</b>（默认 <code>Antigravity</code>）+ <b>交付席执行池多选胶囊</b>（至少 1 个，默认 <code>DSH Desktop</code>）。v0.6.0 起执行池明确分成两组：<b>「自动交付执行池」</b>列出 DSH Desktop / Pi Agent / Codex（Desktop / CLI） / Claude Code（全部带桥接自动抢单）；<b>「手动 MCP 接入」</b>列出 Antigravity（仅 MCP + Skill，不自动抢单）。可同时勾选多端组成并发执行池，编排区实时展示单席串行 / 多 Runner 并发策略与工作包由首个认领的交付席独占（<code>claimed_harness</code>），确认后点<b>「保存席位指派」</b>。</li>
+          <li><b>5 行紧凑清单 + 单行手风琴「详情 ▾」</b>：主体固定顺序 <b>Antigravity / DSH Desktop / Pi Agent / Claude Code / Codex（Desktop / CLI）</b> 五行，只读探测客户端、MCP、Skill、端口、桥接、扩展与托管状态；席位徽标跟随顶部编排实时变化，不再有 2×2 卡片留白或卡片内重复席位下拉。点每行「详情 ▾」展开目录探测、卸载按钮与行内控制台，排障路径、降级/启动命令默认折叠在 <code>&lt;details&gt;</code> 中。点行内<b>「预览」</b>核对精确文件路径与配置片段，再点<b>「一键装配」→「确认写入配置」</b>（写入前自动创建 <code>.bak-&lt;时间戳&gt;</code> 备份）。</li>
+          <li><b>Pi / Codex / Claude 行内托管控制台（v0.6.0）</b>：读取 <code>/api/runners/status</code>，展示实时<b>托管状态徽标</b>——<b>托管运行中</b>、<b>已暂停</b>、<b>未启用</b>、<b>缺少前置</b>、<b>缺少前置（桥接未释放）</b>、<b>启动异常</b>，以及 PID / 重启次数 / 最近日志条数、<b>模型</b>、<b>思考深度（effort）</b>与<b>权限档位</b>（Codex：默认 <code>workspace-write</code>，可切 <code>read-only</code> / <code>danger-full-access</code>；Claude：默认 <code>bypassPermissions</code>，可切 <code>acceptEdits</code> / <code>auto</code> / <code>dontAsk</code>；Pi 无独立权限档位，沿用 Pi CLI 自身配置）。修改参数后点顶部<b>「保存席位指派」</b>会平滑重启对应 Worker 生效；也可用行内<b>「暂停托管 / 恢复托管」</b>、<b>「重启托管」</b>与<b>「刷新状态」</b>，展开<b>「查看托管日志」</b>看最近 100 行 stdout / stderr。降级手动启动命令保留在「排障路径与降级/启动命令」折叠区；Codex / Claude 详情同时展示 <code>CODEX_HOME</code> / <code>CLAUDE_CONFIG_DIR</code> 探测路径、自定义目录覆写（绝对路径）、MCP 状态与 <code>codex-hub-bridge</code> / <code>claude-hub-bridge</code> 释放状态。</li>
           <li><b>各执行端自动处理范围</b>：
             <ul>
-              <li><b>Antigravity / Claude Code</b>：保序合并 JSON MCP 配置 + 写入对应角色 <code>SKILL.md</code>，保留其他 MCP 与原有字段；</li>
-              <li><b>Codex CLI</b>：用 <code>toml_edit</code> 无损合并 <code>[mcp_servers.agent-hub]</code>，100% 保留原有注释与其他表 + 写入角色 <code>SKILL.md</code>；</li>
+              <li><b>Antigravity（手动 MCP 接入）</b>：仅保序合并 JSON MCP 配置 + 写入对应角色 <code>SKILL.md</code>，保留其他 MCP 与原有字段；不释放交付桥接、不自动抢单；</li>
+              <li><b>Claude Code（自动交付）</b>：保序合并 JSON MCP 配置 + 写入对应角色 <code>SKILL.md</code>，进入交付席时额外释放 9 个内嵌 <code>claude-hub-bridge</code> 运行期文件到 <code>&lt;local_appdata&gt;/agent-hub/claude-hub-bridge/</code>，逐文件增量校验、卸载先备份；</li>
+              <li><b>Codex（Desktop / CLI，自动交付）</b>：用 <code>toml_edit</code> 无损合并 <code>[mcp_servers.agent-hub]</code> 到 <code>&lt;codex_home&gt;/config.toml</code>，100% 保留原有注释、<code>openai_base_url</code>、<code>model_providers</code> 与其他表 + 写入角色 <code>SKILL.md</code>；进入交付席时额外释放 9 个内嵌 <code>codex-hub-bridge</code> 运行期文件到 <code>&lt;local_appdata&gt;/agent-hub/codex-hub-bridge/</code>；</li>
               <li><b>DSH Desktop</b>：写入 <code>&lt;DSH_HOME&gt;\skills\</code> 并把 17 个内嵌运行期 <code>dsh-hub-bridge</code> 文件释放到 <code>%LOCALAPPDATA%\agent-hub\dsh-hub-bridge\</code>（按当前端口刷新 <code>baseUrl</code>），随后通过 <b>DSH 官方桌面 CLI</b>（<code>&lt;InstallLocation&gt;\resources\runtime\cli\bin\dsh.cmd</code>，由注册表只读探测，绝不使用全局 npm <code>dsh.cmd</code>）静默执行 <code>dsh.cmd plugin --profile desktop add link:&lt;bridge_dir&gt;</code> 自动安装插件，并回读 <code>profiles/desktop/package.json</code> 校验安装/启用状态。行内补齐<b>「插件已安装」「DSH 桥接在线」</b>徽标、官方 CLI 探测路径、当前插件来源与<b>「开发态已保护」</b>提示。</li>
               <li><b>Pi Agent</b>：写入 <code>&lt;PI_AGENT_DIR&gt;\skills\hub-tech-lead\SKILL.md</code>，并把 10 个内嵌运行期 <code>pi-hub-bridge</code> 文件（<code>index.js</code>、<code>worker.mjs</code>、<code>package.json</code>、<code>README.md</code> 与 6 个 <code>lib/*.js</code>）释放到 <code>&lt;PI_AGENT_DIR&gt;\extensions\pi-hub-bridge\</code>；逐文件增量校验，已是最新不重复写入，任一文件被改动后重新装配即可修复。详情手风琴展示 Pi Agent 目录、扩展目录、扩展文件数/释放状态与 Pi CLI 探测路径，并给出默认收起的 Worker 启动命令 <code>node "&lt;扩展目录&gt;/worker.mjs" --base-url &lt;服务地址&gt;</code> 与降级手动加载命令 <code>pi --extension "&lt;扩展目录&gt;"</code>；卸载会先备份扩展目录与对应 Skill。</li>
             </ul>
           </li>
           <li><b>DSH 插件安装的三种结果</b>：① 检测到 <code>is_dev_link</code> 时<b>开发态已保护</b>，保留本机开发源码链接、不执行覆盖安装，并提示重启 DSH Desktop 确认插件已启用；② 通过官方 CLI 安装成功但未自动启用或 DSH 正在运行时，提示<b>重启 DSH Desktop</b> 并在 Plugins 页面启用 <code>dsh-hub-bridge</code>；③ 找不到官方 CLI 或命令失败时<b>优雅降级</b>，保留已释放的桥接目录与 Skill，并在结果中给出可复制目录与手动安装指引（<code>Plugins → Add plugin</code> 或 <code>plugin_manager(action="install_bundle", target="...")</code>）。</li>
-          <li><b>安全门禁</b>：写本机配置仅在桌面端主窗口内嵌模式下放行（防跨站 CSRF）；在普通浏览器或附着模式下仍可只读探测、预览并一键复制配置。</li>
+          <li><b>安全门禁与只读模式</b>：写本机配置仅在桌面端主窗口内嵌模式下放行（防跨站 CSRF）；在普通浏览器或附着模式下仍可只读探测、预览并一键复制配置，但「一键装配 / 卸载 / 保存席位指派」以及托管控制台的模型、effort、权限参数与暂停 / 恢复、重启按钮<b>全部禁用并明确提示只读</b>。若托管器在当前模式未启用（<code>--smoke</code> 或未启用桌面托管），仍可查看托管状态与日志，但暂停 / 重启按钮禁用并提示原因。</li>
         </ul>
       </div>
     </div>
@@ -610,8 +612,10 @@ New-Item -ItemType Directory -Force -Path $data | Out-Null
         <b>激活插件与重连 MCP（确认上线）</b>
         <ul>
           <li><b>DSH Desktop（交付席）</b>：一键装配会自动通过 DSH 官方桌面 CLI 安装 <code>dsh-hub-bridge</code> 插件；装配完成后确认 DSH 行显示<b>「插件已安装」「DSH 桥接在线」</b>徽标，并按结果提示<b>重启 DSH Desktop</b> 后在 <b>Plugins</b> 页面确认插件已启用。若提示「开发态已保护」，说明已保留本机开发源码链接、未执行覆盖安装；若提示降级，则按结果中的手动步骤（<code>Plugins → Add plugin</code> 选择 <code>%LOCALAPPDATA%\agent-hub\dsh-hub-bridge</code>，或复制 <code>plugin_manager(action="install_bundle", target="...")</code> 指令）安装启用。</li>
-          <li><b>Pi Agent（交付席）</b>：装配完成后确认 Pi Agent 行显示<b>「扩展已释放」「Pi 桥接在线」</b>徽标（在线需先按详情 <code>&lt;details&gt;</code> 里的命令启动 Worker：<code>node "&lt;扩展目录&gt;/worker.mjs" --base-url &lt;服务地址&gt;</code>）。普通交互式 <code>pi</code> 会话保持静默，仅保留 <code>/hub</code> 查询；托管交付会话确认 <b>4 个 <code>hub_*</code> 工具</b>（<code>hub_get_context</code>、<code>hub_submit</code>、<code>hub_save_handoff</code>、<code>hub_escalate</code>）已出现。</li>
-          <li><b>看板 / 悬浮窗顶部桥接徽标</b>：任意一端在线即显示在线态，逐端状态为 <b>DSH 在线/离线/未知</b> 与 <b>Pi 在线/离线/未知</b>，无需刷新页面；DSH 新开会话同时确认 4 个原生 Host Tool 已出现。</li>
+          <li><b>Pi Agent（交付席）</b>：装配完成后确认 Pi Agent 行显示<b>「扩展已释放」「Pi 桥接在线」</b>徽标；勾选进入交付席池且 <code>node</code> 与 Pi CLI 已探测时托管器会自动拉起 Worker，行内状态变为<b>「托管运行中」</b>（排障时仍可按详情折叠区的手动启动命令 <code>node "&lt;扩展目录&gt;/worker.mjs" --base-url &lt;服务地址&gt;</code> 运行）。普通交互式 <code>pi</code> 会话保持静默，仅保留 <code>/hub</code> 查询；托管交付会话确认 <b>4 个 <code>hub_*</code> 工具</b>（<code>hub_get_context</code>、<code>hub_submit</code>、<code>hub_save_handoff</code>、<code>hub_escalate</code>）已出现。</li>
+          <li><b>Codex（Desktop / CLI，交付席）</b>：确认行内显示<b>「codex-hub-bridge 已释放」「托管运行中」</b>徽标。目录优先级：自定义 <code>codex_home</code> &gt; 环境变量 <code>CODEX_HOME</code> &gt; <code>~/.codex</code>；配置文件为 <code>&lt;codex_home&gt;/config.toml</code>，审阅席装配会无损写入 <code>[mcp_servers.agent-hub]</code>（保留用户 <code>openai_base_url</code> / <code>model_providers</code>）并写入 Skill；交付席由 <code>codex-hub-bridge</code> 通过 <code>?client=codex_bridge</code> 自动抢单（<code>claimed_harness: "codex_cli"</code>），Token 账本 <code>harness: "codex_cli"</code>。默认沙箱 <code>workspace-write</code>，保留用户 config.toml（不传 <code>--ignore-user-config</code>）。</li>
+<li><b>Claude Code（交付席）</b>：确认行内显示<b>「claude-hub-bridge 已释放」「托管运行中」</b>徽标。目录优先级：自定义 <code>claude_config_dir</code> &gt; 环境变量 <code>CLAUDE_CONFIG_DIR</code> &gt; <code>~/.claude</code>（自定义目录时 MCP 配置为 <code>&lt;claude_config_dir&gt;/.claude.json</code>，否则 <code>~/.claude.json</code>）；Skill 写入 <code>&lt;claude_config_dir&gt;/skills/</code>，交付席由 <code>claude-hub-bridge</code> 通过 <code>?client=claude_bridge</code> 自动抢单（<code>claimed_harness: "claude_code"</code>），默认权限档位 <code>bypassPermissions</code>，Token 账本从 <code>result.modelUsage</code> 提取 4 桶。</li>
+          <li><b>看板 / 悬浮窗顶部桥接徽标（四端）</b>：读取 <code>/api/status</code> 的 <code>sse_subscribers_by_client.{dsh_bridge,pi_bridge,codex_bridge,claude_bridge}</code>，逐端显示 <b>DSH / Pi / Codex / Claude 在线、离线或未知</b>，任意一端在线即显示在线态；主看板顶栏按已勾选交付席或当前在线端紧凑展示，悬浮窗给出各端在线连接数，SSE <code>subscribers_changed</code> 实时刷新、无需刷新页面。DSH 新开会话同时确认 4 个原生 Host Tool 已出现。</li>
           <li><b>Antigravity（或所选审阅席）</b>：在 MCP Servers 页执行 <b>Restart / 重连</b>，确认 <code>agent-hub</code> 已连接并暴露 <b>12 个 <code>hub_*</code> 工具</b>（含 <code>hub_handle_technical_decision</code>）；新开会话确认 <code>hub-architect</code> Skill 可见。</li>
         </ul>
         <details style="margin-top:10px">
@@ -645,6 +649,10 @@ Copy-Item -LiteralPath '&lt;仓库根&gt;\skills\hub-tech-lead\SKILL.md' `
         </details>
       </div>
     </div>
+  </div>
+
+  <div class="callout ok">
+    <b>0.6.0 新特性 · 本地 Worker 托管器、Codex 双轨、Claude 自动交付与四端徽标：</b>内嵌桌面端启动 Rust 本地 Worker 托管器（<code>src/runner/</code>），按交付席池 <code>tech_leads</code> 自动拉起并保活 Pi / Codex / Claude 的桥接 Worker；<code>--smoke</code> 禁用托管器、不拉起外部 Worker。托管偏好（<code>model</code> / <code>thinking_effort</code> / <code>permission_mode</code> / <code>paused</code>）持久化在 <code>harness-prefs.json</code> 的 <code>runner_configs</code>，点「保存席位指派」平滑重启生效；状态分为<b>托管运行中、已暂停、未启用、缺少前置、启动异常</b>（另有缺少前置·桥接未释放），异常按 <code>2s → 5s → 15s</code> 退避、连续失败 5 次熔断，最近 100 行 stdout / stderr 可在行内<b>「查看托管日志」</b>。Windows 用 <code>CREATE_NO_WINDOW</code> + Job Object 防孤儿；macOS / Unix 用独立进程组与 stdin 生命线，GUI <code>.app</code> 补全登录 shell 与 Homebrew / volta / local / nvm PATH。Codex（Desktop / CLI）支持审阅席 MCP 与交付席 <code>codex-hub-bridge</code> 自动抢单双轨（目录优先级：自定义 <code>codex_home</code> &gt; <code>CODEX_HOME</code> &gt; <code>~/.codex</code>）；Claude Code 由 <code>claude-hub-bridge</code> 自动交付（自定义 <code>claude_config_dir</code> &gt; <code>CLAUDE_CONFIG_DIR</code> &gt; <code>~/.claude</code>）。执行池区隔<b>「自动交付执行池」</b>（DSH Desktop / Pi Agent / Codex / Claude Code）与<b>「手动 MCP 接入」</b>（Antigravity），主看板顶栏 / 悬浮窗徽标扩展为 <code>dsh_bridge / pi_bridge / codex_bridge / claude_bridge</code> 四端；新增 <code>/api/runners/status</code>、<code>/api/runners/:id/logs</code>、<code>/api/runners/:id/toggle</code>、<code>/api/runners/:id/restart</code> 与 <code>PUT /api/harness/seats</code> 的 <code>codex_home</code> / <code>claude_config_dir</code> / <code>runner_configs</code>。macOS 打包脚本随带 <code>dsh-hub-bridge</code>（17 个）、<code>codex-hub-bridge</code>（9 个）、<code>claude-hub-bridge</code>（9 个）三套运行期资产，<code>pi-hub-bridge</code>（10 个）与其余桥接一起内嵌于二进制、运行期释放。
   </div>
 
   <div class="callout ok">
@@ -714,7 +722,7 @@ Copy-Item -LiteralPath '&lt;仓库根&gt;\skills\hub-tech-lead\SKILL.md' `
       <div class="step-b">
         <b>过程透明围观（随时可看，不必打断）</b>
         <ul>
-          <li><b>看全局进度</b>：日常直接<b>左键点击右下角系统托盘图标</b>打开 Magpie 风格悬浮小窗（<code>/panel</code>），一眼查看并发槽位、Token 水位并直接批复待裁决单；点底栏<b>「打开主窗口」</b>或浏览器打开 <code>http://127.0.0.1:7788</code> 查看完整主工作台：左侧<b>需求单侧边栏</b>常驻可折叠，支持即时搜索与 <code>进行中 | 已结束 | 全部</code> 分段；右侧<b>看板 / 列表双视图</b>展示 5 列 WBS 看板（待开发 / 开发中 / 待审阅 / 待裁决 / 已完成）、SSE 实时状态与并发槽占用。主看板与悬浮窗顶部的<b>实时徽标</b>显示 <code>● DSH 桥接在线</code> / <code>● DSH 桥接离线</code>，桥接连接变化后无需刷新自动切换。主看板默认筛选<b>「进行中」</b>（ACTIVE + PAUSED），不把历史单灌满右列；切到「已结束」或点选 <code>COMPLETED</code> / <code>CANCELLED</code> 需求单自动切到列表视图，切回「进行中」或 <code>ACTIVE</code> / <code>PAUSED</code> 需求单自动切回看板视图，也可随时手动覆盖。看板 5 列固定在视口高度内、每列独立滚动；「已完成」列改为紧凑单行卡片，默认只展示最新 5 条并可展开其余，也可一键折叠为右侧窄条。列表视图按需求单折叠分组，组内工作包一行一个，点击任意行滑出右侧详情抽屉。主看板顶栏的 KPI 概览可折叠，待裁决收件箱默认收敛为 42px 摘要条；按 <code>?</code> 打开术语与快捷键速查，<code>J</code> / <code>K</code> 切换待裁决单，<code>Enter</code> 聚焦推荐操作，<code>Esc</code> 关闭弹窗或抽屉。</li>
+          <li><b>看全局进度</b>：日常直接<b>左键点击右下角系统托盘图标</b>打开 Magpie 风格悬浮小窗（<code>/panel</code>），一眼查看并发槽位、Token 水位并直接批复待裁决单；点底栏<b>「打开主窗口」</b>或浏览器打开 <code>http://127.0.0.1:7788</code> 查看完整主工作台：左侧<b>需求单侧边栏</b>常驻可折叠，支持即时搜索与 <code>进行中 | 已结束 | 全部</code> 分段；右侧<b>看板 / 列表双视图</b>展示 5 列 WBS 看板（待开发 / 开发中 / 待审阅 / 待裁决 / 已完成）、SSE 实时状态与并发槽占用。主看板与悬浮窗顶部的<b>实时徽标</b>展示四端（DSH / Pi / Codex / Claude）在线 / 离线 / 未知，主看板顶栏按已勾选交付席或当前在线端紧凑展示、悬浮窗给出各端连接数，桥接连接变化后由 SSE <code>subscribers_changed</code> 实时切换、无需刷新。主看板默认筛选<b>「进行中」</b>（ACTIVE + PAUSED），不把历史单灌满右列；切到「已结束」或点选 <code>COMPLETED</code> / <code>CANCELLED</code> 需求单自动切到列表视图，切回「进行中」或 <code>ACTIVE</code> / <code>PAUSED</code> 需求单自动切回看板视图，也可随时手动覆盖。看板 5 列固定在视口高度内、每列独立滚动；「已完成」列改为紧凑单行卡片，默认只展示最新 5 条并可展开其余，也可一键折叠为右侧窄条。列表视图按需求单折叠分组，组内工作包一行一个，点击任意行滑出右侧详情抽屉。主看板顶栏的 KPI 概览可折叠，待裁决收件箱默认收敛为 42px 摘要条；按 <code>?</code> 打开术语与快捷键速查，<code>J</code> / <code>K</code> 切换待裁决单，<code>Enter</code> 聚焦推荐操作，<code>Esc</code> 关闭弹窗或抽屉。</li>
           <li><b>看交工证据与会话链</b>：点击任意工作包卡片展开详情抽屉，抽屉分「概况 / 蓝图 / 时间轴 / 会话链 / 接力单」5 个 Tab；可查只读蓝图、完整时间轴（<code>diff_stat</code> / <code>verify_output</code>）、每一任会话 ID（一键复制）、Token 相对统一阈值 <code>400,000</code> 的三段水位（75% 琥珀 / 95% 橙红 / 100% 轮转徽标）与历史接力单。需求单侧边栏 / 顶栏与工作包列表行 / 详情抽屉同时展示<b>双席 Token 账本</b>（累计 4 桶消耗、审阅席 vs 交付席、缓存命中率、公共开销），与「当前上下文水位」分开呈现；需求单上提供「同步审阅席 Token」按钮。悬浮小窗的裁决卡与运行中卡片都可点击跳到主窗口深链（<code>/?decision=&lt;id&gt;</code>、<code>/?wp=&lt;id&gt;&amp;tab=sessions</code>、<code>/?view=harness</code>）。</li>
           <li><b>看编码主管全过程</b>：切到 DSH Desktop，直接点开标题为 <code>[WP-001] ...</code> 的原生会话，完整工具调用与 sub-agent 过程都在那里躺着。</li>
         </ul>
@@ -855,6 +863,24 @@ git log --oneline main..hub/REQ-001
   </div>
 
   <div class="card">
+    <h3>v0.6.0 新增 / 变更 API（本地 http://127.0.0.1:7788）</h3>
+    <div class="table-scroll">
+      <table>
+        <thead><tr><th style="width:320px">接口</th><th>用途</th></tr></thead>
+        <tbody>
+          <tr><td><code>GET /api/runners/status</code></td><td>托管器状态：<code>{enabled, hub_url, runners[]}</code>；每个 runner 含 <code>id / label / status / pid / restart_count / last_error / recent_logs_count / effective_config</code>（<code>model / thinking_effort / permission_mode / paused / selected / node_path / cli_path / bridge_worker / path</code>）；<code>status</code> 取 <code>running</code>（托管运行中）/ <code>paused</code>（已暂停）/ <code>stopped</code>（未启用）/ <code>missing_prereq</code>（缺少前置）/ <code>missing_bridge</code>（缺少前置·桥接未释放）/ <code>crashed</code>（启动异常）</td></tr>
+          <tr><td><code>GET /api/runners/:id/logs</code></td><td>最近 stdout / stderr 环形日志 <code>{id, label, status, capacity, count, logs[{stream,line}]}</code>，默认保留 100 行；<code>:id</code> 仅接受 <code>pi_agent / codex_cli / claude_code</code></td></tr>
+          <tr><td><code>POST /api/runners/:id/toggle</code></td><td>切换暂停 / 恢复（写 <code>runner_configs.&lt;id&gt;.paused</code>）并立即停止 / 拉起托管 Worker；需桌面令牌 + 同源校验</td></tr>
+          <tr><td><code>POST /api/runners/:id/restart</code></td><td>清零退避与失败计数并重启该 runner；需桌面令牌 + 同源校验。<code>--smoke</code> / 托管器未启用时返回 <code>409 runners_disabled</code></td></tr>
+          <tr><td><code>PUT /api/harness/seats</code></td><td>新增 <code>codex_home</code>、<code>claude_config_dir</code>（均须绝对路径）与 <code>runner_configs</code>（按 <code>pi_agent / codex_cli / claude_code</code> 保存 <code>{model, thinking_effort, permission_mode, paused}</code>）；保存后托管器平滑重启生效</td></tr>
+          <tr><td><code>GET /api/harness/status</code></td><td>新增顶层 <code>codex_home</code>、<code>claude_config_dir</code>；<code>seats</code> 同步返回 <code>codex_home / claude_config_dir / runner_configs</code>；Codex / Claude 返回 <code>worker{dir,installed,files,released}</code>；<code>sse_subscribers_by_client</code> 扩展 <code>codex_bridge</code> / <code>claude_bridge</code> 等四端计数</td></tr>
+          <tr><td><code>GET /api/events?client=codex_bridge</code> · <code>claude_bridge</code></td><td>Codex / Claude 桥接 Worker 的 SSE 连接；四端徽标由 <code>subscribers_changed</code> 实时刷新</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
     <h3>v0.5.0 新增 / 变更 API（本地 http://127.0.0.1:7788）</h3>
     <div class="table-scroll">
       <table>
@@ -933,7 +959,7 @@ git log --oneline main..hub/REQ-001
   <details>
     <summary>DSH 能看到 4 个工具，但蓝图锁定后工作包一直停在 READY_FOR_DEV？</summary>
     <div class="d-body">
-      <p>按顺序排查：① 调 <code>Invoke-RestMethod http://127.0.0.1:7788/api/health</code> 确认服务在线；② 确认没有开启全局急停（<code>globally_paused=false</code>）；③ 看主看板或悬浮窗顶部<b>实时桥接徽标</b>（以及「执行端装配」弹窗 DSH Desktop 卡片上的<b>「桥接在线」</b>徽标）：<code>● DSH 桥接在线</code> 表示已连接，<code>● DSH 桥接离线</code> 表示插件未连上 SSE，<code>DSH 桥接未知</code> 表示服务端未返回按端统计。需要细查时再读 <code>(Invoke-RestMethod http://127.0.0.1:7788/api/status).sse_subscribers_by_client.dsh_bridge</code>——大于 <code>0</code> 为在线；桌面端内置监控计入 <code>desktop</code> 分类，不要与桥接连接混淆；④ 若修改过本地 <code>dsh-hub-bridge</code> 源码，注意 <code>link:</code> 包不会自动热重载，需在 DSH 对插件做重新启用/recomposition，必要时重启 DSH Desktop（<b>重复 install 同一 bundle 不会 reload</b>）。</p>
+      <p>按顺序排查：① 调 <code>Invoke-RestMethod http://127.0.0.1:7788/api/health</code> 确认服务在线；② 确认没有开启全局急停（<code>globally_paused=false</code>）；③ 看主看板或悬浮窗顶部<b>四端桥接徽标</b>（以及「执行端装配」弹窗各行内的桥接在线徽标）：徽标读取 <code>(Invoke-RestMethod http://127.0.0.1:7788/api/status).sse_subscribers_by_client.{dsh_bridge,pi_bridge,codex_bridge,claude_bridge}</code>，对应值大于 <code>0</code> 为在线，服务端未返回按端统计时显示未知；桌面端内置监控计入 <code>desktop</code> 分类，不要与桥接连接混淆；④ 若修改过本地 <code>dsh-hub-bridge</code> 源码，注意 <code>link:</code> 包不会自动热重载，需在 DSH 对插件做重新启用/recomposition，必要时重启 DSH Desktop（<b>重复 install 同一 bundle 不会 reload</b>）。</p>
     </div>
   </details>
 
@@ -998,12 +1024,39 @@ Get-Content "$env:LOCALAPPDATA\agent-hub\desktop.log" -Tail 40</pre></div>
   </details>
 
   <details>
+    <summary>Pi / Codex / Claude 行内显示「未启用」「缺少前置」「已暂停」或「启动异常」怎么办？</summary>
+    <div class="d-body">
+      <p>先看 <code>GET /api/runners/status</code> 的 <code>enabled</code> 与对应 runner 的 <code>status / last_error / effective_config</code>，再按状态排查：</p>
+      <ul>
+        <li><b>未启用（<code>stopped</code>）</b>：该执行端没有勾进交付席池，或当前模式未启用托管器（<code>--smoke</code> 或未启用桌面托管，此时 <code>enabled: false</code> 且不拉起外部 Worker）。在桌面端内嵌模式打开「执行端装配」勾选并保存席位指派。</li>
+        <li><b>缺少前置（<code>missing_prereq</code>）</b>：未探测到 <code>node</code> 或对应 CLI（<code>pi</code> / <code>codex</code> / <code>claude</code>）。核对 <code>effective_config.node_path</code> / <code>cli_path</code>；macOS 从 Finder 启动的 <code>.app</code> 已补全登录 shell PATH 与 <code>/opt/homebrew/bin</code>、<code>/usr/local/bin</code>、<code>~/.volta/bin</code>、<code>~/.local/bin</code>、<code>~/.nvm/versions/node/*/bin</code>，如仍缺失请把工具放到上述目录或在登录 shell 中确认可找到。</li>
+        <li><b>缺少前置·桥接未释放（<code>missing_bridge</code>）</b>：对该行点「一键装配」释放内嵌桥接（Codex / Claude 各 9 个文件到 <code>&lt;local_appdata&gt;/agent-hub/&lt;bridge&gt;/</code>，Pi 10 个文件到扩展目录），再保存席位指派让托管器重新探测。</li>
+        <li><b>已暂停（<code>paused</code>）</b>：点行内「恢复托管」即可（对应 <code>POST /api/runners/:id/toggle</code>，会写回 <code>runner_configs.&lt;id&gt;.paused=false</code>）。</li>
+        <li><b>启动异常（<code>crashed</code>）</b>：连续失败 5 次已熔断（退避节奏 <code>2s → 5s → 15s</code>）。展开「查看托管日志」核对最近 100 行 stdout / stderr，或点「重启托管」清零失败计数与熔断后重试；也可调用 <code>GET /api/runners/:id/logs</code> 读取完整日志。</li>
+      </ul>
+    </div>
+  </details>
+
+  <details>
+    <summary>Codex / Claude 已释放桥接但没有自动抢单，或者找不到配置文件怎么办？</summary>
+    <div class="d-body">
+      <ul>
+        <li><b>先确认席位与连接</b>：交付席池 <code>tech_leads</code> 必须包含 <code>codex_cli</code> 或 <code>claude_code</code>；工作包 <code>claimed_harness</code> 由首个认领的交付席独占，其他执行端不会抢。看主看板 / 悬浮窗四端徽标对应端是否在线，或读 <code>(Invoke-RestMethod http://127.0.0.1:7788/api/status).sse_subscribers_by_client.codex_bridge</code>（Claude 同理为 <code>claude_bridge</code>）是否大于 0。</li>
+        <li><b>Codex 目录</b>：解析优先级为自定义 <code>codex_home</code> &gt; 环境变量 <code>CODEX_HOME</code> &gt; <code>~/.codex</code>；配置文件为 <code>&lt;codex_home&gt;/config.toml</code>，审阅席装配无损写入 <code>[mcp_servers.agent-hub]</code> 并保留用户 <code>openai_base_url</code> / <code>model_providers</code>，Skill 写入 <code>&lt;codex_home&gt;/skills/</code>。详情行会显示当前探测路径与自定义目录覆写。</li>
+<li><b>Claude 目录</b>：解析优先级为自定义 <code>claude_config_dir</code> &gt; 环境变量 <code>CLAUDE_CONFIG_DIR</code> &gt; <code>~/.claude</code>；自定义配置目录时 MCP 配置为 <code>&lt;claude_config_dir&gt;/.claude.json</code>，否则沿用 <code>~/.claude.json</code>；Skill 写入 <code>&lt;claude_config_dir&gt;/skills/</code>。</li>
+        <li><b>桥接释放状态</b>：Codex / Claude 行应显示 <code>codex-hub-bridge 已释放</code> / <code>claude-hub-bridge 已释放</code> 与托管状态徽标；若显示「需更新」或「未释放」，点「一键装配」重新释放内嵌文件。</li>
+        <li><b>Token 口径</b>：Codex 账本 <code>harness: "codex_cli"</code>、会话链 <code>harness: "codex"</code>；Claude 账本 <code>harness: "claude_code"</code>、会话链 <code>harness: "claude"</code>；两者均 <code>source: "exact_events"</code> 并幂等上报 <code>/api/usage/report</code>。Codex 的 <code>output_tokens</code> 已含 reasoning、Claude 的 <code>outputTokens</code> 已含 <code>thinkingTokens</code>，都不重复相加。</li>
+      </ul>
+    </div>
+  </details>
+
+  <details>
     <summary>在浏览器或附着模式下打开「执行端装配」，为什么一键写入按钮是禁用的？</summary>
     <div class="d-body">
       <p>这是为了防止任意网页跨站篡改本机配置文件（CSRF）而设置的双门禁保护：写入接口要求同时校验<b>随机桌面端令牌</b>（仅在 <code>agent-hub-desktop.exe</code> <b>内嵌模式</b>下注入主窗口）与严格的同源 <code>Origin</code> 请求头。</p>
       <ul>
-        <li>在普通浏览器或桌面附着模式下，你仍然可以完整使用<b>只读探测</b>、<b>预览改动</b>与<b>一键复制配置</b>功能；</li>
-        <li>如需直接点击「确认写入配置」或「卸载配置」，请先退出占着 <code>7788</code> 端口的外部 <code>serve</code>，再直接双击 <code>agent-hub-desktop.exe</code> 以内嵌模式启动主窗口。</li>
+        <li>在普通浏览器或桌面附着模式下，你仍然可以完整使用<b>只读探测</b>、<b>预览改动</b>、<b>一键复制配置</b>与查看托管状态 / 日志，但所有写操作按钮与参数保存——「一键装配 / 卸载 / 保存席位指派」、席位池修改，以及托管控制台的<b>模型 / 思考深度（effort）/ 权限档位</b>与<b>暂停托管 / 恢复托管 / 重启托管</b>——<b>全部禁用并明确提示只读</b>；写接口直接调用会因缺少桌面令牌返回 <code>403 desktop_write_disabled</code>；</li>
+        <li>如需直接点击「确认写入配置」「卸载配置」或调整托管参数，请先退出占着 <code>7788</code> 端口的外部 <code>serve</code>，再直接双击 <code>agent-hub-desktop.exe</code> 以内嵌模式启动主窗口。</li>
       </ul>
     </div>
   </details>

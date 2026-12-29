@@ -1,9 +1,12 @@
 //! Embedded skills and bridge plugin assets.
 //!
-//! The DSH bridge runtime ships 17 files (including `lib/usage.js`); the Pi Agent bridge runtime
-//! ships 10 files (`index.js`, `worker.mjs`, `package.json`, `README.md` and six `lib/*.js`
-//! modules). Their `test/` and `test-kit/` trees are development-only and must never be embedded
-//! or released.
+//! Four bridge packages are embedded here. The DSH bridge runtime ships 17 files (including
+//! `lib/usage.js`); the Pi Agent bridge runtime ships 10 files (`index.js`, `worker.mjs`,
+//! `package.json`, `README.md` and six `lib/*.js` modules); the Codex CLI bridge runtime ships
+//! 9 files (`worker.mjs`, `package.json`, `README.md` and six `lib/*.js` modules); and the
+//! Claude Code bridge runtime ships 9 files (`worker.mjs`, `package.json`, `README.md` and six
+//! `lib/*.js` modules). Their `test/` and `test-kit/` trees are development-only and must never
+//! be embedded or released.
 
 use std::borrow::Cow;
 use std::io::ErrorKind;
@@ -30,10 +33,26 @@ pub struct EmbeddedBridge;
 #[exclude = "test-kit/*"]
 pub struct EmbeddedPiBridge;
 
+#[derive(rust_embed::Embed)]
+#[folder = "codex-hub-bridge/"]
+#[exclude = "test/*"]
+#[exclude = "test-kit/*"]
+pub struct EmbeddedCodexBridge;
+
+#[derive(rust_embed::Embed)]
+#[folder = "claude-hub-bridge/"]
+#[exclude = "test/*"]
+#[exclude = "test-kit/*"]
+pub struct EmbeddedClaudeBridge;
+
 pub const BRIDGE_RUNTIME_FILE_COUNT: usize = 17;
 pub const BRIDGE_DIR_NAME: &str = "dsh-hub-bridge";
 pub const PI_BRIDGE_RUNTIME_FILE_COUNT: usize = 10;
 pub const PI_BRIDGE_DIR_NAME: &str = "pi-hub-bridge";
+pub const CODEX_BRIDGE_RUNTIME_FILE_COUNT: usize = 9;
+pub const CODEX_BRIDGE_DIR_NAME: &str = "codex-hub-bridge";
+pub const CLAUDE_BRIDGE_RUNTIME_FILE_COUNT: usize = 9;
+pub const CLAUDE_BRIDGE_DIR_NAME: &str = "claude-hub-bridge";
 
 const BRIDGE_PATCH_FILE: &str = "cordis.patch.yml";
 
@@ -83,6 +102,52 @@ pub fn pi_bridge_files() -> Result<Vec<(String, Cow<'static, [u8]>)>, HarnessErr
             source: std::io::Error::new(
                 ErrorKind::NotFound,
                 "embedded pi-hub-bridge asset is missing",
+            ),
+        })?;
+        files.push((name, file.data));
+    }
+    Ok(files)
+}
+
+/// All embedded `codex-hub-bridge` runtime files as `(forward-slash relative path, bytes)`,
+/// sorted by path. `test/` and `test-kit/` are never returned.
+#[allow(clippy::type_complexity)]
+pub fn codex_bridge_files() -> Result<Vec<(String, Cow<'static, [u8]>)>, HarnessError> {
+    let mut names: Vec<String> = EmbeddedCodexBridge::iter().map(Cow::into_owned).collect();
+    names.sort();
+    let mut files = Vec::with_capacity(names.len());
+    for name in names {
+        if name.starts_with("test/") || name.starts_with("test-kit/") {
+            continue;
+        }
+        let file = EmbeddedCodexBridge::get(&name).ok_or_else(|| HarnessError::Io {
+            path: PathBuf::from(&name),
+            source: std::io::Error::new(
+                ErrorKind::NotFound,
+                "embedded codex-hub-bridge asset is missing",
+            ),
+        })?;
+        files.push((name, file.data));
+    }
+    Ok(files)
+}
+
+/// All embedded `claude-hub-bridge` runtime files as `(forward-slash relative path, bytes)`,
+/// sorted by path. `test/` and `test-kit/` are never returned.
+#[allow(clippy::type_complexity)]
+pub fn claude_bridge_files() -> Result<Vec<(String, Cow<'static, [u8]>)>, HarnessError> {
+    let mut names: Vec<String> = EmbeddedClaudeBridge::iter().map(Cow::into_owned).collect();
+    names.sort();
+    let mut files = Vec::with_capacity(names.len());
+    for name in names {
+        if name.starts_with("test/") || name.starts_with("test-kit/") {
+            continue;
+        }
+        let file = EmbeddedClaudeBridge::get(&name).ok_or_else(|| HarnessError::Io {
+            path: PathBuf::from(&name),
+            source: std::io::Error::new(
+                ErrorKind::NotFound,
+                "embedded claude-hub-bridge asset is missing",
             ),
         })?;
         files.push((name, file.data));

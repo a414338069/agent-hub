@@ -62,6 +62,13 @@ pub struct ApiClient {
 
 impl ApiClient {
     pub fn new(base: &str) -> ClientResult<Self> {
+        Self::with_client_kind(base, MCP_ARCHITECT_CLIENT)
+    }
+
+    /// Build a client that identifies itself with an explicit
+    /// `X-Agent-Hub-Client` marker. Architect-mode callers keep using [`new`],
+    /// which sends `mcp-architect`; the lead-mode MCP proxy passes `mcp-lead`.
+    pub fn with_client_kind(base: &str, client_kind: &str) -> ClientResult<Self> {
         let base = base.trim().trim_end_matches('/');
         let parsed = url::Url::parse(base)
             .map_err(|error| ClientError::InvalidUrl(format!("{base:?}: {error}")))?;
@@ -71,13 +78,15 @@ impl ApiClient {
             ));
         }
         // The API client is the MCP proxy's transport (and the CLI's thin HTTP
-        // client); every request identifies itself as the architect seat so
-        // the owner-only decision route can hard-reject it with HTTP 403.
+        // client); every request identifies itself with a seat marker so the
+        // owner-only decision route can hard-reject MCP clients with HTTP 403.
+        let header_value = HeaderValue::from_str(client_kind).map_err(|error| {
+            ClientError::Transport(format!(
+                "invalid X-Agent-Hub-Client value {client_kind:?}: {error}"
+            ))
+        })?;
         let mut default_headers = HeaderMap::new();
-        default_headers.insert(
-            HeaderName::from_static(CLIENT_KIND_HEADER),
-            HeaderValue::from_static(MCP_ARCHITECT_CLIENT),
-        );
+        default_headers.insert(HeaderName::from_static(CLIENT_KIND_HEADER), header_value);
         let http = reqwest::Client::builder()
             .no_proxy()
             .default_headers(default_headers)
