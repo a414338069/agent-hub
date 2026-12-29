@@ -10,11 +10,12 @@ use crate::model::*;
 
 fn anomaly_background(anomaly: AnomalyKind, detail: &str) -> String {
     let detail = detail.trim();
-    if detail.is_empty() {
-        format!("执行异常（{}）：执行端未上报补充详情。", anomaly.as_str())
+    let detail = if detail.is_empty() {
+        "执行端未上报补充详情。"
     } else {
-        format!("执行异常（{}）：{detail}", anomaly.as_str())
-    }
+        detail
+    };
+    format!("执行异常（{}）：{detail}", anomaly.as_str())
 }
 
 fn anomaly_options() -> Vec<String> {
@@ -29,6 +30,48 @@ fn anomaly_advice() -> String {
     "请先核对执行证据；仅在确认问题可恢复时重置对应重试计数并继续，否则取消工作包。".to_owned()
 }
 
+/// Creation-time routing metadata for a decision.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct NewDecisionMeta {
+    pub trigger_source: DecisionTriggerSource,
+    pub owner_tier: OwnerTier,
+    pub escalated_from_tier: Option<OwnerTier>,
+}
+
+/// Apply the two-tier routing matrix at decision creation time.
+///
+/// Technical/environment failures (`gate_failure`, `merge_conflict`,
+/// `execution_anomaly_error`, `execution_anomaly_timeout`) go to the architect
+/// while the work package still has intervention budget; reaching the budget
+/// sends them straight to the owner with `escalated_from_tier = ARCHITECT`.
+/// Review rejections, blocked DSH prompts, blueprint boundaries and high risk
+/// always reach the owner.
+pub(super) fn routed_meta(
+    trigger_source: DecisionTriggerSource,
+    interventions: u32,
+    max_interventions: u32,
+) -> NewDecisionMeta {
+    if trigger_source.is_architect_routable() && interventions < max_interventions {
+        NewDecisionMeta {
+            trigger_source,
+            owner_tier: OwnerTier::Architect,
+            escalated_from_tier: None,
+        }
+    } else if trigger_source.is_architect_routable() {
+        NewDecisionMeta {
+            trigger_source,
+            owner_tier: OwnerTier::Human,
+            escalated_from_tier: Some(OwnerTier::Architect),
+        }
+    } else {
+        NewDecisionMeta {
+            trigger_source,
+            owner_tier: OwnerTier::Human,
+            escalated_from_tier: None,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn open_decision_tx(
     conn: &Connection,
@@ -40,6 +83,8 @@ pub(super) fn open_decision_tx(
     architect_advice: String,
     recommended_action: Option<ResolutionActionKind>,
     actor: Actor,
+    meta: NewDecisionMeta,
+    raw_evidence: Option<String>,
     events: &mut Vec<TimelineEvent>,
 ) -> Result<Decision, HubError> {
     let open_count: i64 = conn.query_row(
@@ -54,11 +99,17 @@ pub(super) fn open_decision_tx(
     let options_json = serde_json::to_string(&options)
         .map_err(|error| HubError::Serialization(error.to_string()))?;
     let now = now_millis();
+    let escalated_at = if meta.owner_tier == OwnerTier::Human && meta.escalated_from_tier.is_some() {
+        Some(now)
+    } else {
+        None
+    };
     conn.execute(
         "INSERT INTO decisions
             (code, work_package_id, kind, background, options, architect_advice, status, created_at,
-             recommended_action)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             recommended_action, owner_tier, trigger_source, escalated_from_tier, escalated_at,
+             raw_evidence)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             code,
             work_package_id,
@@ -68,7 +119,12 @@ pub(super) fn open_decision_tx(
             architect_advice,
             DecisionStatus::Open.as_str(),
             now,
-            recommended_action.map(ResolutionActionKind::as_str)
+            recommended_action.map(ResolutionActionKind::as_str),
+            meta.owner_tier.as_str(),
+            meta.trigger_source.as_str(),
+            meta.escalated_from_tier.map(OwnerTier::as_str),
+            escalated_at,
+            raw_evidence,
         ],
     )?;
     let decision_id = conn.last_insert_rowid();
@@ -86,9 +142,27 @@ pub(super) fn open_decision_tx(
             "kind": decision.kind.as_str(),
             "status": decision.status.as_str(),
             "recommended_action": decision.recommended_action.map(ResolutionActionKind::as_str),
+            "owner_tier": decision.owner_tier.as_str(),
+            "trigger_source": decision.trigger_source.map(DecisionTriggerSource::as_str),
+            "escalated_from_tier": decision.escalated_from_tier.map(OwnerTier::as_str),
         }),
     )?);
     Ok(decision)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResolutionRole {
+    Owner,
+    Architect,
+}
+
+fn trimmed_non_empty(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
 }
 
 impl Hub {
@@ -101,54 +175,46 @@ impl Hub {
         work_package_id: Option<i64>,
         status: Option<DecisionStatus>,
     ) -> Result<Vec<Decision>, HubError> {
+        self.list_decisions_filtered(work_package_id, status, None)
+    }
+
+    /// List decisions with an optional owner-tier filter. The SQL is built
+    /// dynamically so filtered queries keep using the aligned indexes.
+    pub fn list_decisions_filtered(
+        &self,
+        work_package_id: Option<i64>,
+        status: Option<DecisionStatus>,
+        owner_tier: Option<OwnerTier>,
+    ) -> Result<Vec<Decision>, HubError> {
         let mut sql = format!("SELECT {DECISION_COLUMNS} FROM decisions");
-        let mut clauses: Vec<&str> = Vec::new();
-        if work_package_id.is_some() {
-            clauses.push("work_package_id = ?1");
+        let mut clauses: Vec<String> = Vec::new();
+        let mut values: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(package_id) = work_package_id {
+            values.push(package_id.into());
+            clauses.push(format!("work_package_id = ?{}", values.len()));
         }
-        if status.is_some() {
-            clauses.push(if work_package_id.is_some() {
-                "status = ?2"
-            } else {
-                "status = ?1"
-            });
+        if let Some(status) = status {
+            values.push(status.as_str().to_owned().into());
+            clauses.push(format!("status = ?{}", values.len()));
+        }
+        if let Some(tier) = owner_tier {
+            values.push(tier.as_str().to_owned().into());
+            clauses.push(format!("owner_tier = ?{}", values.len()));
         }
         if clauses.is_empty() {
             // `id > 0` lets the planner use the INTEGER PRIMARY KEY range
             // instead of reporting a full-table SCAN for the unfiltered list.
-            clauses.push("id > 0");
+            clauses.push("id > 0".to_owned());
         }
         sql.push_str(" WHERE ");
         sql.push_str(&clauses.join(" AND "));
         sql.push_str(" ORDER BY id");
         let mut statement = self.conn.prepare_cached(&sql)?;
-        let map_row = |row: &rusqlite::Row<'_>| map_decision_row(row);
+        let rows = statement
+            .query_map(rusqlite::params_from_iter(values), map_decision_row)?;
         let mut decisions = Vec::new();
-        match (work_package_id, status) {
-            (Some(package_id), Some(status)) => {
-                let rows = statement.query_map(params![package_id, status.as_str()], map_row)?;
-                for row in rows {
-                    decisions.push(row?);
-                }
-            }
-            (Some(package_id), None) => {
-                let rows = statement.query_map(params![package_id], map_row)?;
-                for row in rows {
-                    decisions.push(row?);
-                }
-            }
-            (None, Some(status)) => {
-                let rows = statement.query_map(params![status.as_str()], map_row)?;
-                for row in rows {
-                    decisions.push(row?);
-                }
-            }
-            (None, None) => {
-                let rows = statement.query_map([], map_row)?;
-                for row in rows {
-                    decisions.push(row?);
-                }
-            }
+        for row in rows {
+            decisions.push(row?);
         }
         Ok(decisions)
     }
@@ -175,7 +241,7 @@ impl Hub {
     }
 
     /// A seat reports a blueprint gap/boundary and blocks the package until an
-    /// owner resolution arrives.
+    /// owner resolution arrives. Blueprint boundaries always go to the owner.
     pub fn escalate_blueprint(
         &mut self,
         work_package_id: i64,
@@ -256,6 +322,12 @@ impl Hub {
             architect_advice.to_owned(),
             None,
             Actor::from(seat),
+            routed_meta(
+                DecisionTriggerSource::BlueprintBoundary,
+                package.architect_interventions,
+                self.config.max_architect_interventions,
+            ),
+            Some(background.trim().to_owned()),
             &mut events,
         )?;
         tx.commit()?;
@@ -265,12 +337,19 @@ impl Hub {
 
     /// Report an execution-end error (`error`), pending input (`blocked`) or a
     /// timeout. All three are the fourth redline and use one decision kind.
+    /// Error/timeout are technical faults the architect may handle within its
+    /// budget; a DSH prompt blocked on the owner always goes straight to human.
     pub fn report_execution_anomaly(
         &mut self,
         work_package_id: i64,
         anomaly: AnomalyKind,
         detail: &str,
     ) -> Result<Decision, HubError> {
+        let trigger = match anomaly {
+            AnomalyKind::Error => DecisionTriggerSource::ExecutionAnomalyError,
+            AnomalyKind::Blocked => DecisionTriggerSource::ExecutionAnomalyBlocked,
+            AnomalyKind::Timeout => DecisionTriggerSource::ExecutionAnomalyTimeout,
+        };
         let mut events = Vec::new();
         let tx = self
             .conn
@@ -292,7 +371,7 @@ impl Hub {
         if anomaly == AnomalyKind::Error {
             // The active lead turn has died. Release the per-seat ACTIVE slot
             // in the same transaction so reconciliation can register a new
-            // lead session after the owner resolves the anomaly.
+            // lead session after the decision is resolved.
             let _ = Hub::fail_active_lead_session_tx(&tx, work_package_id, now)?;
         }
         tx.execute(
@@ -321,16 +400,23 @@ impl Hub {
                 "detail": detail.trim(),
             }),
         )?);
+        let background = anomaly_background(anomaly, detail);
         let decision = open_decision_tx(
             &tx,
             package.initiative_id,
             work_package_id,
             DecisionKind::ExecutionAnomaly,
-            anomaly_background(anomaly, detail),
+            background,
             anomaly_options(),
             anomaly_advice(),
             Some(ResolutionActionKind::ResetRetriesAndContinue),
             Actor::System,
+            routed_meta(
+                trigger,
+                package.architect_interventions,
+                self.config.max_architect_interventions,
+            ),
+            Some(detail.trim().to_owned()).filter(|text| !text.is_empty()),
             &mut events,
         )?;
         tx.commit()?;
@@ -338,7 +424,8 @@ impl Hub {
         Ok(decision)
     }
 
-    /// Mark a package high-risk and require explicit owner release.
+    /// Mark a package high-risk and require explicit owner release. High risk
+    /// always bypasses the architect tier.
     pub fn mark_high_risk(
         &mut self,
         work_package_id: i64,
@@ -411,6 +498,12 @@ impl Hub {
                 .to_owned(),
             None,
             Actor::Architect,
+            routed_meta(
+                DecisionTriggerSource::HighRisk,
+                package.architect_interventions,
+                self.config.max_architect_interventions,
+            ),
+            Some(reason.trim().to_owned()),
             &mut events,
         )?;
         tx.commit()?;
@@ -450,7 +543,8 @@ impl Hub {
     /// Watchdog seam: escalate an IN_DEV package once its last heartbeat is
     /// older than `stall_timeout_minutes`. The caller injects `now_ms` so tests
     /// and future workers are deterministic. Paused/global-paused packages are
-    /// never timed out.
+    /// never timed out. A stall is an execution timeout and follows the
+    /// technical routing rules.
     pub fn detect_stall(
         &mut self,
         work_package_id: i64,
@@ -520,6 +614,15 @@ impl Hub {
             anomaly_advice(),
             Some(ResolutionActionKind::ResetRetriesAndContinue),
             Actor::System,
+            routed_meta(
+                DecisionTriggerSource::ExecutionAnomalyTimeout,
+                package.architect_interventions,
+                self.config.max_architect_interventions,
+            ),
+            Some(format!(
+                "elapsed_ms={elapsed}; stall_timeout_minutes={}",
+                self.config.stall_timeout_minutes
+            )),
             &mut events,
         )?;
         tx.commit()?;
@@ -527,17 +630,44 @@ impl Hub {
         Ok(Some(decision))
     }
 
-    /// Owner-only resolution entry. It is the only path that can update a
-    /// locked blueprint, approve high risk, reset retry counters or cancel a
-    /// blocked work package.
+    /// Owner-only resolution entry. It can resolve decisions of either tier,
+    /// update a locked blueprint, approve high risk, reset retry counters or
+    /// cancel a blocked work package.
     pub fn resolve_decision(
         &mut self,
         decision_id: i64,
         action: ResolutionAction,
         comment: Option<&str>,
     ) -> Result<Decision, HubError> {
+        self.resolve_decision_with_role(decision_id, action, comment, ResolutionRole::Owner)
+    }
+
+    /// Architect-seat resolution entry restricted to ARCHITECT-tier open
+    /// decisions, a strict action whitelist, a mandatory comment and the
+    /// per-package intervention budget checked/incremented atomically.
+    pub fn architect_resolve_decision(
+        &mut self,
+        decision_id: i64,
+        action: ResolutionAction,
+        comment: Option<&str>,
+    ) -> Result<Decision, HubError> {
+        self.resolve_decision_with_role(decision_id, action, comment, ResolutionRole::Architect)
+    }
+
+    fn resolve_decision_with_role(
+        &mut self,
+        decision_id: i64,
+        action: ResolutionAction,
+        comment: Option<&str>,
+        role: ResolutionRole,
+    ) -> Result<Decision, HubError> {
         let action_kind = action.kind();
         let comment = comment.map(str::trim).filter(|text| !text.is_empty());
+        if role == ResolutionRole::Architect && comment.is_none() {
+            return Err(HubError::CommentRequired {
+                action: action_kind,
+            });
+        }
         let mut events = Vec::new();
         let tx = self
             .conn
@@ -545,6 +675,45 @@ impl Hub {
         let decision = load_decision(&tx, decision_id)?;
         if decision.status != DecisionStatus::Open {
             return Err(HubError::DecisionAlreadyResolved { decision_id });
+        }
+        match role {
+            ResolutionRole::Owner => {}
+            ResolutionRole::Architect => {
+                if decision.owner_tier != OwnerTier::Architect {
+                    return Err(HubError::Forbidden(format!(
+                        "decision {} is owned by {}; only ARCHITECT-tier decisions can be resolved by the architect",
+                        decision.code,
+                        decision.owner_tier.as_str()
+                    )));
+                }
+                if matches!(
+                    decision.trigger_source,
+                    Some(DecisionTriggerSource::ReviewRejection)
+                        | Some(DecisionTriggerSource::ExecutionAnomalyBlocked)
+                ) {
+                    return Err(HubError::Forbidden(format!(
+                        "decision {} was raised from a human-only trigger; it cannot be resolved by the architect",
+                        decision.code
+                    )));
+                }
+                let allowed: &[ResolutionActionKind] = match decision.kind {
+                    DecisionKind::ReworkBreaker | DecisionKind::MergeConflict => {
+                        &[ResolutionActionKind::ResetRetriesAndContinue]
+                    }
+                    DecisionKind::ExecutionAnomaly => &[
+                        ResolutionActionKind::Directive,
+                        ResolutionActionKind::ResetRetriesAndContinue,
+                    ],
+                    DecisionKind::BlueprintBoundary | DecisionKind::HighRisk => &[],
+                };
+                if !allowed.contains(&action_kind) {
+                    return Err(HubError::Forbidden(format!(
+                        "action {} is not allowed for an architect resolving {}",
+                        action_kind.as_str(),
+                        decision.kind.as_str()
+                    )));
+                }
+            }
         }
         let package = load_work_package(&tx, decision.work_package_id)?;
         let initiative = load_initiative(&tx, package.initiative_id)?;
@@ -561,48 +730,72 @@ impl Hub {
                 package.id
             ))
         })?;
-        let allowed: &[ResolutionActionKind] = match decision.kind {
-            DecisionKind::ReworkBreaker
-            | DecisionKind::MergeConflict
-            | DecisionKind::ExecutionAnomaly => &[
-                ResolutionActionKind::AcceptAdvice,
-                ResolutionActionKind::Directive,
-                ResolutionActionKind::ResetRetriesAndContinue,
-                ResolutionActionKind::CancelWorkPackage,
-            ],
-            DecisionKind::BlueprintBoundary => &[
-                ResolutionActionKind::AcceptAdvice,
-                ResolutionActionKind::Directive,
-                ResolutionActionKind::UpdateBlueprint,
-                ResolutionActionKind::CancelWorkPackage,
-            ],
-            DecisionKind::HighRisk => &[
-                ResolutionActionKind::ApproveHighRisk,
-                ResolutionActionKind::CancelWorkPackage,
-            ],
-        };
-        if !allowed.contains(&action_kind) {
-            return Err(HubError::ResolutionNotAllowed {
-                kind: decision.kind,
-                action: action_kind,
-            });
-        }
-        if action_kind == ResolutionActionKind::Directive && comment.is_none() {
-            return Err(HubError::CommentRequired {
-                action: action_kind,
-            });
+        if role == ResolutionRole::Owner {
+            let allowed: &[ResolutionActionKind] = match decision.kind {
+                DecisionKind::ReworkBreaker
+                | DecisionKind::MergeConflict
+                | DecisionKind::ExecutionAnomaly => &[
+                    ResolutionActionKind::AcceptAdvice,
+                    ResolutionActionKind::Directive,
+                    ResolutionActionKind::ResetRetriesAndContinue,
+                    ResolutionActionKind::CancelWorkPackage,
+                ],
+                DecisionKind::BlueprintBoundary => &[
+                    ResolutionActionKind::AcceptAdvice,
+                    ResolutionActionKind::Directive,
+                    ResolutionActionKind::UpdateBlueprint,
+                    ResolutionActionKind::CancelWorkPackage,
+                ],
+                DecisionKind::HighRisk => &[
+                    ResolutionActionKind::ApproveHighRisk,
+                    ResolutionActionKind::CancelWorkPackage,
+                ],
+            };
+            if !allowed.contains(&action_kind) {
+                return Err(HubError::ResolutionNotAllowed {
+                    kind: decision.kind,
+                    action: action_kind,
+                });
+            }
+            if action_kind == ResolutionActionKind::Directive && comment.is_none() {
+                return Err(HubError::CommentRequired {
+                    action: action_kind,
+                });
+            }
         }
 
         let now = now_millis();
         let mut blueprint_version: Option<u32> = None;
         let mut reset_counters: Vec<&'static str> = Vec::new();
+        let mut architect_interventions_reset = false;
+        if role == ResolutionRole::Architect {
+            // The budget check and increment happen inside this IMMEDIATE
+            // transaction, so two concurrent architect resolves can never
+            // exceed `max_architect_interventions`.
+            if package.architect_interventions >= self.config.max_architect_interventions {
+                return Err(HubError::Forbidden(format!(
+                    "architect intervention limit reached for work package {}: {}/{}",
+                    package.code,
+                    package.architect_interventions,
+                    self.config.max_architect_interventions
+                )));
+            }
+            tx.execute(
+                "UPDATE work_packages
+                    SET architect_interventions = architect_interventions + 1, updated_at = ?1
+                  WHERE id = ?2",
+                params![now, package.id],
+            )?;
+        }
         let (new_status, refresh_heartbeat) = match action {
             ResolutionAction::AcceptAdvice | ResolutionAction::Directive => {
                 // A breaker raised by the mechanical gate was blocked from
-                // GATE_CHECKING. Returning there would leave the package with no
-                // legal transition (submit/heartbeat both require IN_DEV), so
-                // an accepted advice or directive must resume development.
-                let target = if blocked_from == WorkPackageStatus::GateChecking {
+                // GATE_CHECKING and a merge conflict from MERGING. Returning
+                // there would leave the package with no legal transition, so
+                // an accepted advice or directive resumes development.
+                let target = if blocked_from == WorkPackageStatus::GateChecking
+                    || decision.kind == DecisionKind::MergeConflict
+                {
                     WorkPackageStatus::InDev
                 } else {
                     blocked_from
@@ -612,16 +805,15 @@ impl Hub {
             ResolutionAction::ResetRetriesAndContinue => {
                 // Reset only the retry budget that triggered this redline.
                 // Unrelated history counters stay intact so repeated reviews or
-                // gate runs keep their audit value.
-                let reset_gate = blocked_from == WorkPackageStatus::GateChecking;
+                // gate runs keep their audit value. Execution anomalies are a
+                // pure availability failure: they refresh the heartbeat and
+                // leave every counter (including review_round) untouched.
+                let reset_gate = decision.kind == DecisionKind::ReworkBreaker
+                    && blocked_from == WorkPackageStatus::GateChecking;
+                let reset_review = decision.kind == DecisionKind::ReworkBreaker
+                    && blocked_from == WorkPackageStatus::InReview;
                 let reset_conflict = decision.kind == DecisionKind::MergeConflict
                     || blocked_from == WorkPackageStatus::Merging;
-                let reset_review = !reset_gate
-                    && !reset_conflict
-                    && matches!(
-                        blocked_from,
-                        WorkPackageStatus::InReview | WorkPackageStatus::InDev
-                    );
                 if reset_gate {
                     tx.execute(
                         "UPDATE work_packages SET gate_failures = 0 WHERE id = ?1",
@@ -643,6 +835,9 @@ impl Hub {
                     )?;
                     reset_counters.push("conflict_retries");
                 }
+                if role == ResolutionRole::Owner {
+                    architect_interventions_reset = true;
+                }
                 (WorkPackageStatus::InDev, true)
             }
             ResolutionAction::UpdateBlueprint { blueprint_markdown } => {
@@ -658,6 +853,7 @@ impl Hub {
                     params![blueprint_markdown, i64::from(version), now, initiative.id],
                 )?;
                 blueprint_version = Some(version);
+                architect_interventions_reset = true;
                 (blocked_from, blocked_from == WorkPackageStatus::InDev)
             }
             ResolutionAction::ApproveHighRisk => {
@@ -669,6 +865,15 @@ impl Hub {
             }
             ResolutionAction::CancelWorkPackage => (WorkPackageStatus::Cancelled, false),
         };
+        if architect_interventions_reset {
+            tx.execute(
+                "UPDATE work_packages SET architect_interventions = 0 WHERE id = ?1",
+                params![package.id],
+            )?;
+            if action_kind == ResolutionActionKind::ResetRetriesAndContinue {
+                reset_counters.push("architect_interventions");
+            }
+        }
 
         if let Some(version) = blueprint_version {
             events.push(record_event(
@@ -705,12 +910,22 @@ impl Hub {
                 )?;
             }
         }
+        let resolved_by = match role {
+            ResolutionRole::Owner => Actor::Owner,
+            ResolutionRole::Architect => Actor::Architect,
+        };
         tx.execute(
             "UPDATE decisions
              SET status = 'RESOLVED', resolution_action = ?1,
-                 resolution_comment = ?2, resolved_at = ?3
-             WHERE id = ?4",
-            params![action_kind.as_str(), comment, now, decision.id],
+                 resolution_comment = ?2, resolved_at = ?3, resolved_by = ?4
+             WHERE id = ?5",
+            params![
+                action_kind.as_str(),
+                comment,
+                now,
+                resolved_by.as_str(),
+                decision.id
+            ],
         )?;
         let mut resolved_payload = json!({
             "decision_id": decision.id,
@@ -718,6 +933,8 @@ impl Hub {
             "action": action_kind.as_str(),
             "comment": comment,
             "status": new_status.as_str(),
+            "owner_tier": decision.owner_tier.as_str(),
+            "resolved_by": resolved_by.as_str(),
         });
         if action_kind == ResolutionActionKind::ResetRetriesAndContinue {
             resolved_payload["reset_counters"] = json!(reset_counters);
@@ -727,7 +944,7 @@ impl Hub {
             initiative.id,
             Some(package.id),
             TimelineEventType::DecisionResolved,
-            Actor::Owner,
+            resolved_by,
             None,
             resolved_payload,
         )?);
@@ -735,5 +952,123 @@ impl Hub {
         tx.commit()?;
         self.dispatch(&events);
         Ok(resolved)
+    }
+
+    /// In-place escalation of an open ARCHITECT-tier decision to the owner.
+    /// The package stays blocked, the decision keeps its id and options are
+    /// updated when supplied; a `decision_escalated_to_human` event is emitted.
+    pub fn escalate_decision_to_human(
+        &mut self,
+        decision_id: i64,
+        input: HumanEscalationInput,
+    ) -> Result<Decision, HubError> {
+        let mut events = Vec::new();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let decision = load_decision(&tx, decision_id)?;
+        if decision.status != DecisionStatus::Open {
+            return Err(HubError::DecisionAlreadyResolved { decision_id });
+        }
+        if decision.owner_tier != OwnerTier::Architect {
+            return Err(HubError::Forbidden(format!(
+                "decision {} is owned by {}; only ARCHITECT-tier decisions can be escalated by the architect",
+                decision.code,
+                decision.owner_tier.as_str()
+            )));
+        }
+        let package = load_work_package(&tx, decision.work_package_id)?;
+
+        let options = match input.options {
+            Some(options) if !options.is_empty() => {
+                if options.iter().any(|option| option.trim().is_empty()) {
+                    return Err(HubError::Validation(
+                        "options must contain at least one non-empty option".into(),
+                    ));
+                }
+                options
+                    .into_iter()
+                    .map(|option| option.trim().to_owned())
+                    .collect()
+            }
+            _ => decision.options.clone(),
+        };
+        let architect_advice = input
+            .architect_advice
+            .as_deref()
+            .and_then(trimmed_non_empty)
+            .unwrap_or_else(|| decision.architect_advice.clone());
+        let summary = input
+            .summary
+            .as_deref()
+            .and_then(trimmed_non_empty)
+            .or_else(|| input.comment.as_deref().and_then(trimmed_non_empty))
+            .unwrap_or_else(|| decision.background.clone());
+        let impact = input
+            .impact
+            .as_deref()
+            .and_then(trimmed_non_empty)
+            .unwrap_or_else(|| {
+                format!(
+                    "工作包 {} 保持阻塞，等待主人裁决后才能继续推进。",
+                    package.code
+                )
+            });
+        let why_human = input
+            .why_human
+            .as_deref()
+            .and_then(trimmed_non_empty)
+            .or_else(|| trimmed_non_empty(&architect_advice))
+            .unwrap_or_else(|| "需要主人拍板后才能继续。".to_owned());
+        let mut brief = json!({
+            "summary": summary,
+            "impact": impact,
+            "why_human": why_human,
+        });
+        if let Some(effects) = input.option_effects.filter(|value| !value.is_null()) {
+            brief["option_effects"] = effects;
+        }
+        let brief_json = serde_json::to_string(&brief)
+            .map_err(|error| HubError::Serialization(error.to_string()))?;
+        let options_json = serde_json::to_string(&options)
+            .map_err(|error| HubError::Serialization(error.to_string()))?;
+        let now = now_millis();
+        tx.execute(
+            "UPDATE decisions
+                SET owner_tier = 'HUMAN',
+                    escalated_from_tier = 'ARCHITECT',
+                    escalated_at = ?1,
+                    human_brief = ?2,
+                    options = ?3,
+                    architect_advice = ?4
+              WHERE id = ?5",
+            params![now, brief_json, options_json, architect_advice, decision.id],
+        )?;
+        let escalated = load_decision(&tx, decision.id)?;
+        events.push(record_event(
+            &tx,
+            package.initiative_id,
+            Some(package.id),
+            TimelineEventType::DecisionEscalatedToHuman,
+            Actor::Architect,
+            None,
+            json!({
+                "decision_id": escalated.id,
+                "code": escalated.code,
+                "kind": escalated.kind.as_str(),
+                "status": escalated.status.as_str(),
+                "work_package_id": package.id,
+                "work_package_code": package.code,
+                "owner_tier": escalated.owner_tier.as_str(),
+                "escalated_from_tier": escalated.escalated_from_tier.map(OwnerTier::as_str),
+                "escalated_at": escalated.escalated_at,
+                "human_brief": brief,
+                "options": escalated.options,
+                "architect_advice": escalated.architect_advice,
+            }),
+        )?);
+        tx.commit()?;
+        self.dispatch(&events);
+        Ok(escalated)
     }
 }

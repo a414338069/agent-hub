@@ -20,12 +20,16 @@ use super::config::DesktopConfig;
 /// Bursts of state-affecting events share one snapshot refresh in this window.
 const SNAPSHOT_COALESCE_DELAY: Duration = Duration::from_millis(250);
 
-/// `RuntimeSnapshot` only carries these two values, so every other timeline
-/// event would just cause a redundant `/api/status` query.
+/// `RuntimeSnapshot` only carries pause state plus the two decision tiers, so
+/// every other timeline event would just cause a redundant `/api/status` query.
 fn is_critical_snapshot_event(event_type: &str) -> bool {
     matches!(
         event_type,
-        "decision_created" | "decision_resolved" | "initiative_paused" | "initiative_resumed"
+        "decision_created"
+            | "decision_resolved"
+            | "decision_escalated_to_human"
+            | "initiative_paused"
+            | "initiative_resumed"
     )
 }
 
@@ -63,7 +67,10 @@ impl ServiceMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RuntimeSnapshot {
     pub globally_paused: bool,
-    pub open_decisions: u32,
+    /// OPEN decisions that need the owner's verdict (`owner_tier == HUMAN`).
+    pub open_human_decisions: u32,
+    /// OPEN technical decisions the architect is handling on its own.
+    pub open_architect_decisions: u32,
 }
 
 pub type SnapshotCallback = Arc<dyn Fn(RuntimeSnapshot) + Send + Sync + 'static>;
@@ -290,7 +297,8 @@ async fn snapshot_from_state(state: &AppState) -> Result<RuntimeSnapshot, String
             let status = hub.status_summary()?;
             Ok(RuntimeSnapshot {
                 globally_paused: status.globally_paused,
-                open_decisions: status.decisions.open,
+                open_human_decisions: status.decisions.open_human,
+                open_architect_decisions: status.decisions.open_architect,
             })
         })
         .await
@@ -495,21 +503,43 @@ async fn fetch_snapshot(
         .json()
         .await
         .map_err(|error| format!("GET /api/status did not return JSON: {error}"))?;
-    let open_decisions = value
-        .pointer("/decisions/open")
-        .and_then(Value::as_u64)
-        .unwrap_or(0)
-        .min(u64::from(u32::MAX)) as u32;
     Ok((
-        RuntimeSnapshot {
-            globally_paused: value
-                .get("globally_paused")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            open_decisions,
-        },
+        parse_status_snapshot(&value),
         value.get("latest_event_id").and_then(Value::as_i64),
     ))
+}
+
+fn count_u32(value: &Value) -> Option<u32> {
+    value
+        .as_u64()
+        .map(|count| count.min(u64::from(u32::MAX)) as u32)
+}
+
+/// Parse `/api/status` into the desktop snapshot. Older servers only expose
+/// `decisions.open`; fall back to treating those as owner-facing decisions so
+/// the tray red dot keeps alerting instead of silently disappearing.
+fn parse_status_snapshot(value: &Value) -> RuntimeSnapshot {
+    let decisions = value.get("decisions");
+    let open = decisions.and_then(|item| item.get("open")).and_then(count_u32);
+    let open_human = decisions
+        .and_then(|item| item.get("open_human"))
+        .and_then(count_u32);
+    let open_architect = decisions
+        .and_then(|item| item.get("open_architect"))
+        .and_then(count_u32);
+    let (open_human_decisions, open_architect_decisions) = match (open_human, open_architect) {
+        (Some(human), Some(architect)) => (human, architect),
+        (Some(human), None) => (human, 0),
+        (None, architect) => (open.unwrap_or(0), architect.unwrap_or(0)),
+    };
+    RuntimeSnapshot {
+        globally_paused: value
+            .get("globally_paused")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        open_human_decisions,
+        open_architect_decisions,
+    }
 }
 
 pub async fn fetch_status_code(client: &Client, base_url: &str) -> Result<u16, String> {
@@ -541,7 +571,8 @@ mod tests {
 
     use super::{
         RuntimeError, RuntimeSnapshot, ServiceMode, SnapshotCallback, fetch_status_code,
-        http_client, is_critical_snapshot_event, is_critical_sse_event, monitor_attached, start,
+        http_client, is_critical_snapshot_event, is_critical_sse_event, monitor_attached,
+        parse_status_snapshot, start,
     };
     use crate::desktop::config::DesktopConfig;
 
@@ -594,6 +625,7 @@ mod tests {
         for event_type in [
             "decision_created",
             "decision_resolved",
+            "decision_escalated_to_human",
             "initiative_paused",
             "initiative_resumed",
         ] {
@@ -617,6 +649,40 @@ mod tests {
         }
         assert!(!is_critical_sse_event("not json"));
         assert!(!is_critical_sse_event(r#"{"event_type":"unknown"}"#));
+    }
+
+    #[test]
+    fn status_snapshot_splits_decision_tiers_and_falls_back_for_legacy_servers() {
+        let split = parse_status_snapshot(&json!({
+            "globally_paused": true,
+            "decisions": { "open": 5, "resolved": 2, "open_human": 2, "open_architect": 3 },
+        }));
+        assert_eq!(
+            split,
+            RuntimeSnapshot {
+                globally_paused: true,
+                open_human_decisions: 2,
+                open_architect_decisions: 3,
+            }
+        );
+
+        // Old servers only report decisions.open: never drop those from the
+        // owner-facing count, otherwise the tray alert would silently vanish.
+        let legacy = parse_status_snapshot(&json!({
+            "globally_paused": false,
+            "decisions": { "open": 4, "resolved": 1 },
+        }));
+        assert_eq!(
+            legacy,
+            RuntimeSnapshot {
+                globally_paused: false,
+                open_human_decisions: 4,
+                open_architect_decisions: 0,
+            }
+        );
+
+        let empty = parse_status_snapshot(&json!({}));
+        assert_eq!(empty, RuntimeSnapshot::default());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -723,7 +789,7 @@ mod tests {
                 .last()
                 .copied()
                 .unwrap()
-                .open_decisions,
+                .open_human_decisions,
             1
         );
 
@@ -745,7 +811,7 @@ mod tests {
                 .last()
                 .copied()
                 .unwrap()
-                .open_decisions,
+                .open_human_decisions,
             2
         );
 
@@ -804,7 +870,8 @@ mod tests {
             embedded.initial_snapshot,
             RuntimeSnapshot {
                 globally_paused: false,
-                open_decisions: 0,
+                open_human_decisions: 0,
+                open_architect_decisions: 0,
             }
         );
         assert_eq!(

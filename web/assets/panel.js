@@ -27,12 +27,13 @@
     'handoff_saved',
     'decision_created',
     'decision_resolved',
+    'decision_escalated_to_human',
     'session_registered',
     'session_rotated',
     'work_package_paused',
     'work_package_resumed',
   ]);
-  const DECISION_EVENT_TYPES = new Set(['decision_created', 'decision_resolved']);
+  const DECISION_EVENT_TYPES = new Set(['decision_created', 'decision_resolved', 'decision_escalated_to_human']);
   const RUNNING_ORDER = [
     'IN_DEV',
     'GATE_CHECKING',
@@ -106,6 +107,7 @@
     inbox: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 13h4l1.5 3h5L16 13h4"/><path d="M6 5h12l2 8v6H4v-6l2-8Z"/></svg>',
     sun: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M4.6 4.6 6 6M18 18l1.4 1.4M2.5 12h2M19.5 12h2M4.6 19.4 6 18M18 6l1.4-1.4"/></svg>',
     moon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 14.2A8.5 8.5 0 0 1 9.8 3.5a8.5 8.5 0 1 0 10.7 10.7Z"/></svg>',
+    chevronDown: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>',
   };
 
   /* ------------------------------------------------------------------ */
@@ -124,6 +126,8 @@
     initialError: null,
     syncError: null,
     activeTab: 'overview',
+    architectExpanded: false,
+    ownerTakeover: new Set(),
     expandedDecisions: new Set(),
     draftComments: new Map(),
     busyDecisions: new Set(),
@@ -291,9 +295,47 @@
 
   function openDecisionCount() {
     const summary = isObj(state.status) ? state.status : null;
-    const count = summary && isObj(summary.decisions) ? toCount(summary.decisions.open) : null;
-    if (count !== null) return count;
-    return state.loadedOnce ? state.decisions.length : 0;
+    const decisions = summary && isObj(summary.decisions) ? summary.decisions : null;
+    const human = decisions ? toCount(decisions.open_human) : null;
+    if (human !== null) return human;
+    const open = decisions ? toCount(decisions.open) : null;
+    if (open !== null) return open;
+    return state.loadedOnce ? splitDecisions().human.length : 0;
+  }
+
+  function architectDecisionCount() {
+    const summary = isObj(state.status) ? state.status : null;
+    const decisions = summary && isObj(summary.decisions) ? summary.decisions : null;
+    const architect = decisions ? toCount(decisions.open_architect) : null;
+    if (architect !== null) return architect;
+    return state.loadedOnce ? splitDecisions().architect.length : 0;
+  }
+
+  function decisionTier(decision) {
+    return decision && String(decision.owner_tier || '').trim().toUpperCase() === 'ARCHITECT' ? 'ARCHITECT' : 'HUMAN';
+  }
+
+  function splitDecisions() {
+    const human = [];
+    const architect = [];
+    for (const decision of state.decisions) {
+      if (decisionTier(decision) === 'ARCHITECT') architect.push(decision);
+      else human.push(decision);
+    }
+    return { human, architect };
+  }
+
+  function decisionBrief(decision) {
+    const brief = decision && decision.human_brief;
+    if (!brief || !isObj(brief)) return null;
+    return brief;
+  }
+
+  function adviceLabelFor(decision) {
+    if (decisionTier(decision) === 'ARCHITECT') return '系统提示';
+    const brief = decisionBrief(decision);
+    if (brief || decision.kind === 'BLUEPRINT_BOUNDARY') return '审阅席建议';
+    return '系统提示';
   }
 
   /* ------------------------------------------------------------------ */
@@ -609,6 +651,10 @@
     for (const key of Array.from(state.expandedDecisions)) {
       if (!openKeys.has(key)) state.expandedDecisions.delete(key);
     }
+    for (const key of Array.from(state.ownerTakeover)) {
+      const decision = state.decisions.find((item) => decisionKey(item.id) === key);
+      if (!decision || decisionTier(decision) !== 'ARCHITECT') state.ownerTakeover.delete(key);
+    }
   }
 
   async function fetchPkgSessions(id) {
@@ -913,37 +959,61 @@
     if (text) text.textContent = label;
   }
 
-  function bridgeBadgeKind(summary) {
+  function bridgeClientKind(summary, client) {
     if (!summary || typeof summary !== 'object') return 'unknown';
     const byClient = summary.sse_subscribers_by_client;
     if (!byClient || typeof byClient !== 'object'
-      || !Object.prototype.hasOwnProperty.call(byClient, 'dsh_bridge')) {
+      || !Object.prototype.hasOwnProperty.call(byClient, client)) {
       return 'unknown';
     }
-    const raw = byClient.dsh_bridge;
+    const raw = byClient[client];
     if (raw === null || raw === undefined || raw === '') return 'unknown';
     const count = Number(raw);
     if (!Number.isFinite(count)) return 'unknown';
     return count > 0 ? 'online' : 'offline';
   }
 
+  function bridgeBadgeKind(summary) {
+    const dsh = bridgeClientKind(summary, 'dsh_bridge');
+    const pi = bridgeClientKind(summary, 'pi_bridge');
+    if (dsh === 'online' || pi === 'online') return 'online';
+    if (dsh === 'offline' || pi === 'offline') return 'offline';
+    return 'unknown';
+  }
+
+  function bridgeBadgeDetail(summary) {
+    const dsh = bridgeClientKind(summary, 'dsh_bridge');
+    const pi = bridgeClientKind(summary, 'pi_bridge');
+    const label = (kind) => (kind === 'online' ? '在线' : kind === 'offline' ? '离线' : '未知');
+    return { dsh, pi, text: `DSH ${label(dsh)} · Pi ${label(pi)}` };
+  }
+
   function renderBridgeBadge() {
     const badge = $('#bridge-badge');
     if (!badge) return;
     const kind = bridgeBadgeKind(state.status);
+    const detail = bridgeBadgeDetail(state.status);
     const label = $('#bridge-badge-label');
-    const text = kind === 'online' ? 'DSH 桥接在线' : kind === 'offline' ? 'DSH 桥接离线' : 'DSH 桥接未知';
     badge.className = `bridge-badge bridge-badge--${kind}`;
-    if (label) label.textContent = text;
+    badge.dataset.dshBridge = detail.dsh;
+    badge.dataset.piBridge = detail.pi;
+    if (label) label.textContent = detail.text;
     const note = $('#bridge-strip-note');
-    if (kind === 'unknown') {
-      badge.title = '桥接状态未知：当前服务端未返回按客户端统计（sse_subscribers_by_client）';
-      if (note) note.textContent = '等待按端统计';
-      return;
+    const byClient = state.status && state.status.sse_subscribers_by_client && typeof state.status.sse_subscribers_by_client === 'object'
+      ? state.status.sse_subscribers_by_client
+      : null;
+    const counts = [];
+    if (byClient && detail.dsh !== 'unknown') counts.push(`DSH 连接 ${formatNumber(Number(byClient.dsh_bridge))} 个`);
+    if (byClient && detail.pi !== 'unknown') counts.push(`Pi 连接 ${formatNumber(Number(byClient.pi_bridge))} 个`);
+    const statusText = `DSH 桥接${detail.dsh === 'online' ? '在线' : detail.dsh === 'offline' ? '离线' : '未知'} · Pi 桥接${detail.pi === 'online' ? '在线' : detail.pi === 'offline' ? '离线' : '未知'}`;
+    badge.title = kind === 'unknown'
+      ? `${statusText}：当前服务端未返回按客户端统计（sse_subscribers_by_client）`
+      : `${statusText}${counts.length ? ` · ${counts.join('，')}` : ''}`;
+    if (note) {
+      note.textContent = kind === 'unknown'
+        ? '等待按端统计'
+        : `DSH ${byClient && detail.dsh !== 'unknown' ? formatNumber(Number(byClient.dsh_bridge)) : '—'} · Pi ${byClient && detail.pi !== 'unknown' ? formatNumber(Number(byClient.pi_bridge)) : '—'}`;
     }
-    const count = Number(state.status.sse_subscribers_by_client.dsh_bridge);
-    badge.title = `DSH 桥接${kind === 'online' ? '在线' : '离线'} · 桥接事件流连接 ${formatNumber(count)} 个`;
-    if (note) note.textContent = `桥接连接 ${formatNumber(count)}`;
   }
 
   function renderGlobalControl() {
@@ -1015,9 +1085,15 @@
 
     const decisionsEl = $('#stat-decisions');
     if (decisionsEl) {
-      let open = summary && isObj(summary.decisions) ? toCount(summary.decisions.open) : null;
-      if (open === null && state.loadedOnce) open = state.decisions.length;
-      decisionsEl.textContent = open === null ? '—' : formatNumber(open);
+      const humanCount = openDecisionCount();
+      decisionsEl.textContent = state.loadedOnce || summary ? formatNumber(humanCount) : '—';
+    }
+    const decisionsNote = $('#stat-decisions-note');
+    if (decisionsNote) {
+      const humanCount = openDecisionCount();
+      const architectCount = architectDecisionCount();
+      decisionsNote.textContent = `待主人拍板 ${formatNumber(humanCount)} · 审阅席处置中 ${formatNumber(architectCount)}`;
+      decisionsNote.title = '待主人拍板 = owner_tier HUMAN 的 OPEN 裁决单；审阅席处置中 = owner_tier ARCHITECT 的 OPEN 裁决单，由审阅席先按权限处理';
     }
 
     const attention = attentionSnapshot();
@@ -1030,16 +1106,19 @@
       const nearText = attention.known
         ? `Token ≥75% 临近轮转 ${formatNumber(attention.near)}`
         : '切到「运行中」看 Token 水位';
-      attentionNote.textContent = `待裁决 ${formatNumber(openDecisions)} · ${nearText}`;
-      attentionNote.title = '需要关注 = 待裁决 OPEN 数量 + Token 用量 ≥75% 的临近轮转工作包';
+      attentionNote.textContent = `待主人拍板 ${formatNumber(openDecisions)} · 审阅席处置中 ${formatNumber(attention.architect)} · ${nearText}`;
+      attentionNote.title = '需要关注 = 待主人拍板 OPEN 数量 + Token 用量 ≥75% 的临近轮转工作包；审阅席处置中的技术事项不要求主人介入';
     }
     renderSseTooltip();
   }
 
   function attentionSnapshot() {
     const summary = isObj(state.status) ? state.status : null;
-    let openDecisions = summary && isObj(summary.decisions) ? toCount(summary.decisions.open) : null;
-    if (openDecisions === null && state.loadedOnce) openDecisions = state.decisions.length;
+    const decisions = summary && isObj(summary.decisions) ? summary.decisions : null;
+    let openDecisions = decisions ? toCount(decisions.open_human) : null;
+    if (openDecisions === null && decisions) openDecisions = toCount(decisions.open);
+    if (openDecisions === null && state.loadedOnce) openDecisions = splitDecisions().human.length;
+    const architect = decisions ? (toCount(decisions.open_architect) || 0) : (state.loadedOnce ? splitDecisions().architect.length : 0);
     let near = 0;
     for (const entry of state.sessions instanceof Map ? state.sessions.values() : []) {
       if (!entry) continue;
@@ -1048,7 +1127,7 @@
       const level = tokenLevel(used);
       if (level === 'warn' || level === 'critical' || level === 'rotate' || entry.shouldRotate === true) near += 1;
     }
-    return { openDecisions, near, known: state.sessionsLoaded === true };
+    return { openDecisions, architect, near, known: state.sessionsLoaded === true };
   }
 
   function renderSseTooltip() {
@@ -1065,6 +1144,8 @@
   function renderTabCounts() {
     const countEl = $('#tab-decisions-count');
     if (countEl) countEl.textContent = formatNumber(openDecisionCount());
+    const button = $('#tab-btn-decisions');
+    if (button) button.title = `待主人拍板 ${formatNumber(openDecisionCount())} · 审阅席处置中 ${formatNumber(architectDecisionCount())}`;
   }
 
   function applyTabs() {
@@ -1206,6 +1287,61 @@
     return hasText(pkg.title) ? `${code} · ${pkg.title}` : code;
   }
 
+  function normalizeOptionEffects(value) {
+    const effects = [];
+    if (!value) return effects;
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (typeof item === 'string' && item.trim()) {
+          effects.push({ option: '', effect: item.trim() });
+        } else if (isObj(item)) {
+          const option = hasText(item.option) ? item.option : (hasText(item.label) ? item.label : (hasText(item.name) ? item.name : ''));
+          const effect = hasText(item.effect)
+            ? item.effect
+            : (hasText(item.consequence) ? item.consequence : (hasText(item.description) ? item.description : (hasText(item.detail) ? item.detail : '')));
+          if (option || effect) effects.push({ option: option.trim(), effect: effect.trim() });
+        }
+      }
+      return effects;
+    }
+    if (isObj(value)) {
+      for (const [option, effect] of Object.entries(value)) {
+        if (hasText(effect)) effects.push({ option: String(option), effect });
+        else if (effect !== null && effect !== undefined) {
+          effects.push({ option: String(option), effect: isObj(effect) ? JSON.stringify(effect) : String(effect) });
+        }
+      }
+    }
+    return effects;
+  }
+
+  function renderPanelOptions(decision, brief) {
+    const options = Array.isArray(decision.options)
+      ? decision.options.filter((item) => typeof item === 'string' && item.trim() !== '')
+      : [];
+    const effects = normalizeOptionEffects(brief && brief.option_effects);
+    const label = effects.length ? '选项后果说明' : '备选方案';
+    if (!options.length && !effects.length) {
+      return `<div class="dec-extra-body"><span class="field-label">${esc(label)}</span><p>未提供备选方案与后果说明。</p></div>`;
+    }
+    const used = new Set();
+    const rows = [];
+    for (const option of options) {
+      const matched = effects.find((item) => item.option === option || item.option === option.trim());
+      if (matched) used.add(matched);
+      const effect = matched && hasText(matched.effect) ? `<span class="dec-option-effect">后果：${esc(matched.effect)}</span>` : '';
+      rows.push(`<li><span class="dec-option-label">${esc(option)}</span>${effect}</li>`);
+    }
+    for (const item of effects) {
+      if (used.has(item)) continue;
+      if (!item.option && !item.effect) continue;
+      const option = item.option ? `<span class="dec-option-label">${esc(item.option)}</span>` : '';
+      const effect = item.effect ? `<span class="dec-option-effect">${item.option ? `后果：${esc(item.effect)}` : esc(item.effect)}</span>` : '';
+      rows.push(`<li>${option}${effect}</li>`);
+    }
+    return `<div class="dec-extra-body"><span class="field-label">${esc(label)}</span><ol class="dec-options">${rows.join('')}</ol></div>`;
+  }
+
   function renderDecisionCard(decision) {
     const key = decisionKey(decision.id);
     const rawId = decision.id ?? '';
@@ -1213,6 +1349,9 @@
     const kindRaw = String(decision.kind ?? '');
     const knownKind = Object.prototype.hasOwnProperty.call(DECISION_KIND_LABELS, kindRaw);
     const kindLabel = DECISION_KIND_LABELS[kindRaw] || '未知红线';
+    const tier = decisionTier(decision);
+    const brief = decisionBrief(decision);
+    const takeover = tier === 'ARCHITECT' && state.ownerTakeover.has(key);
 
     const pkgId = requireId(decision.work_package_id);
     const pkg = pkgId !== null ? state.packageMap.get(pkgId) : null;
@@ -1233,13 +1372,26 @@
     const collapsible = hasText(backgroundRaw) && (backgroundRaw.length > 80 || backgroundRaw.includes('\n'));
     const safeBgId = `dec-bg-${String(rawId).replace(/[^a-zA-Z0-9_-]/g, '_') || 'x'}`;
 
-    const advice = hasText(decision.architect_advice) ? decision.architect_advice : '审阅席尚未给出建议。';
-    const options = Array.isArray(decision.options)
-      ? decision.options.filter((item) => typeof item === 'string' && item.trim() !== '')
-      : [];
-    const optionsHtml = options.length
-      ? `<ol class="dec-options">${options.map((item) => `<li>${esc(item)}</li>`).join('')}</ol>`
-      : '<p>未提供备选方案。</p>';
+    const adviceLabel = adviceLabelFor(decision);
+    const advice = hasText(decision.architect_advice)
+      ? decision.architect_advice
+      : (adviceLabel === '审阅席建议' ? '审阅席尚未给出建议。' : '系统尚未给出提示。');
+
+    const briefHtml = brief
+      ? `<div class="dec-brief">
+          <p><strong>发生了什么：</strong>${esc(hasText(brief.summary) ? brief.summary : backgroundText)}</p>
+          <p><strong>影响范围：</strong>${esc(hasText(brief.impact) ? brief.impact : '未说明影响范围。')}</p>
+          <p><strong>为什么需要你拍板：</strong>${esc(hasText(brief.why_human) ? brief.why_human : '需要主人确认后才能继续。')}</p>
+        </div>`
+      : `<div class="dec-bg-block">
+          <span class="field-label">阻塞背景</span>
+          <p class="dec-bg${expanded ? ' is-expanded' : ''}" id="${safeBgId}" title="${esc(backgroundRaw)}">${esc(backgroundText)}</p>
+          ${collapsible ? `<button type="button" class="link-btn" data-action="toggle-bg" data-decision-id="${idAttr}" aria-expanded="${expanded ? 'true' : 'false'}" aria-controls="${safeBgId}">${expanded ? '收起' : '展开全文'}</button>` : ''}
+        </div>`;
+
+    const rawEvidence = hasText(decision.raw_evidence)
+      ? `<details class="dec-extra dec-raw"><summary>原始证据 raw_evidence</summary><pre class="dec-pre">${esc(decision.raw_evidence)}</pre></details>`
+      : '';
 
     const actions = Array.isArray(DECISION_ACTIONS[kindRaw]) ? DECISION_ACTIONS[kindRaw] : [];
     const busy = state.busyDecisions.has(key);
@@ -1257,8 +1409,26 @@
 
     const draft = state.draftComments.has(key) ? state.draftComments.get(key) : '';
 
-    return `<article class="decision-card${knownKind ? ` kind-${kindRaw.toLowerCase()}` : ''}" data-decision-id="${idAttr}">
+    const tierBadge = tier === 'HUMAN'
+      ? '<span class="tier-badge tier-badge--human" title="owner_tier=HUMAN：需要主人拍板">待主人拍板 <span class="kind-code">HUMAN</span></span>'
+      : '<span class="tier-badge tier-badge--architect" title="owner_tier=ARCHITECT：审阅席先在权限内处置">审阅席处置中 <span class="kind-code">ARCHITECT</span></span>';
+
+    let footerHtml = '';
+    if (tier === 'ARCHITECT' && !takeover) {
+      footerHtml = `<p class="dec-note">该事项由审阅席优先处置（ARCHITECT），通常无需主人介入；如审阅席未及时处理，可由主人直接接管裁决。</p>
+        <div class="dec-actions"><button type="button" class="btn btn--sm btn--warn-ghost" data-action="takeover" data-decision-id="${idAttr}" aria-expanded="false">由主人接管裁决</button></div>`;
+    } else {
+      const takeoverNote = takeover
+        ? `<p class="dec-note dec-note--takeover">已切换为主人接管：批复会以主人身份提交并写入裁决记录。</p><div class="dec-actions"><button type="button" class="btn btn--xs" data-action="takeover" data-decision-id="${idAttr}" aria-expanded="true">交还审阅席</button></div>`
+        : '';
+      footerHtml = `${takeoverNote}
+        <textarea class="dec-comment" data-role="decision-comment" data-decision-id="${idAttr}" rows="2" placeholder="批注（可选；指令批示必填）" aria-label="批注（裁决单 ${esc(code)}）"${busy ? ' disabled' : ''}>${esc(draft)}</textarea>
+        <div class="dec-actions">${actionHtml}</div>`;
+    }
+
+    return `<article class="decision-card${knownKind ? ` kind-${kindRaw.toLowerCase()}` : ''}${tier === 'ARCHITECT' ? ' decision-card--architect' : ' decision-card--human'}" data-decision-id="${idAttr}" data-owner-tier="${tier}">
       <div class="dec-head">
+        ${tierBadge}
         <span class="kind-badge">${esc(kindLabel)} <span class="kind-code">${esc(kindRaw || 'UNKNOWN')}</span></span>
         <span class="dec-code">${esc(code)}</span>
         <span class="dec-id">#${esc(rawId)}</span>
@@ -1266,20 +1436,15 @@
       <h3 class="dec-title">${esc(title)}</h3>
       <div class="dec-pkg">${pkgLine}</div>
       <button type="button" class="link-btn dec-main-link" data-action="open-decision-main" data-decision-id="${idAttr}" title="在主窗口定位并展开该裁决单">在主窗口查看裁决 →</button>
-      <div class="dec-bg-block">
-        <span class="field-label">阻塞背景</span>
-        <p class="dec-bg${expanded ? ' is-expanded' : ''}" id="${safeBgId}" title="${esc(backgroundRaw)}">${esc(backgroundText)}</p>
-        ${collapsible ? `<button type="button" class="link-btn" data-action="toggle-bg" data-decision-id="${idAttr}" aria-expanded="${expanded ? 'true' : 'false'}" aria-controls="${safeBgId}">${expanded ? '收起' : '展开全文'}</button>` : ''}
-      </div>
-      <details class="dec-extra">
-        <summary>审阅席建议与备选方案</summary>
+      ${briefHtml}
+      <div class="dec-extra dec-static">
+        ${renderPanelOptions(decision, brief)}
         <div class="dec-extra-body">
-          <p><strong>审阅席建议：</strong>${esc(advice)}</p>
-          ${optionsHtml}
+          <p><strong>${esc(adviceLabel)}：</strong>${esc(advice)}</p>
         </div>
-      </details>
-      <textarea class="dec-comment" data-role="decision-comment" data-decision-id="${idAttr}" rows="2" placeholder="批注（可选；指令批示必填）" aria-label="批注（裁决单 ${esc(code)}）"${busy ? ' disabled' : ''}>${esc(draft)}</textarea>
-      <div class="dec-actions">${actionHtml}</div>
+      </div>
+      ${rawEvidence}
+      ${footerHtml}
     </article>`;
   }
 
@@ -1299,12 +1464,33 @@
       return;
     }
 
-    if (meta) meta.textContent = `${formatNumber(state.decisions.length)} 张 OPEN 裁决单`;
-    if (!state.decisions.length) {
-      list.innerHTML = emptyHtml('ok', '暂无待裁决单', '五类红线当前均无待批事项，无需主人介入。', ICONS.check);
-      return;
-    }
-    list.innerHTML = state.decisions.map(renderDecisionCard).join('');
+    const { human, architect } = splitDecisions();
+    if (meta) meta.textContent = `待主人拍板 ${formatNumber(human.length)} 张 · 审阅席处置中 ${formatNumber(architect.length)} 张`;
+    const humanCards = human.length
+      ? human.map(renderDecisionCard).join('')
+      : `<div class="dec-group-empty">${architect.length ? '当前没有需要主人拍板的事项；审阅席正在自行处置技术事项。' : '五类红线当前均无待批事项，无需主人介入。'}</div>`;
+    const architectExpanded = Boolean(state.architectExpanded) && architect.length > 0;
+    const architectCards = architect.length
+      ? (architectExpanded ? architect.map(renderDecisionCard).join('') : '')
+      : '<div class="dec-group-empty">审阅席当前没有待处置的技术事项。</div>';
+    list.innerHTML = `<section class="dec-group dec-group--human" aria-label="待主人拍板">
+      <header class="dec-group-head">
+        <span class="tier-badge tier-badge--human">待主人拍板 <span class="kind-code">HUMAN</span></span>
+        <span class="dec-group-count">${formatNumber(human.length)}</span>
+        <span class="dec-group-hint">置顶：需要主人拍板或放行的事项</span>
+      </header>
+      <div class="dec-group-cards">${humanCards}</div>
+    </section>
+    <section class="dec-group dec-group--architect${architectExpanded ? ' is-expanded' : ''}" aria-label="审阅席处置中">
+      <button type="button" class="dec-group-toggle" data-action="toggle-architect-group" aria-expanded="${architectExpanded ? 'true' : 'false'}" aria-controls="architect-decisions"${architect.length ? '' : ' disabled'}>
+        <span class="dec-group-caret" aria-hidden="true">${ICONS.chevronDown}</span>
+        <span class="tier-badge tier-badge--architect">审阅席处置中 <span class="kind-code">ARCHITECT</span></span>
+        <span class="dec-group-count">${formatNumber(architect.length)}</span>
+        <span class="dec-group-hint">审阅席先在权限内处置，通常无需主人介入</span>
+        <span class="dec-group-toggle-label">${architect.length ? (architectExpanded ? '收起' : '展开') : '无'}</span>
+      </button>
+      <div id="architect-decisions" class="dec-group-cards"${architectExpanded ? '' : ' hidden'}>${architectCards}</div>
+    </section>`;
   }
 
   /* ------------------------------------------------------------------ */
@@ -1982,6 +2168,20 @@
         const key = decisionKey(trigger.dataset.decisionId);
         if (state.expandedDecisions.has(key)) state.expandedDecisions.delete(key);
         else state.expandedDecisions.add(key);
+        renderDecisions();
+        break;
+      }
+      case 'toggle-architect-group':
+        state.architectExpanded = !state.architectExpanded;
+        renderDecisions();
+        break;
+      case 'takeover': {
+        const id = requireId(trigger.dataset.decisionId);
+        const key = decisionKey(trigger.dataset.decisionId);
+        const decision = id !== null ? findDecisionById(id) : null;
+        if (!decision || decisionTier(decision) !== 'ARCHITECT') break;
+        if (state.ownerTakeover.has(key)) state.ownerTakeover.delete(key);
+        else state.ownerTakeover.add(key);
         renderDecisions();
         break;
       }

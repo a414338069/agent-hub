@@ -14,7 +14,8 @@ use serde_json::{Map, Value as JsonValue};
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value as TomlValue};
 
 use crate::harness::assets::{
-    BRIDGE_DIR_NAME, BRIDGE_RUNTIME_FILE_COUNT, bridge_files, render_bridge_patch, skill_source,
+    BRIDGE_DIR_NAME, BRIDGE_RUNTIME_FILE_COUNT, PI_BRIDGE_DIR_NAME, PI_BRIDGE_RUNTIME_FILE_COUNT,
+    bridge_files, pi_bridge_files, render_bridge_patch, skill_source,
 };
 use crate::harness::env::HarnessEnv;
 use crate::harness::model::{HarnessId, SeatPrefs, SeatRole};
@@ -84,6 +85,20 @@ pub struct BridgeStatus {
     pub dsh_cli_path: Option<PathBuf>,
 }
 
+/// Read-only status of the Pi Agent extension directory
+/// (`<pi_agent_dir>/extensions/pi-hub-bridge`). `released` is true only when
+/// every embedded `pi-hub-bridge` runtime file is present and byte-identical.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExtensionStatus {
+    pub dir: PathBuf,
+    /// The extension directory exists and contains at least one file.
+    pub installed: bool,
+    /// Number of files currently present below `dir` (recursive).
+    pub files: usize,
+    /// Whether the directory content matches the embedded extension assets.
+    pub released: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HarnessStatus {
     pub harness: HarnessId,
@@ -95,6 +110,12 @@ pub struct HarnessStatus {
     pub mcp: Option<McpStatus>,
     pub skills: Vec<SkillStatus>,
     pub bridge: Option<BridgeStatus>,
+    /// Detected `pi` CLI path (Pi Agent only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_path: Option<PathBuf>,
+    /// Pi Agent extension directory status (Pi Agent only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension: Option<ExtensionStatus>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,6 +180,9 @@ enum ApplyPayload {
         content: &'static str,
     },
     ReleaseBridge {
+        dir: PathBuf,
+    },
+    ReleasePiBridge {
         dir: PathBuf,
     },
 }
@@ -241,7 +265,7 @@ pub fn probe(
                     }
                 }
             },
-            HarnessId::DshDesktop => {}
+            HarnessId::DshDesktop | HarnessId::PiAgent => {}
         }
     }
 
@@ -281,6 +305,9 @@ pub fn probe(
         }
         HarnessId::CodexCli => env.home_dir.join(".codex").is_dir(),
         HarnessId::DshDesktop => effective_dsh.as_deref().is_some_and(Path::is_dir),
+        HarnessId::PiAgent => {
+            env.pi_agent_dir.is_dir() || env.pi_cli_path.as_deref().is_some_and(|cli| cli.is_file())
+        }
     };
 
     let bridge = if id == HarnessId::DshDesktop {
@@ -300,6 +327,29 @@ pub fn probe(
         None
     };
 
+    let extension = if id == HarnessId::PiAgent {
+        let dir = pi_extension_dir(env);
+        let files = count_files_recursive(&dir)?;
+        let released = pi_extension_released(&dir)?;
+        Some(ExtensionStatus {
+            installed: files > 0,
+            files,
+            released,
+            dir,
+        })
+    } else {
+        None
+    };
+
+    let cli_path = if id == HarnessId::PiAgent {
+        env.pi_cli_path
+            .as_ref()
+            .filter(|path| path.is_file())
+            .cloned()
+    } else {
+        None
+    };
+
     Ok(HarnessStatus {
         harness: id,
         label: id.label().to_owned(),
@@ -310,6 +360,8 @@ pub fn probe(
         mcp,
         skills,
         bridge,
+        cli_path,
+        extension,
     })
 }
 
@@ -389,6 +441,21 @@ pub fn apply(
                     source,
                 })?;
                 for (relative, bytes) in expected_bridge_files(&env.hub_url)? {
+                    atomic_write_bytes(&dir.join(relative), &bytes)?;
+                }
+                applied.push(AppliedChange {
+                    path: dir,
+                    action: planned.action,
+                    changed: true,
+                    backup: None,
+                });
+            }
+            ApplyPayload::ReleasePiBridge { dir } => {
+                fs::create_dir_all(&dir).map_err(|source| HarnessError::Io {
+                    path: dir.clone(),
+                    source,
+                })?;
+                for (relative, bytes) in expected_pi_bridge_files()? {
                     atomic_write_bytes(&dir.join(relative), &bytes)?;
                 }
                 applied.push(AppliedChange {
@@ -512,6 +579,18 @@ pub fn save_prefs(path: &Path, prefs: &SeatPrefs) -> Result<(), HarnessError> {
 
 /// Validate an optional `dsh_home` request value.
 pub fn validate_dsh_home(value: Option<&str>) -> Result<Option<PathBuf>, HarnessError> {
+    validate_directory_override("dsh_home", value)
+}
+
+/// Validate an optional `pi_agent_dir` request value.
+pub fn validate_pi_agent_dir(value: Option<&str>) -> Result<Option<PathBuf>, HarnessError> {
+    validate_directory_override("pi_agent_dir", value)
+}
+
+fn validate_directory_override(
+    field: &str,
+    value: Option<&str>,
+) -> Result<Option<PathBuf>, HarnessError> {
     let Some(raw) = value else {
         return Ok(None);
     };
@@ -522,7 +601,7 @@ pub fn validate_dsh_home(value: Option<&str>) -> Result<Option<PathBuf>, Harness
     let path = PathBuf::from(trimmed);
     if !path.is_absolute() {
         return Err(HarnessError::Validation(format!(
-            "dsh_home must be an absolute path: {trimmed}"
+            "{field} must be an absolute path: {trimmed}"
         )));
     }
     Ok(Some(path))
@@ -576,6 +655,12 @@ fn compute_apply(
         manual_steps = dsh_apply_plan_manual_steps(env, effective_dsh.as_deref(), &dir);
     }
 
+    if id == HarnessId::PiAgent && seat == SeatRole::TechLead {
+        let dir = pi_extension_dir(env);
+        steps.push(build_pi_bridge_apply_step(&dir)?);
+        manual_steps = pi_apply_manual_steps(env, &dir);
+    }
+
     let changes = steps.iter().map(|step| step.planned.clone()).collect();
     Ok(ApplyComputation {
         plan: ChangePlan {
@@ -624,6 +709,13 @@ fn compute_uninstall(
     if id == HarnessId::DshDesktop {
         manual_steps = dsh_uninstall_plan_manual_steps(env, effective_dsh.as_deref());
     }
+    if id == HarnessId::PiAgent && seat != Some(SeatRole::Architect) {
+        let dir = pi_extension_dir(env);
+        if let Some(step) = build_pi_bridge_uninstall_step(env, &dir, &timestamp) {
+            steps.push(step);
+            manual_steps = pi_uninstall_manual_steps();
+        }
+    }
 
     let changes = steps.iter().map(|step| step.planned.clone()).collect();
     Ok(UninstallComputation {
@@ -639,6 +731,29 @@ fn compute_uninstall(
 
 fn dsh_home_required() -> HarnessError {
     HarnessError::Validation("DSH home directory is required for DSH Desktop operations".to_owned())
+}
+
+/// Manual steps after releasing the Pi Agent delivery-seat extension.
+fn pi_apply_manual_steps(env: &HarnessEnv, dir: &Path) -> Vec<String> {
+    let worker = dir.join("worker.mjs");
+    vec![
+        "已装配交付席 Skill：hub-tech-lead，并释放 pi-hub-bridge 扩展文件（Worker 入口 worker.mjs）"
+            .to_owned(),
+        format!(
+            "启动 Pi Agent 交付席 Worker：node \"{}\" --base-url {}",
+            worker.display(),
+            env.hub_url
+        ),
+        "如 Pi Agent 已在运行，请重启以加载扩展；普通交互式 pi 会话保持静默，仅保留 /hub 查询命令"
+            .to_owned(),
+    ]
+}
+
+fn pi_uninstall_manual_steps() -> Vec<String> {
+    vec![
+        "已卸载 Pi Agent 的 pi-hub-bridge 扩展目录（已自动备份）；如交付席 Worker 正在运行，请重启或终止以停止自动领单"
+            .to_owned(),
+    ]
 }
 
 fn build_mcp_apply_step(
@@ -675,6 +790,7 @@ fn build_mcp_apply_step(
             &env.hub_url,
         )?,
         HarnessId::DshDesktop => unreachable!("DSH Desktop has no MCP configuration file"),
+        HarnessId::PiAgent => unreachable!("Pi Agent has no MCP configuration file"),
     };
 
     let exists = existing_bytes.is_some();
@@ -784,6 +900,65 @@ fn build_bridge_apply_step(env: &HarnessEnv, dir: &Path) -> Result<ApplyStep, Ha
     })
 }
 
+fn build_pi_bridge_apply_step(dir: &Path) -> Result<ApplyStep, HarnessError> {
+    let expected = expected_pi_bridge_files()?;
+    let released = pi_bridge_is_released(dir, &expected)?;
+    let files: Vec<String> = expected.into_iter().map(|(path, _)| path).collect();
+    let action = if released {
+        ChangeAction::Unchanged
+    } else {
+        ChangeAction::Release
+    };
+    let summary = if released {
+        "pi-hub-bridge 扩展已是最新".to_owned()
+    } else {
+        "释放 pi-hub-bridge 扩展文件".to_owned()
+    };
+
+    Ok(ApplyStep {
+        planned: PlannedChange {
+            path: dir.to_path_buf(),
+            action,
+            exists: dir.exists(),
+            changed: !released,
+            backup: None,
+            content: None,
+            summary,
+            files: Some(files),
+        },
+        payload: ApplyPayload::ReleasePiBridge {
+            dir: dir.to_path_buf(),
+        },
+    })
+}
+
+fn build_pi_bridge_uninstall_step(
+    env: &HarnessEnv,
+    dir: &Path,
+    timestamp: &str,
+) -> Option<UninstallStep> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let base_name = format!("{}.bak-{timestamp}", PI_BRIDGE_DIR_NAME);
+    Some(UninstallStep {
+        planned: PlannedChange {
+            path: dir.to_path_buf(),
+            action: ChangeAction::Delete,
+            exists: true,
+            changed: true,
+            backup: Some(base_name),
+            content: None,
+            summary: "卸载 Pi Agent 的扩展目录：pi-hub-bridge".to_owned(),
+            files: None,
+        },
+        action: UninstallAction::RemoveSkillDir {
+            dir: dir.to_path_buf(),
+            backup_root: pi_extension_backup_root(env),
+        },
+    })
+}
+
 fn build_mcp_uninstall_step(
     id: HarnessId,
     config_path: &Path,
@@ -796,7 +971,7 @@ fn build_mcp_uninstall_step(
     let full = match id {
         HarnessId::Antigravity | HarnessId::ClaudeCode => remove_json_mcp(&existing, config_path)?,
         HarnessId::CodexCli => remove_toml_mcp(&existing, config_path)?,
-        HarnessId::DshDesktop => None,
+        HarnessId::DshDesktop | HarnessId::PiAgent => None,
     };
     let Some(full) = full else {
         return Ok(None);
@@ -1389,6 +1564,7 @@ fn config_path_for(env: &HarnessEnv, id: HarnessId) -> Option<PathBuf> {
         HarnessId::DshDesktop => None,
         HarnessId::ClaudeCode => Some(env.home_dir.join(".claude.json")),
         HarnessId::CodexCli => Some(env.home_dir.join(".codex").join("config.toml")),
+        HarnessId::PiAgent => None,
     }
 }
 
@@ -1402,6 +1578,7 @@ fn skills_root_for(
         HarnessId::DshDesktop => effective_dsh.map(|home| home.join("skills")),
         HarnessId::ClaudeCode => Some(env.home_dir.join(".claude").join("skills")),
         HarnessId::CodexCli => Some(env.home_dir.join(".codex").join("skills")),
+        HarnessId::PiAgent => Some(env.pi_agent_dir.join("skills")),
     }
 }
 
@@ -1413,12 +1590,57 @@ fn bridge_dir(env: &HarnessEnv) -> PathBuf {
     env.local_appdata.join("agent-hub").join(BRIDGE_DIR_NAME)
 }
 
+/// `<pi_agent_dir>/extensions/pi-hub-bridge`: where the Pi Coding Agent loads
+/// the `pi-hub-bridge` extension from.
+fn pi_extension_dir(env: &HarnessEnv) -> PathBuf {
+    env.pi_agent_dir.join("extensions").join("pi-hub-bridge")
+}
+
+/// Count regular files below `dir` (recursive). Missing directories count as 0.
+fn count_files_recursive(dir: &Path) -> Result<usize, HarnessError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(source) => {
+            return Err(HarnessError::Io {
+                path: dir.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let mut files = 0usize;
+    for entry in entries {
+        let entry = entry.map_err(|source| HarnessError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        let file_type = entry.file_type().map_err(|source| HarnessError::Io {
+            path: entry.path(),
+            source,
+        })?;
+        if file_type.is_dir() {
+            files += count_files_recursive(&entry.path())?;
+        } else if file_type.is_file() {
+            files += 1;
+        }
+    }
+    Ok(files)
+}
+
 fn skill_backup_root(env: &HarnessEnv, id: HarnessId) -> PathBuf {
     env.local_appdata
         .join("agent-hub")
         .join("backups")
         .join("skills")
         .join(id.as_str())
+}
+
+fn pi_extension_backup_root(env: &HarnessEnv) -> PathBuf {
+    env.local_appdata
+        .join("agent-hub")
+        .join("backups")
+        .join("extensions")
+        .join("pi_agent")
 }
 
 fn expected_bridge_files(hub_url: &str) -> Result<Vec<(String, Vec<u8>)>, HarnessError> {
@@ -1434,6 +1656,42 @@ fn expected_bridge_files(hub_url: &str) -> Result<Vec<(String, Vec<u8>)>, Harnes
     }
     debug_assert_eq!(expected.len(), BRIDGE_RUNTIME_FILE_COUNT);
     Ok(expected)
+}
+
+fn expected_pi_bridge_files() -> Result<Vec<(String, Vec<u8>)>, HarnessError> {
+    let files = pi_bridge_files()?;
+    let mut expected = Vec::with_capacity(files.len());
+    for (path, data) in files {
+        expected.push((path, data.into_owned()));
+    }
+    debug_assert_eq!(expected.len(), PI_BRIDGE_RUNTIME_FILE_COUNT);
+    Ok(expected)
+}
+
+fn pi_extension_released(dir: &Path) -> Result<bool, HarnessError> {
+    let expected = expected_pi_bridge_files()?;
+    pi_bridge_is_released(dir, &expected)
+}
+
+fn pi_bridge_is_released(
+    dir: &Path,
+    expected: &[(String, Vec<u8>)],
+) -> Result<bool, HarnessError> {
+    for (relative, expected_bytes) in expected {
+        let path = dir.join(relative);
+        match fs::read(&path) {
+            Ok(actual) => {
+                if actual != *expected_bytes {
+                    return Ok(false);
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(source) => {
+                return Err(HarnessError::Io { path, source });
+            }
+        }
+    }
+    Ok(true)
 }
 
 fn bridge_is_released(dir: &Path, expected: &[(String, Vec<u8>)]) -> Result<bool, HarnessError> {

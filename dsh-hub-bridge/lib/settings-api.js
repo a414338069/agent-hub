@@ -1,9 +1,11 @@
 import { joinUrl, normalizeConfig } from './config.js'
+import { HubHttpError } from './http.js'
 
 const BRIDGE_ENTRY_ID = 'dsh-hub-bridge'
 const CONFIG_FIELDS = new Set([
   'baseUrl',
   'model',
+  'reasoningEffort',
   'handoffTokenThreshold',
   'handoffRoundThreshold',
 ])
@@ -190,7 +192,91 @@ async function handleState({ ctx, bridge }) {
   })
 }
 
-async function handleConfig({ ctx, bridge, request }) {
+async function syncThresholdsToHub({ bridge, patch, request, timeoutMs }) {
+  const timeoutSignal =
+    typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(timeoutMs) : undefined
+  let signal = timeoutSignal
+  if (request?.signal && timeoutSignal && typeof AbortSignal.any === 'function') {
+    signal = AbortSignal.any([request.signal, timeoutSignal])
+  } else if (!signal) {
+    signal = request?.signal
+  }
+  try {
+    const remote = await bridge.client.request('PATCH', '/api/config', {
+      body: patch,
+      signal,
+    })
+    const serverConfig =
+      remote && typeof remote === 'object' && remote.config && typeof remote.config === 'object'
+        ? remote.config
+        : remote
+    const applied = {}
+    const token = Number(
+      serverConfig?.handoff_token_threshold ?? serverConfig?.handoffTokenThreshold,
+    )
+    const rounds = Number(
+      serverConfig?.handoff_round_threshold ?? serverConfig?.handoffRoundThreshold,
+    )
+    if (Number.isSafeInteger(token) && token > 0) applied.handoffTokenThreshold = token
+    if (Number.isSafeInteger(rounds) && rounds > 0) applied.handoffRoundThreshold = rounds
+    if (Object.keys(applied).length > 0) {
+      try {
+        bridge.updateConfig(applied)
+      } catch (error) {
+        // A config edit that remounted the bridge can freeze local updates;
+        // the hub accepted the authoritative thresholds regardless.
+        bridge.logger?.debug?.(
+          `agent-hub: hub thresholds applied but local mirror update skipped: ${messageOf(error)}`,
+        )
+      }
+    }
+    return {
+      attempted: true,
+      synced: true,
+      status: 200,
+      notice: null,
+      applied,
+    }
+  } catch (error) {
+    const status = error instanceof HubHttpError ? error.status : null
+    if (status === 404 || status === 405 || status === 501) {
+      return {
+        attempted: true,
+        synced: false,
+        status,
+        notice: `中台不支持 /api/config 阈值同步（HTTP ${status}）：本地设置已保存，但水位轮转仍以中台的 should_rotate 为准；请升级中台或在中台侧修改阈值。`,
+        applied: {},
+      }
+    }
+    if (status !== null) {
+      return {
+        attempted: true,
+        synced: false,
+        status,
+        notice: `中台拒绝同步阈值（HTTP ${status}：${messageOf(error)}）：本地设置已保存，但水位轮转仍以中台的阈值为准。`,
+        applied: {},
+      }
+    }
+    if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
+      return {
+        attempted: true,
+        synced: false,
+        status: null,
+        notice: `中台阈值同步超时（${timeoutMs}ms）：本地设置已保存，但水位轮转仍以中台的阈值为准；中台恢复后请重新保存。`,
+        applied: {},
+      }
+    }
+    return {
+      attempted: true,
+      synced: false,
+      status: null,
+      notice: `中台离线或无法连接，阈值未同步（${messageOf(error)}）：本地设置已保存，但水位轮转仍以中台的阈值为准；中台恢复后请重新保存。`,
+      applied: {},
+    }
+  }
+}
+
+async function handleConfig({ ctx, bridge, request, timeoutMs = 5000 }) {
   let body
   try {
     body = await request.json()
@@ -213,6 +299,32 @@ async function handleConfig({ ctx, bridge, request }) {
   } catch (error) {
     return errorResponse(400, messageOf(error))
   }
+  const thresholdPatch = {}
+  if (Object.prototype.hasOwnProperty.call(patch, 'handoffTokenThreshold')) {
+    thresholdPatch.handoff_token_threshold = patch.handoffTokenThreshold
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'handoffRoundThreshold')) {
+    thresholdPatch.handoff_round_threshold = patch.handoffRoundThreshold
+  }
+  let hubSync = {
+    attempted: false,
+    synced: false,
+    status: null,
+    notice: null,
+    applied: {},
+  }
+  if (Object.keys(thresholdPatch).length > 0) {
+    hubSync = await syncThresholdsToHub({ bridge, patch: thresholdPatch, request, timeoutMs })
+  }
+  const persistPatch = { ...patch }
+  if (hubSync.synced) {
+    if (hubSync.applied.handoffTokenThreshold !== undefined) {
+      persistPatch.handoffTokenThreshold = hubSync.applied.handoffTokenThreshold
+    }
+    if (hubSync.applied.handoffRoundThreshold !== undefined) {
+      persistPatch.handoffRoundThreshold = hubSync.applied.handoffRoundThreshold
+    }
+  }
   // Capture the applied state before persistence: editing the config entry
   // reconciles the Loader and may remount (stop) this bridge instance.
   const config = bridge.config
@@ -234,7 +346,7 @@ async function handleConfig({ ctx, bridge, request }) {
       notice = '未找到 dsh-hub-bridge 的配置条目：修改已立即生效，但未持久化。'
     } else {
       try {
-        await editor.edit(row.entry, (current) => ({ ...(current ?? {}), ...patch }))
+        await editor.edit(row.entry, (current) => ({ ...(current ?? {}), ...persistPatch }))
         persisted = true
         notice = '已写入 DSH 配置并立即生效。'
       } catch (error) {
@@ -242,7 +354,7 @@ async function handleConfig({ ctx, bridge, request }) {
       }
     }
   }
-  return jsonResponse(200, { ok: true, config, status, persisted, notice })
+  return jsonResponse(200, { ok: true, config, status, persisted, notice, hubSync })
 }
 
 async function handleTest({ bridge, request, fetchImpl, now, timeoutMs }) {
@@ -330,7 +442,9 @@ export function registerSettingsApi({ ctx, bridge, runtime = {} }) {
       path: SETTINGS_API.config,
       methods: ['POST'],
       requestBody: 'buffered',
-      fetch: guard(logger, (request) => handleConfig({ ctx, bridge, request })),
+      fetch: guard(logger, (request) =>
+        handleConfig({ ctx, bridge, request, timeoutMs }),
+      ),
     },
     {
       path: SETTINGS_API.test,

@@ -836,8 +836,9 @@ fn dashboard_and_panel_report_client_kind_and_render_bridge_badge() {
             html.contains("id=\"bridge-badge-label\""),
             "{label} must expose a visible bridge badge label"
         );
+        let expected_initial = if label == "index.html" { "DSH / Pi 桥接未知" } else { "DSH 桥接未知" };
         assert!(
-            html.contains("DSH 桥接未知"),
+            html.contains(expected_initial),
             "{label} must start at the unknown bridge state"
         );
     }
@@ -852,11 +853,13 @@ fn dashboard_and_panel_report_client_kind_and_render_bridge_badge() {
         );
         for needle in [
             "sse_subscribers_by_client",
-            "Object.prototype.hasOwnProperty.call(byClient, 'dsh_bridge')",
+            "Object.prototype.hasOwnProperty.call(byClient, client)",
             "return count > 0 ? 'online' : 'offline';",
-            "'DSH 桥接在线'",
-            "'DSH 桥接离线'",
-            "'DSH 桥接未知'",
+            "'dsh_bridge'",
+            "'pi_bridge'",
+            "function bridgeClientKind(summary, client)",
+            "function bridgeBadgeDetail(summary)",
+            "DSH ${label(dsh)} · Pi ${label(pi)}",
             "renderBridgeBadge",
             "bridgeBadgeKind",
         ] {
@@ -1115,14 +1118,14 @@ fn dashboard_defaults_to_active_scope_with_sidebar_search_and_view_switcher() {
 
 #[test]
 fn harness_dialog_consumes_dsh_plugin_status_and_renders_install_plan() {
-    // DSH Desktop 卡片消费 BridgeStatus 新增字段与实时桥接在线状态。
-    let card = APP_JS
-        .split("function harnessCardHtml(")
+    // DSH Desktop / Pi Agent 行与详情消费探测字段、扩展状态与实时桥接在线状态。
+    let harness_source = APP_JS
+        .split("function harnessDshDetailHtml(")
         .nth(1)
-        .expect("app.js harnessCardHtml")
+        .expect("app.js harnessDshDetailHtml")
         .split("function harnessChangeElement(")
         .next()
-        .expect("harnessCardHtml body");
+        .expect("harness row + detail body");
     for needle in [
         "plugin_installed",
         "plugin_enabled",
@@ -1137,17 +1140,22 @@ fn harness_dialog_consumes_dsh_plugin_status_and_renders_install_plan() {
         "当前插件来源",
         "data-harness-dsh-cli",
         "data-harness-plugin-spec",
-        "harnessBridgeBadgeHtml()",
+        "harnessBridgeBadgeHtml(",
+        "harnessBridgeBadgeHtml('pi_bridge')",
+        "data-harness-pi-dir",
+        "data-harness-pi-extension-dir",
+        "data-harness-pi-worker-cmd",
+        "data-harness-pi-extension-cmd",
     ] {
         assert!(
-            card.contains(needle),
-            "harnessCardHtml missing DSH plugin status contract: {needle}"
+            harness_source.contains(needle),
+            "harness rows/details missing harness status contract: {needle}"
         );
     }
 
     // 「桥接在线」徽标由实时 SSE 快照驱动：applySubscribersSnapshot → renderBridgeBadge → updateHarnessBridgeBadge。
     let badge_helper = APP_JS
-        .split("function harnessBridgeBadgeHtml()")
+        .split("function harnessBridgeBadgeHtml(client = 'dsh_bridge')")
         .nth(1)
         .expect("app.js harnessBridgeBadgeHtml")
         .split("function updateHarnessBridgeBadge()")
@@ -1260,7 +1268,7 @@ fn harness_dialog_consumes_dsh_plugin_status_and_renders_install_plan() {
 }
 
 #[test]
-fn docs_and_installer_reflect_v030_sidebar_dual_view_and_dsh_one_click_plugin() {
+fn docs_and_installer_reflect_v040_two_tier_usage_and_one_click_plugin() {
     for (label, source) in [("README.md", README_MD), ("usage guide", GUIDE_HTML)] {
         for needle in [
             "需求单侧边栏",
@@ -1273,11 +1281,19 @@ fn docs_and_installer_reflect_v030_sidebar_dual_view_and_dsh_one_click_plugin() 
             "开发态已保护",
             "重启 DSH Desktop",
             "降级",
-            "0.3.0",
+            "0.4.0",
+            "两级裁决",
+            "双席 Token 账本",
+            "17 个",
+            "12 个",
+            "BLOCKED_ON_ARCHITECT",
+            "hub_handle_technical_decision",
+            "/api/config",
+            "sync-architect",
         ] {
             assert!(
                 source.contains(needle),
-                "{label} missing v0.3.0 / DSH one-click plugin doc: {needle}"
+                "{label} missing v0.4.0 / two-tier / usage / DSH plugin doc: {needle}"
             );
         }
         assert!(
@@ -1290,7 +1306,13 @@ fn docs_and_installer_reflect_v030_sidebar_dual_view_and_dsh_one_click_plugin() 
         );
     }
     for needle in [
+        "0.4.0 新特性",
         "0.3 新特性",
+        "两级裁决",
+        "待主人拍板",
+        "审阅席处置中",
+        "人话视图",
+        "双席 Token 账本",
         "看板视图",
         "已完成",
         "开发态已保护",
@@ -1298,19 +1320,412 @@ fn docs_and_installer_reflect_v030_sidebar_dual_view_and_dsh_one_click_plugin() 
     ] {
         assert!(
             GUIDE_HTML.contains(needle),
-            "usage guide missing v0.3.0 workspace / plugin flow: {needle}"
+            "usage guide missing v0.4.0 / v0.3 workspace / plugin flow: {needle}"
         );
     }
+    assert!(
+        README_MD.contains("v0.4.0 新特性"),
+        "README must describe the v0.4.0 two-tier decisions, unified thresholds and usage ledger"
+    );
     assert!(
         README_MD.contains("0.3 看板体验"),
         "README must describe the 0.3 sidebar + dual-view workspace"
     );
     assert!(
-        INSTALLER_ISS.contains("#define MyAppVersion \"0.3.0\""),
-        "scripts/agent-hub.iss must bump MyAppVersion to 0.3.0"
+        INSTALLER_ISS.contains("#define MyAppVersion \"0.5.0\""),
+        "scripts/agent-hub.iss must bump MyAppVersion to 0.5.0"
     );
     assert!(
-        !INSTALLER_ISS.contains("\"0.2.0\""),
-        "scripts/agent-hub.iss still carries the old 0.2.0 version"
+        !INSTALLER_ISS.contains("\"0.4.0\""),
+        "scripts/agent-hub.iss still carries the old 0.4.0 version"
     );
+    assert!(
+        !INSTALLER_ISS.contains("\"0.3.0\""),
+        "scripts/agent-hub.iss still carries the old 0.3.0 version"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// WP-V04-02 · 两级收件箱人话视图、托盘降噪与累计 Token 账本面板
+// ---------------------------------------------------------------------------
+
+#[test]
+fn two_tier_inbox_human_brief_and_escalation_realtime_contract() {
+    for (label, source) in [("app.js", APP_JS), ("panel.js", PANEL_JS)] {
+        for needle in [
+            "decision_escalated_to_human",
+            "待主人拍板",
+            "审阅席处置中",
+            "HUMAN",
+            "ARCHITECT",
+            "由主人接管裁决",
+            "发生了什么",
+            "影响范围",
+            "为什么需要你拍板",
+            "选项后果说明",
+            "raw_evidence",
+            "系统提示",
+            "审阅席建议",
+            "human_brief",
+        ] {
+            assert!(
+                source.contains(needle),
+                "{label} missing dual-tier human view contract: {needle}"
+            );
+        }
+        let patchable = source
+            .split("const PATCHABLE_EVENT_TYPES = new Set([")
+            .nth(1)
+            .expect("patchable event set")
+            .split("]);")
+            .next()
+            .expect("patchable set body");
+        assert!(
+            patchable.contains("'decision_escalated_to_human'"),
+            "{label} must patch in place on decision_escalated_to_human"
+        );
+        let decision_types = source
+            .split("const DECISION_EVENT_TYPES = new Set([")
+            .nth(1)
+            .expect("decision event set")
+            .split("]);")
+            .next()
+            .expect("decision set body");
+        assert!(
+            decision_types.contains("'decision_escalated_to_human'"),
+            "{label} must refresh decisions on escalation"
+        );
+    }
+
+    // raw_evidence is folded inside <details>, never printed inline.
+    assert!(APP_JS.contains("<details class=\"decision-raw\">"));
+    assert!(PANEL_JS.contains("<details class=\"dec-extra dec-raw\">"));
+    // Owner-facing cards stay at the top; architect cards stay collapsible.
+    assert!(APP_JS.contains("case 'toggle-architect-inbox':"));
+    assert!(APP_JS.contains("data-action=\"takeover-decision\""));
+    assert!(PANEL_JS.contains("data-action=\"toggle-architect-group\""));
+    assert!(PANEL_JS.contains("data-action=\"takeover\""));
+    // Escalation also renders in the timeline body.
+    assert!(APP_JS.contains("case 'decision_escalated_to_human':"));
+    assert!(APP_JS.contains("function renderDecisionEscalated(payload)"));
+    // Old counter copy and the mislabeled advice defaults must be gone.
+    assert!(!APP_JS.contains("等待主人批复的 OPEN 裁决单"));
+    assert!(!APP_JS.contains("条待主人裁决"));
+    assert!(!APP_JS.contains("<span class=\"field-label\">审阅席建议</span>"));
+    assert!(!PANEL_JS.contains("张 OPEN 裁决单"));
+    assert!(!PANEL_JS.contains("<summary>审阅席建议与备选方案</summary>"));
+    assert!(!PANEL_JS.contains("<strong>审阅席建议：</strong>"));
+    assert!(APP_JS.contains("function adviceLabelFor(decision)"));
+    assert!(PANEL_JS.contains("function adviceLabelFor(decision)"));
+
+    assert!(INDEX_HTML.contains("id=\"inbox-human-group\""));
+    assert!(INDEX_HTML.contains("id=\"inbox-human-list\""));
+    assert!(INDEX_HTML.contains("id=\"inbox-architect-toggle\""));
+    assert!(INDEX_HTML.contains("data-action=\"toggle-architect-inbox\""));
+    assert!(INDEX_HTML.contains("id=\"inbox-architect-list\""));
+    assert!(INDEX_HTML.contains("待主人拍板"));
+    assert!(INDEX_HTML.contains("审阅席处置中"));
+    assert!(PANEL_HTML.contains("待主人拍板"));
+    for rule in [
+        ".inbox-group",
+        ".tier-badge--human",
+        ".tier-badge--architect",
+        ".decision-brief",
+        ".decision-raw",
+        ".decision-takeover",
+    ] {
+        assert!(
+            APP_CSS.contains(rule),
+            "app.css missing dual-tier inbox style {rule}"
+        );
+    }
+    for rule in [".dec-group", ".tier-badge--human", ".tier-badge--architect", ".dec-brief", ".dec-raw"] {
+        assert!(
+            PANEL_CSS.contains(rule),
+            "panel.css missing dual-tier inbox style {rule}"
+        );
+    }
+}
+
+#[test]
+fn dual_seat_usage_panel_and_sync_button_contract() {
+    for needle in [
+        "/api/usage/sync-architect",
+        "同步审阅席 Token",
+        "公共开销",
+        "缓存命中率",
+        "累计消耗",
+        "当前上下文水位",
+        "initiative_overhead",
+        "by_work_package",
+        "by_seat",
+        "formatTokenCompact",
+        "renderInitiativeUsagePanel",
+        "renderPackageUsageSection",
+        "/usage`",
+        "usageSeatSummary(usage, 'architect')",
+        "usageSeatSummary(usage, 'lead')",
+    ] {
+        assert!(
+            APP_JS.contains(needle),
+            "app.js missing dual-seat usage contract: {needle}"
+        );
+    }
+    assert!(APP_JS.contains("data-action=\"sync-architect-usage\""));
+    assert!(APP_JS.contains("body: { initiative_id: id }"));
+    assert!(APP_JS.contains("累计消耗（4 桶合计）≠ 当前上下文水位"));
+    // Sidebar item, topbar panel, WP list rows and detail drawer all consume usage.
+    assert!(APP_JS.contains("initiative-item-tokens"));
+    assert!(APP_JS.contains("list-row-usage"));
+    assert!(APP_JS.contains("usage-detail-grid"));
+    for rule in [
+        ".usage-panel",
+        ".usage-grid",
+        ".usage-metric--architect",
+        ".usage-metric--lead",
+        ".usage-detail-grid",
+        ".list-row-usage",
+        ".initiative-item-tokens",
+    ] {
+        assert!(
+            APP_CSS.contains(rule),
+            "app.css missing dual-seat usage style {rule}"
+        );
+    }
+    // The cumulative ledger must never be confused with the live session waterline.
+    assert!(INDEX_HTML.contains("累计 Token 账本"));
+    assert!(INDEX_HTML.contains("待主人拍板"));
+    assert!(INDEX_HTML.contains("id=\"stat-decisions-note\""));
+    assert!(!INDEX_HTML.contains("等待主人批复的 OPEN 裁决单"));
+}
+
+// ---------------------------------------------------------------------------
+// WP-V05-04 · 执行端装配审定原型、多交付席执行池与双桥接徽标
+// ---------------------------------------------------------------------------
+
+#[test]
+fn v050_harness_dialog_follows_approved_prototype_and_multi_delivery_pool() {
+    for needle in [
+        "const HARNESS_ORDER = ['antigravity', 'dsh_desktop', 'pi_agent', 'claude_code', 'codex_cli'];",
+        "const HARNESS_AUTO_HARNESSES = new Set(['dsh_desktop', 'pi_agent']);",
+        "function harnessSavedSeats()",
+        "function harnessSeatsState()",
+        "function harnessDraftDirty(state)",
+        "function harnessPoolChipsHtml(state)",
+        "function harnessPoolStrategyText(state)",
+        "function harnessPreviewSeat(harnessId)",
+        "function harnessUninstallSeat(harnessId)",
+        "function harnessRowHtml(item, index, seats, state, canWrite)",
+        "function harnessDshDetailHtml(item, seats)",
+        "function harnessPiDetailHtml(item, seats)",
+        "function harnessGenericDetailHtml(item)",
+        "class=\"harness-seats harness-orchestration\"",
+        "aria-label=\"席位编排\"",
+        "harness-orchestration-main",
+        "harness-seat--architect",
+        "harness-seat--pool",
+        "harness-pool",
+        "harness-pool-chip",
+        "data-harness-pool=\"${esc(id)}\"",
+        "type=\"checkbox\"",
+        "harness-pool-tag",
+        "'自动抢单'",
+        "'MCP'",
+        "harness-strategy",
+        "data-harness-strategy",
+        "并发执行池（${runners.length} 个 Runner 可同时抢单）",
+        "单交付席串行",
+        "claimed_harness",
+        "交付席执行池至少保留 1 个执行端。",
+        "data-harness-save-state",
+        "有未保存改动",
+        "class=\"harness-list\"",
+        "class=\"harness-row\"",
+        "harness-row-main",
+        "harness-row-seats",
+        "harness-row-badges",
+        "harness-row-actions",
+        "harness-row-detail",
+        "data-harness-toggle=\"${esc(id)}\"",
+        "aria-expanded=\"${expanded ? 'true' : 'false'}\"",
+        "详情 ▾",
+        "data-harness-detail=\"${esc(id)}\"",
+        "class=\"harness-dsh\"",
+        "class=\"harness-pi-probe\"",
+        "harness-troubleshoot",
+        "<details class=\"harness-troubleshoot\">",
+        "<summary>排障路径与降级/启动命令</summary>",
+        "卸载 DSH 配置与插件",
+        "卸载 Pi 扩展与 Skill",
+        "data-harness-pi-files",
+        "worker.mjs",
+        "--base-url",
+        "pi --extension",
+        "data-harness-bridge-dir",
+        "data-harness-sse-count",
+        "data-harness-pi-worker-cmd",
+        "data-harness-pi-extension-cmd",
+        "未指派",
+        "harnessBridgeBadgeHtml('dsh_bridge')",
+        "harnessBridgeBadgeHtml('pi_bridge')",
+        "tech_leads: techLeads",
+        "body.pi_agent_dir = seats.pi_agent_dir",
+    ] {
+        assert!(
+            APP_JS.contains(needle),
+            "app.js missing v0.5.0 harness dialog prototype contract: {needle}"
+        );
+    }
+
+    // 2×2 等高留白卡片与卡片内重复席位下拉必须彻底移除。
+    for (label, source) in [("app.js", APP_JS), ("app.css", APP_CSS)] {
+        for legacy in [
+            "harnessCardHtml",
+            "harnessUi.cardSeats",
+            "data-harness-card-seat",
+            "harness-card-seat-select",
+            ".harness-grid",
+            ".harness-card {",
+            ".harness-card-head",
+            ".harness-card-seat",
+        ] {
+            assert!(
+                !source.contains(legacy),
+                "{label} still carries the legacy 2×2 harness card: {legacy}"
+            );
+        }
+    }
+    assert!(
+        !APP_JS.contains("data-harness-seat=\"tech_lead\""),
+        "the only seat select is the single-choice architect select in the top orchestration area"
+    );
+    assert!(
+        APP_JS.contains("data-harness-seat=\"architect\""),
+        "the top orchestration area must keep the single-choice architect select"
+    );
+
+    // 所有详情手风琴默认收起，排障/降级命令在默认收起的 <details> 内。
+    let toggle = APP_JS
+        .split("dialog.querySelectorAll('[data-harness-toggle]')")
+        .nth(1)
+        .expect("app.js harness toggle binding")
+        .chars()
+        .take(500)
+        .collect::<String>();
+    assert!(toggle.contains("harnessUi.expanded[id]"), "{toggle}");
+    assert!(toggle.contains("renderHarnessDialog();"), "{toggle}");
+    assert!(APP_JS.contains("harnessUi.expanded = {};"));
+    for marker in [
+        "function harnessDshDetailHtml",
+        "function harnessPiDetailHtml",
+    ] {
+        let body = APP_JS
+            .split(marker)
+            .nth(1)
+            .expect("harness detail body")
+            .split("function harness")
+            .next()
+            .expect("detail body end");
+        assert!(
+            body.contains("<details class=\"harness-troubleshoot\">")
+                && !body.contains("<details class=\"harness-troubleshoot\" open"),
+            "{marker} troubleshooting details must be collapsed by default"
+        );
+    }
+
+    // 顶部编排与单行手风琴布局样式锁定。
+    let orchestration = css_rule_containing(APP_CSS, ".harness-orchestration-main {", "grid-template-columns");
+    assert!(orchestration.contains("minmax(150px, 190px) minmax(0, 1fr) auto;"));
+    let chip = css_rule_containing(APP_CSS, ".harness-pool-chip {", "border-radius: var(--radius-pill);");
+    assert!(chip.contains("display: inline-flex;"));
+    let list = css_rule_containing(APP_CSS, ".harness-list {", "flex-direction: column;");
+    assert!(list.contains("gap: 6px;"));
+    assert!(css_rule_containing(APP_CSS, ".harness-row-main {", "flex-wrap: wrap;").contains("padding: 8px 10px;"));
+    assert!(css_rule_containing(APP_CSS, ".harness-row-detail[hidden] {", "display: none;").contains("display: none;"));
+    assert!(css_rule_containing(APP_CSS, ".harness-troubleshoot > summary {", "cursor: pointer;").contains("cursor: pointer;"));
+    assert!(APP_CSS.contains(".harness-row-detail {"));
+    assert!(APP_CSS.contains(".harness-strategy {"));
+    assert!(APP_CSS.contains(".harness-pool-chip.is-selected"));
+    assert!(APP_CSS.contains(".harness-detail-toggle[aria-expanded=\"true\"]"));
+
+    // 看板与悬浮窗顶部桥接徽标兼容展示 DSH / Pi 在线状态。
+    for (label, source) in [("app.js", APP_JS), ("panel.js", PANEL_JS)] {
+        for needle in [
+            "function bridgeClientKind(summary, client)",
+            "function bridgeBadgeDetail(summary)",
+            "bridgeClientKind(summary, 'dsh_bridge')",
+            "bridgeClientKind(summary, 'pi_bridge')",
+            "badge.dataset.dshBridge = detail.dsh;",
+            "badge.dataset.piBridge = detail.pi;",
+            "DSH ${label(dsh)} · Pi ${label(pi)}",
+            "byClient.pi_bridge",
+            "byClient.dsh_bridge",
+        ] {
+            assert!(
+                source.contains(needle),
+                "{label} missing dual DSH/Pi bridge badge contract: {needle}"
+            );
+        }
+    }
+    assert!(INDEX_HTML.contains("DSH / Pi 桥接未知"), "index.html initial dual badge");
+    assert!(INDEX_HTML.contains("DSH / Pi 桥接插件连接状态"), "index.html initial badge title");
+    assert!(PANEL_HTML.contains("DSH 桥接未知"), "panel.html keeps its static fallback label until renderBridgeBadge runs");
+}
+
+#[test]
+fn v050_docs_and_skill_cover_subagent_delegation_and_pi_agent_delivery() {
+    let skill = include_str!("../skills/hub-tech-lead/SKILL.md");
+    for needle in [
+        "Pi Agent",
+        "pi-hub-bridge",
+        "extensions/pi-hub-bridge/index.js",
+        "worker.mjs",
+        "pi --mode rpc",
+        "client=pi_bridge",
+        "子代理委派指引",
+        "什么时候派",
+        "提示里必须给全",
+        "子代理禁止事项",
+        "回收与验证",
+        "hub_get_context",
+        "hub_submit",
+        "hub_save_handoff",
+        "hub_escalate",
+    ] {
+        assert!(skill.contains(needle), "hub-tech-lead SKILL missing: {needle}");
+    }
+    for (label, source) in [
+        ("README.md", README_MD),
+        ("SPEC.md", include_str!("../docs/SPEC.md")),
+        ("usage guide", GUIDE_HTML),
+    ] {
+        for needle in [
+            "0.5.0",
+            "pi-hub-bridge",
+            "10 个",
+            "tech_leads",
+            "claimed_harness",
+            "Pi Agent",
+            "DSH / Pi",
+        ] {
+            assert!(source.contains(needle), "{label} missing v0.5.0 doc contract: {needle}");
+        }
+        assert!(
+            !source.contains("C:\\Users\\") && !source.contains("/Users/") && !source.contains("/home/"),
+            "{label} must not leak machine-local user paths"
+        );
+    }
+    for (label, source) in [("README.md", README_MD), ("usage guide", GUIDE_HTML)] {
+        for needle in [
+            "5 行紧凑清单",
+            "席位编排",
+            "详情 ▾",
+            "自动抢单",
+            "MCP",
+            "并发",
+            "DSH / Pi",
+        ] {
+            assert!(source.contains(needle), "{label} missing v0.5.0 UI doc: {needle}");
+        }
+    }
 }

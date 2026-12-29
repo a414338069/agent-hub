@@ -1795,3 +1795,215 @@ dialog.panel-dialog::backdrop {
 .meter--token.is-rotate > span {
   background: var(--token-rotate);
 }
+
+/* ------------------------------------------------------------------ */
+/* 两级裁决收件箱（人话视图）                                          */
+/* ------------------------------------------------------------------ */
+
+.dec-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.dec-group + .dec-group {
+  margin-top: 8px;
+}
+
+.dec-group-head,
+.dec-group-toggle {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  padding: 4px 7px;
+  border: 1px solid var(--panel-line);
+  border-radius: var(--radius-sm);
+  background: var(--panel-surface-2);
+  color: var(--panel-muted);
+  font-size: var(--fs-11);
+  text-align: left;
+}
+
+.dec-group-head {
+  border-color: var(--panel-danger-line);
+  background: var(--panel-danger-soft);
+}
+
+.dec-group-toggle {
+  width: 100%;
+  cursor: pointer;
+}
+
+.dec-group-toggle:hover {
+  border-color: var(--panel-line-strong);
+  background: var(--panel-surface-3);
+}
+
+.dec-group-toggle:disabled {
+  cursor: default;
+  opacity: 0.72;
+}
+
+.dec-group-caret {
+  display: inline-flex;
+  flex: none;
+  transition: transform 0.15s ease;
+}
+
+.dec-group-caret svg {
+  width: 12px;
+  height: 12px;
+}
+
+.dec-group--architect.is-expanded .dec-group-caret {
+  transform: rotate(180deg);
+}
+
+.dec-group-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.dec-group-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  padding: 0 4px;
+  border-radius: var(--radius-pill);
+  background: var(--panel-surface);
+  color: var(--panel-text-soft);
+  font: 700 var(--fs-11)/1.6 var(--font-mono);
+}
+
+.dec-group--human .dec-group-count {
+  background: var(--panel-danger);
+  color: var(--panel-danger-contrast);
+}
+
+.dec-group-hint {
+  flex: 1;
+  min-width: 0;
+  color: var(--panel-muted);
+  font-size: var(--fs-11);
+  line-height: 1.4;
+}
+
+.dec-group-toggle-label {
+  flex: none;
+  color: var(--panel-text-soft);
+  font-size: var(--fs-11);
+  font-weight: 600;
+}
+
+.dec-group-empty {
+  padding: 8px;
+  border: 1px dashed var(--panel-line-strong);
+  border-radius: var(--radius-sm);
+  color: var(--panel-muted);
+  font-size: var(--fs-11);
+  line-height: 1.5;
+}
+
+.tier-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border: 1px solid var(--panel-line-strong);
+  border-radius: var(--radius-pill);
+  font-size: var(--fs-11);
+  font-weight: 700;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+
+.tier-badge--human {
+  border-color: var(--panel-danger);
+  background: var(--panel-danger-soft);
+  color: var(--panel-danger);
+}
+
+.tier-badge--architect {
+  border-color: var(--panel-warn-line);
+  background: var(--panel-warn-soft);
+  color: var(--panel-warn);
+}
+
+.tier-badge .kind-code {
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+  opacity: 0.8;
+}
+
+.dec-brief {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  padding: 5px 7px;
+  border: 1px solid var(--panel-line);
+  border-radius: var(--radius-sm);
+  background: var(--panel-surface-2);
+  color: var(--panel-text-soft);
+  font-size: var(--fs-11);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.dec-brief p {
+  margin: 0;
+  white-space: pre-wrap;
+}
+
+.dec-brief strong {
+  color: var(--panel-accent-strong);
+  font-weight: 700;
+}
+
+.dec-raw > summary {
+  font-weight: 700;
+}
+
+.dec-pre {
+  margin: 4px 0 0;
+  max-height: 140px;
+  overflow: auto;
+  padding: 5px 7px;
+  border-radius: var(--radius-sm);
+  background: var(--panel-surface-3);
+  color: var(--panel-text-soft);
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.dec-option-label {
+  color: var(--panel-text-soft);
+}
+
+.dec-option-effect {
+  display: block;
+  color: var(--panel-muted);
+  font-size: var(--fs-11);
+  line-height: 1.45;
+}
+
+.dec-note--takeover {
+  color: var(--panel-warn);
+}
+
+.decision-card--architect {
+  background: var(--panel-surface-2);
+}
+
+.decision-card .dec-head {
+  flex-wrap: wrap;
+}

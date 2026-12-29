@@ -290,7 +290,7 @@ test('catalog models render one optgroup per provider with unambiguous values', 
   assertText(view, '目录已刷新')
 })
 
-test('reasoning effort follows catalog metadata and disappears without efforts', async () => {
+test('reasoning effort follows catalog metadata and keeps fallback options without efforts', async () => {
   const state = makeState({
     config: { model: { provider: 'deepseek', model: 'deepseek-reasoner' } },
   })
@@ -299,7 +299,7 @@ test('reasoning effort follows catalog metadata and disappears without efforts',
     control(view, '交付席执行模型').props.value,
     JSON.stringify(['deepseek', 'deepseek-reasoner']),
   )
-  const effortSelect = control(view, '思考强度')
+  const effortSelect = control(view, '思考深度')
   assert.equal(effortSelect.type, 'select')
   assert.deepEqual(
     effortSelect.props.children.map((option) => view.text(option)),
@@ -307,20 +307,30 @@ test('reasoning effort follows catalog metadata and disappears without efforts',
   )
   assert.equal(effortSelect.props.value, 'medium')
 
-  await view.change(control(view, '思考强度'), 'high')
-  assert.equal(control(view, '思考强度').props.value, 'high')
+  await view.change(control(view, '思考深度'), 'high')
+  assert.equal(control(view, '思考深度').props.value, 'high')
 
   await view.change(
     control(view, '交付席执行模型'),
     JSON.stringify(['deepseek', 'deepseek-chat']),
   )
-  assert.equal(maybeControl(view, '思考强度'), null)
+  const fallbackEffort = control(view, '思考深度')
+  assert.equal(fallbackEffort.type, 'select')
+  assert.equal(fallbackEffort.props.value, 'high')
+  assert.deepEqual(
+    fallbackEffort.props.children.map((option) => view.text(option)),
+    ['默认', '低', '中', '高', '最高'],
+  )
+  assert.deepEqual(
+    fallbackEffort.props.children.map((option) => option.props.value),
+    ['', 'low', 'medium', 'high', 'max'],
+  )
 
   await view.change(
     control(view, '交付席执行模型'),
     JSON.stringify(['deepseek', 'vendor/model:v2']),
   )
-  const trickyEffort = control(view, '思考强度')
+  const trickyEffort = control(view, '思考深度')
   assert.equal(trickyEffort.type, 'select')
   assert.equal(trickyEffort.props.value, 'deep')
   assert.deepEqual(
@@ -352,7 +362,7 @@ test('tricky model ids round-trip and configured effort is preserved on save', a
     control(view, '交付席执行模型').props.value,
     JSON.stringify(['deepseek', 'vendor/model:v2']),
   )
-  assert.equal(control(view, '思考强度').props.value, 'fast')
+  assert.equal(control(view, '思考深度').props.value, 'fast')
   await view.click(button(view, '保存'))
   const body = JSON.parse(client.fetchCalls[1].init.body)
   assert.deepEqual(body.model, {
@@ -386,11 +396,12 @@ test('a configured model missing from the catalog gets an extra option', async (
   const stale = select.props.children.find((child) => child?.props?.value === encoded)
   assert.ok(stale)
   assert.equal(view.text(stale), 'old-provider/legacy/model:1')
-  assert.equal(maybeControl(view, '思考强度'), null)
+  assert.equal(control(view, '思考深度').props.value, 'high')
   await view.click(button(view, '保存'))
   assert.deepEqual(JSON.parse(client.fetchCalls[1].init.body).model, {
     provider: 'old-provider',
     model: 'legacy/model:1',
+    reasoningEffort: 'high',
   })
 })
 
@@ -413,7 +424,11 @@ test('selecting the global-default option saves a null model', async () => {
   const view = await client.mount(component, {})
   await view.change(control(view, '交付席执行模型'), '')
   assert.equal(control(view, '交付席执行模型').props.value, '')
-  assert.equal(maybeControl(view, '思考强度'), null)
+  assert.deepEqual(
+    control(view, '思考深度').props.children.map((option) => view.text(option)),
+    ['跟随默认', '低', '中', '高', '最高'],
+  )
+  assert.equal(control(view, '思考深度').props.value, '')
   await view.click(button(view, '保存'))
   const body = JSON.parse(client.fetchCalls[1].init.body)
   assert.deepEqual(Object.keys(body).sort(), [
@@ -421,10 +436,12 @@ test('selecting the global-default option saves a null model', async () => {
     'handoffRoundThreshold',
     'handoffTokenThreshold',
     'model',
+    'reasoningEffort',
   ])
   assert.deepEqual(body, {
     baseUrl: 'http://127.0.0.1:7788',
     model: null,
+    reasoningEffort: null,
     handoffTokenThreshold: 400000,
     handoffRoundThreshold: 3,
   })
@@ -453,7 +470,7 @@ test('empty catalog shows manual inputs, blocks half-filled model, and maps a fu
   assert.ok(view.find((node) => node?.type === 'legend' && view.text(node) === '手动填写'))
   assert.equal(control(view, 'Provider').props.type, 'text')
   assert.equal(control(view, 'Model').props.type, 'text')
-  assert.equal(control(view, '思考强度').props.type, 'text')
+  assert.equal(control(view, '思考深度').props.type, 'text')
 
   await view.change(control(view, 'Provider'), '  my-provider  ')
   await view.click(button(view, '保存'))
@@ -461,7 +478,7 @@ test('empty catalog shows manual inputs, blocks half-filled model, and maps a fu
   assertText(view, 'Provider 与 Model 需同时填写')
 
   await view.change(control(view, 'Model'), '  my/model:1  ')
-  await view.change(control(view, '思考强度'), '  high  ')
+  await view.change(control(view, '思考深度'), '  high  ')
   await view.click(button(view, '保存'))
   assert.equal(client.fetchCalls.length, 3)
   const body = JSON.parse(client.fetchCalls[1].init.body)
@@ -626,7 +643,7 @@ test('save posts the exact payload, reports success, and re-fetches state', asyn
   await view.change(control(view, 'Agent Hub 服务地址'), '  http://127.0.0.1:9000  ')
   await view.change(control(view, 'Token 阈值'), '500000')
   await view.change(control(view, '轮数阈值'), '4')
-  await view.change(control(view, '思考强度'), 'high')
+  await view.change(control(view, '思考深度'), 'high')
   await view.click(button(view, '保存'))
 
   assert.equal(client.fetchCalls.length, 3)
@@ -639,6 +656,7 @@ test('save posts the exact payload, reports success, and re-fetches state', asyn
   assert.deepEqual(body, {
     baseUrl: 'http://127.0.0.1:9000',
     model: { provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'high' },
+    reasoningEffort: null,
     handoffTokenThreshold: 500000,
     handoffRoundThreshold: 4,
   })
@@ -647,6 +665,7 @@ test('save posts the exact payload, reports success, and re-fetches state', asyn
     'handoffRoundThreshold',
     'handoffTokenThreshold',
     'model',
+    'reasoningEffort',
   ])
   assertText(view, '已保存并立即生效。')
   assert.equal(
@@ -681,6 +700,56 @@ test('save shows the server notice with a persistence prefix when persisted is f
   assertText(view, '已保存并立即生效。')
   assertText(view, '未持久化：配置文件只读')
   assert.equal(client.fetchCalls.length, 3)
+})
+
+test('save reports success when the hub threshold sync succeeds', async () => {
+  const state = makeState()
+  const client = loadClient([
+    jsonResponse(state),
+    jsonResponse({
+      ok: true,
+      config: state.config,
+      status: state.status,
+      persisted: true,
+      notice: '已写入 DSH 配置并立即生效。',
+      hubSync: { attempted: true, synced: true, status: 200, notice: null },
+    }),
+    jsonResponse(state),
+  ])
+  const { component } = getComponent(client.exports)
+  const view = await client.mount(component, {})
+  await view.click(button(view, '保存'))
+  assertText(view, '已保存并立即生效；水位阈值已同步到中台。')
+  assert.equal(
+    view.findAll((node) => node?.type === 'p' && view.text(node).startsWith('中台')).length,
+    0,
+  )
+})
+
+test('save shows a clear warning notice when the hub threshold sync fails', async () => {
+  const state = makeState()
+  const hubNotice =
+    '中台离线或无法连接，阈值未同步（connect ECONNREFUSED）：本地设置已保存，但水位轮转仍以中台的阈值为准；中台恢复后请重新保存。'
+  const client = loadClient([
+    jsonResponse(state),
+    jsonResponse({
+      ok: true,
+      config: state.config,
+      status: state.status,
+      persisted: true,
+      notice: '已写入 DSH 配置并立即生效。',
+      hubSync: { attempted: true, synced: false, status: null, notice: hubNotice },
+    }),
+    jsonResponse(state),
+  ])
+  const { component } = getComponent(client.exports)
+  const view = await client.mount(component, {})
+  await view.click(button(view, '保存'))
+  assertText(view, '已保存并立即生效。')
+  assertText(view, hubNotice)
+  const toast = view.find((node) => node?.props?.className === 'ahb-toast')
+  assert.ok(toast)
+  assert.equal(toast.props['data-kind'], 'warn')
 })
 
 test('save failure shows the server error and does not re-fetch state', async () => {
@@ -724,4 +793,152 @@ test('shows a loading message until the initial state request settles', async ()
   resolveResponse(jsonResponse(makeState()))
   await view.flush()
   assert.notEqual(maybeControl(view, '交付席执行模型'), null)
+})
+
+test('global-default mode keeps reasoning effort visible with follow-default and low/medium/high/max override', async () => {
+  const initial = makeState({ config: { model: null, reasoningEffort: 'max' } })
+  const cleared = makeState({ config: { model: null, reasoningEffort: null } })
+  const client = loadClient([
+    jsonResponse(initial),
+    jsonResponse({
+      ok: true,
+      config: cleared.config,
+      status: cleared.status,
+      persisted: true,
+      notice: null,
+    }),
+    jsonResponse(cleared),
+  ])
+  const { component } = getComponent(client.exports)
+  const view = await client.mount(component, {})
+  const effort = control(view, '思考深度')
+  assert.equal(effort.type, 'select')
+  assert.deepEqual(
+    effort.props.children.map((option) => option.props.value),
+    ['', 'low', 'medium', 'high', 'max'],
+  )
+  assert.deepEqual(
+    effort.props.children.map((option) => view.text(option)),
+    ['跟随默认', '低', '中', '高', '最高'],
+  )
+  assert.equal(effort.props.value, 'max')
+  await view.change(effort, '')
+  await view.click(button(view, '保存'))
+  const body = JSON.parse(client.fetchCalls[1].init.body)
+  assert.equal(body.model, null)
+  assert.equal(body.reasoningEffort, null)
+  assert.equal(control(view, '思考深度').props.value, '')
+
+  const highInitial = makeState({ config: { model: null, reasoningEffort: null } })
+  const highSaved = makeState({ config: { model: null, reasoningEffort: 'high' } })
+  const second = loadClient([
+    jsonResponse(highInitial),
+    jsonResponse({
+      ok: true,
+      config: highSaved.config,
+      status: highSaved.status,
+      persisted: true,
+      notice: null,
+    }),
+    jsonResponse(highSaved),
+  ])
+  const secondView = await second.mount(getComponent(second.exports).component, {})
+  await secondView.change(control(secondView, '思考深度'), 'high')
+  await secondView.click(button(secondView, '保存'))
+  const secondBody = JSON.parse(second.fetchCalls[1].init.body)
+  assert.equal(secondBody.model, null)
+  assert.equal(secondBody.reasoningEffort, 'high')
+})
+
+test('specific model without catalog efforts keeps fallback options and saves the chosen effort', async () => {
+  const initial = makeState({ config: { model: null, reasoningEffort: 'max' } })
+  const updated = makeState({
+    config: {
+      model: { provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'max' },
+      reasoningEffort: null,
+    },
+  })
+  const client = loadClient([
+    jsonResponse(initial),
+    jsonResponse({
+      ok: true,
+      config: updated.config,
+      status: updated.status,
+      persisted: true,
+      notice: null,
+    }),
+    jsonResponse(updated),
+  ])
+  const { component } = getComponent(client.exports)
+  const view = await client.mount(component, {})
+  await view.change(
+    control(view, '交付席执行模型'),
+    JSON.stringify(['deepseek', 'deepseek-chat']),
+  )
+  const effort = control(view, '思考深度')
+  assert.equal(effort.type, 'select')
+  assert.equal(effort.props.value, 'high')
+  assert.deepEqual(
+    effort.props.children.map((option) => option.props.value),
+    ['', 'low', 'medium', 'high', 'max'],
+  )
+  await view.change(effort, 'max')
+  assert.equal(control(view, '思考深度').props.value, 'max')
+  await view.click(button(view, '保存'))
+  const body = JSON.parse(client.fetchCalls[1].init.body)
+  assert.deepEqual(body.model, {
+    provider: 'deepseek',
+    model: 'deepseek-chat',
+    reasoningEffort: 'max',
+  })
+  assert.equal(body.reasoningEffort, null)
+})
+
+test('switching to catalog models without defaultEffort prefers high, then medium, then the first effort', async () => {
+  const catalog = [
+    {
+      id: 'deepseek',
+      name: 'DeepSeek',
+      models: [
+        {
+          id: 'high-available',
+          name: 'High Available',
+          reasoning: { efforts: [{ id: 'low', name: '低' }, { id: 'high', name: '高' }] },
+        },
+        {
+          id: 'medium-only',
+          name: 'Medium Only',
+          reasoning: { efforts: [{ id: 'low', name: '低' }, { id: 'medium', name: '中' }] },
+        },
+        {
+          id: 'low-only',
+          name: 'Low Only',
+          reasoning: { efforts: [{ id: 'low', name: '低' }] },
+        },
+        {
+          id: 'explicit-default',
+          name: 'Explicit Default',
+          reasoning: {
+            efforts: [{ id: 'low', name: '低' }, { id: 'high', name: '高' }],
+            defaultEffort: 'low',
+          },
+        },
+      ],
+    },
+  ]
+  const { view } = await mountWithScript([
+    jsonResponse(makeState({ catalog, config: { model: null, reasoningEffort: null } })),
+  ])
+  for (const [modelId, expected] of [
+    ['high-available', 'high'],
+    ['medium-only', 'medium'],
+    ['low-only', 'low'],
+    ['explicit-default', 'low'],
+  ]) {
+    await view.change(
+      control(view, '交付席执行模型'),
+      JSON.stringify(['deepseek', modelId]),
+    )
+    assert.equal(control(view, '思考深度').props.value, expected, modelId)
+  }
 })

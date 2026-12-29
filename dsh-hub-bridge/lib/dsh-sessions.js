@@ -202,12 +202,15 @@ export class DshSessionService {
         typeof selection.model === 'string' &&
         selection.model !== ''
       ) {
+        const override = this.config?.reasoningEffort
+        const reasoningEffort =
+          typeof override === 'string' && override.trim() !== ''
+            ? override.trim()
+            : selection.reasoningEffort
         return {
           provider: selection.provider,
           model: selection.model,
-          ...(selection.reasoningEffort === undefined
-            ? {}
-            : { reasoningEffort: selection.reasoningEffort }),
+          ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
         }
       }
     } catch (error) {

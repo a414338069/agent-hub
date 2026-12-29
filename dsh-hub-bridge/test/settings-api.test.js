@@ -664,3 +664,189 @@ test('registerSettingsApi is a no-op without connection, and apply wires routes 
     await ctx.dispose()
   }
 })
+
+test('POST config syncs threshold changes to PATCH /api/config and mirrors the hub response', async () => {
+  const ctx = createCtx()
+  ctx.enableConnection()
+  const row = { entry: { options: { id: 'dsh-hub-bridge' } } }
+  const edits = []
+  ctx.configEditor = {
+    configuration: () => [row],
+    async edit(entry, updater) {
+      edits.push(updater({ keep: 1 }, {}))
+      return edits.at(-1)
+    },
+  }
+  const server = await startMockHub({
+    config: { handoff_token_threshold: 100, handoff_round_threshold: 2 },
+  })
+  const bridge = makeBridge(ctx, { baseUrl: server.url })
+  const dispose = registerSettingsApi({
+    ctx,
+    bridge,
+    runtime: { logger: silentLogger(), timeoutMs: 1000 },
+  })
+  try {
+    const response = await send(ctx, SETTINGS_API.config, {
+      method: 'POST',
+      body: { handoffTokenThreshold: 500000, handoffRoundThreshold: 4 },
+    })
+    assert.equal(response.status, 200)
+    const payload = await response.json()
+    assert.equal(payload.ok, true)
+    assert.equal(payload.persisted, true)
+    assert.equal(payload.hubSync.attempted, true)
+    assert.equal(payload.hubSync.synced, true)
+    assert.equal(payload.hubSync.status, 200)
+    assert.equal(payload.hubSync.notice, null)
+    assert.equal(server.config.handoff_token_threshold, 500000)
+    assert.equal(server.config.handoff_round_threshold, 4)
+    assert.equal(bridge.config.handoffTokenThreshold, 500000)
+    assert.equal(bridge.config.handoffRoundThreshold, 4)
+    const patches = server.requests.filter(
+      (item) => item.method === 'PATCH' && item.path === '/api/config',
+    )
+    assert.equal(patches.length, 1)
+    assert.deepEqual(patches[0].body, {
+      handoff_token_threshold: 500000,
+      handoff_round_threshold: 4,
+    })
+    assert.equal(edits.length, 1)
+    assert.equal(edits[0].handoffTokenThreshold, 500000)
+    assert.equal(edits[0].handoffRoundThreshold, 4)
+
+    // Saving without thresholds (for example clearing the model) must not
+    // issue a hub config PATCH.
+    const clear = await send(ctx, SETTINGS_API.config, {
+      method: 'POST',
+      body: { model: null },
+    })
+    const cleared = await clear.json()
+    assert.equal(clear.status, 200)
+    assert.equal(cleared.hubSync.attempted, false)
+    assert.equal(
+      server.requests.filter((item) => item.method === 'PATCH' && item.path === '/api/config')
+        .length,
+      1,
+    )
+  } finally {
+    await dispose()
+    await bridge.stop()
+    await server.close()
+    await ctx.dispose()
+  }
+})
+
+test('POST config keeps local thresholds and reports a clear notice when the hub is offline or does not support /api/config', async () => {
+  const unsupported = await startMockHub({ configUnsupported: true })
+  const ctx = createCtx()
+  ctx.enableConnection()
+  const bridge = makeBridge(ctx, { baseUrl: unsupported.url })
+  const dispose = registerSettingsApi({
+    ctx,
+    bridge,
+    runtime: { logger: silentLogger(), timeoutMs: 1000 },
+  })
+  try {
+    let response = await send(ctx, SETTINGS_API.config, {
+      method: 'POST',
+      body: { handoffTokenThreshold: 12345 },
+    })
+    assert.equal(response.status, 200)
+    let payload = await response.json()
+    assert.equal(payload.ok, true)
+    assert.equal(payload.config.handoffTokenThreshold, 12345)
+    assert.equal(payload.hubSync.attempted, true)
+    assert.equal(payload.hubSync.synced, false)
+    assert.equal(payload.hubSync.status, 404)
+    assert.match(payload.hubSync.notice, /不支持 \/api\/config/)
+    assert.match(payload.hubSync.notice, /should_rotate/)
+    assert.equal(bridge.config.handoffTokenThreshold, 12345)
+
+    // Offline hub: local config still applies, but the response carries the
+    // explicit unsynced notice so the operator knows rotation uses hub state.
+    await unsupported.close()
+    response = await send(ctx, SETTINGS_API.config, {
+      method: 'POST',
+      body: { handoffRoundThreshold: 6 },
+    })
+    assert.equal(response.status, 200)
+    payload = await response.json()
+    assert.equal(payload.config.handoffRoundThreshold, 6)
+    assert.equal(payload.hubSync.attempted, true)
+    assert.equal(payload.hubSync.synced, false)
+    assert.equal(payload.hubSync.status, null)
+    assert.match(payload.hubSync.notice, /离线或无法连接/)
+    assert.match(payload.hubSync.notice, /以中台的阈值为准/)
+    assert.equal(bridge.config.handoffRoundThreshold, 6)
+  } finally {
+    await dispose()
+    await bridge.stop()
+    await ctx.dispose()
+  }
+})
+
+test('POST config accepts, validates, persists, and clears the top-level reasoningEffort', async () => {
+  const ctx = createCtx()
+  ctx.enableConnection()
+  const row = { entry: { options: { id: 'dsh-hub-bridge' } } }
+  const edits = []
+  ctx.configEditor = {
+    configuration: () => [row],
+    async edit(entry, updater) {
+      edits.push(updater({ keep: 1 }, {}))
+      return edits.at(-1)
+    },
+  }
+  const bridge = makeBridge(ctx)
+  const dispose = registerSettingsApi({ ctx, bridge, runtime: { logger: silentLogger() } })
+  try {
+    let response = await send(ctx, SETTINGS_API.config, {
+      method: 'POST',
+      body: { model: null, reasoningEffort: 'max' },
+    })
+    assert.equal(response.status, 200)
+    let payload = await response.json()
+    assert.equal(payload.ok, true)
+    assert.equal(payload.persisted, true)
+    assert.equal(payload.config.model, null)
+    assert.equal(payload.config.reasoningEffort, 'max')
+    assert.equal(bridge.config.reasoningEffort, 'max')
+    assert.equal(edits.length, 1)
+    assert.equal(edits[0].keep, 1)
+    assert.equal(edits[0].reasoningEffort, 'max')
+
+    const state = await (await send(ctx, SETTINGS_API.state)).json()
+    assert.equal(state.config.reasoningEffort, 'max')
+
+    for (const invalid of ['turbo', 'LOW', 7, [], {}]) {
+      response = await send(ctx, SETTINGS_API.config, {
+        method: 'POST',
+        body: { reasoningEffort: invalid },
+      })
+      assert.equal(response.status, 400, JSON.stringify(invalid))
+      payload = await response.json()
+      assert.match(
+        payload.error.message,
+        /reasoningEffort must be null or one of low, medium, high, max/,
+      )
+    }
+    assert.equal(bridge.config.reasoningEffort, 'max', 'invalid values leave config untouched')
+    assert.equal(edits.length, 1)
+
+    response = await send(ctx, SETTINGS_API.config, {
+      method: 'POST',
+      body: { reasoningEffort: null },
+    })
+    assert.equal(response.status, 200)
+    payload = await response.json()
+    assert.equal(payload.config.reasoningEffort, null)
+    assert.equal(edits.length, 2)
+    assert.equal(edits[1].reasoningEffort, null)
+    assert.equal(bridge.config.reasoningEffort, null)
+  } finally {
+    await dispose()
+    await bridge.stop()
+    await ctx.dispose()
+  }
+})

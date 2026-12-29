@@ -7,8 +7,9 @@ use serde_json::{Value, json};
 use support::*;
 use tokio::time::{Instant, sleep, timeout};
 
-const CLIENT_KINDS: [&str; 6] = [
+const CLIENT_KINDS: [&str; 7] = [
     "dsh_bridge",
+    "pi_bridge",
     "dashboard",
     "panel",
     "wait",
@@ -175,8 +176,8 @@ fn sum_of(by_client: &Value) -> u64 {
         .unwrap_or_else(|| panic!("sse_subscribers_by_client must be an object: {by_client}"));
     assert_eq!(
         object.len(),
-        6,
-        "sse_subscribers_by_client must carry all six kinds: {by_client}"
+        7,
+        "sse_subscribers_by_client must carry all seven kinds: {by_client}"
     );
     object
         .values()
@@ -214,7 +215,7 @@ fn assert_snapshot_invariants(frame: &RawBlock) -> Value {
     let sum = sum_of(by_client);
     assert_eq!(
         total, sum,
-        "sse_subscribers must equal the sum of the six kinds: {data}"
+        "sse_subscribers must equal the sum of the seven kinds: {data}"
     );
     value
 }
@@ -325,7 +326,7 @@ async fn subscribers_changed_does_not_touch_timeline_events_or_latest_event_id()
     drain_backlog(&mut dashboard).await;
 
     let mut dashboard_frames: Vec<RawBlock> = Vec::new();
-    for kind in ["dsh_bridge", "panel", "desktop"] {
+    for kind in ["dsh_bridge", "pi_bridge", "panel", "desktop"] {
         let stream = RawSse::open(http, &format!("/api/events?client={kind}")).await;
         wait_status(http, |status| {
             status["sse_subscribers_by_client"][kind] == 1
@@ -407,10 +408,12 @@ async fn other_wait_and_dsh_bridge_streams_never_receive_subscribers_changed() {
     let mut other = RawSse::open(http, "/api/events").await;
     let mut wait_stream = RawSse::open(http, "/api/events?client=wait").await;
     let mut bridge = RawSse::open(http, "/api/events?client=dsh_bridge").await;
+    let mut pi_bridge = RawSse::open(http, "/api/events?client=pi_bridge").await;
     wait_status(http, |status| {
         status["sse_subscribers_by_client"]["other"] == 1
             && status["sse_subscribers_by_client"]["wait"] == 1
             && status["sse_subscribers_by_client"]["dsh_bridge"] == 1
+            && status["sse_subscribers_by_client"]["pi_bridge"] == 1
     })
     .await;
 
@@ -418,6 +421,7 @@ async fn other_wait_and_dsh_bridge_streams_never_receive_subscribers_changed() {
         ("other", &mut other),
         ("wait", &mut wait_stream),
         ("dsh_bridge", &mut bridge),
+        ("pi_bridge", &mut pi_bridge),
     ] {
         while let Some(block) = stream.next_data_block(Duration::from_millis(150)).await {
             assert_ne!(
@@ -447,6 +451,7 @@ async fn other_wait_and_dsh_bridge_streams_never_receive_subscribers_changed() {
         ("other", &mut other),
         ("wait", &mut wait_stream),
         ("dsh_bridge", &mut bridge),
+        ("pi_bridge", &mut pi_bridge),
     ] {
         let blocks = collect_blocks(stream, Duration::from_millis(400)).await;
         for block in &blocks {
@@ -460,11 +465,12 @@ async fn other_wait_and_dsh_bridge_streams_never_receive_subscribers_changed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn desktop_client_counts_as_desktop_and_total_equals_sum_of_six_kinds() {
+async fn desktop_client_counts_as_desktop_and_total_equals_sum_of_seven_kinds() {
     let server = TestServer::start().await;
     let http = &server.http;
 
     let _bridge = RawSse::open(http, "/api/events?client=dsh_bridge").await;
+    let _pi_bridge = RawSse::open(http, "/api/events?client=pi_bridge").await;
     let mut dashboard = RawSse::open(http, "/api/events?client=dashboard").await;
     let _panel = RawSse::open(http, "/api/events?client=panel").await;
     let _wait = RawSse::open(http, "/api/events?client=wait").await;
@@ -473,17 +479,21 @@ async fn desktop_client_counts_as_desktop_and_total_equals_sum_of_six_kinds() {
 
     let status = wait_status(http, |status| {
         let by_client = &status["sse_subscribers_by_client"];
-        CLIENT_KINDS.iter().all(|kind| by_client[*kind] == 1) && status["sse_subscribers"] == 6
+        CLIENT_KINDS.iter().all(|kind| by_client[*kind] == 1) && status["sse_subscribers"] == 7
     })
     .await;
     assert_eq!(
         status["sse_subscribers_by_client"]["desktop"], 1,
         "desktop must be counted as its own kind: {status}"
     );
-    assert_eq!(status["sse_subscribers"], 6, "status: {status}");
+    assert_eq!(
+        status["sse_subscribers_by_client"]["pi_bridge"], 1,
+        "pi_bridge must be counted separately from dsh_bridge: {status}"
+    );
+    assert_eq!(status["sse_subscribers"], 7, "status: {status}");
     assert_eq!(
         sum_of(&status["sse_subscribers_by_client"]),
-        6,
+        7,
         "status: {status}"
     );
 
@@ -494,10 +504,132 @@ async fn desktop_client_counts_as_desktop_and_total_equals_sum_of_six_kinds() {
         status["sse_subscribers_by_client"]["desktop"] == 0
     })
     .await;
-    assert_eq!(after["sse_subscribers"], 5, "status: {after}");
+    assert_eq!(after["sse_subscribers"], 6, "status: {after}");
     assert_eq!(
         sum_of(&after["sse_subscribers_by_client"]),
-        5,
+        6,
         "status: {after}"
     );
+}
+
+async fn next_event_type(stream: &mut RawSse, event_type: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for SSE event {event_type}"
+        );
+        let Some(block) = stream.next_data_block(remaining).await else {
+            panic!("SSE stream ended before event {event_type}");
+        };
+        if block.event.as_deref() == Some("subscribers_changed") {
+            continue;
+        }
+        let Some(data) = block.data.as_deref() else {
+            continue;
+        };
+        let value: Value = serde_json::from_str(data).expect("SSE data must be JSON");
+        if value.get("event_type").and_then(Value::as_str) == Some(event_type) {
+            return value;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn decision_escalated_to_human_streams_to_dashboard_and_panel_and_updates_tier_counts() {
+    let repo = GitRepo::new();
+    let server = TestServer::start().await;
+    let http = &server.http;
+    let repo_path = repo.repo.to_string_lossy().into_owned();
+    let initiative = create_locked_initiative(http, &repo_path).await;
+    let initiative_id = initiative["id"].as_i64().expect("initiative id");
+    let package = add_work_package(http, initiative_id, "SSE-ESCALATE").await;
+    let package_id = package["id"].as_i64().expect("package id");
+    let _ = claim_and_commit(http, &repo, &package).await;
+
+    // A technical execution anomaly is routed to the architect tier first.
+    let (status, decision) = http
+        .post(
+            &format!("/api/work-packages/{package_id}/escalate"),
+            Some(json!({
+                "kind": "execution_anomaly",
+                "anomaly": "error",
+                "detail": "构建环境坏了：CI runner 无法启动",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{decision}");
+    assert_eq!(decision["owner_tier"], "ARCHITECT");
+    let decision_id = decision["id"].as_i64().expect("decision id");
+
+    let (_, before) = http.get("/api/status").await;
+    assert_eq!(before["decisions"]["open_human"], 0);
+    assert_eq!(before["decisions"]["open_architect"], 1);
+    let latest = before["latest_event_id"]
+        .as_i64()
+        .expect("timeline event cursor");
+    let mut dashboard = RawSse::open(
+        http,
+        &format!("/api/events?client=dashboard&after_id={latest}"),
+    )
+    .await;
+    let mut panel = RawSse::open(
+        http,
+        &format!("/api/events?client=panel&after_id={latest}"),
+    )
+    .await;
+    wait_status(http, |status| {
+        status["sse_subscribers_by_client"]["dashboard"] == 1
+            && status["sse_subscribers_by_client"]["panel"] == 1
+    })
+    .await;
+
+    let (status, escalated) = http
+        .post(
+            &format!("/api/decisions/{decision_id}/escalate"),
+            Some(json!({
+                "human_summary": "构建环境坏了，技术项需要主人拍板",
+                "impact": "工作包保持阻塞，等待主人裁决后才能继续推进",
+                "why_human": "需要主人决定是否修复 CI 环境或取消交付",
+                "options": ["修复 CI 后继续", "取消工作包"],
+                "architect_advice": "建议先修复 CI 环境后继续",
+                "option_effects": {"修复 CI 后继续": "恢复推进", "取消工作包": "停止交付"},
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{escalated}");
+    assert_eq!(escalated["owner_tier"], "HUMAN");
+    assert_eq!(escalated["escalated_from_tier"], "ARCHITECT");
+
+    for (label, stream) in [("dashboard", &mut dashboard), ("panel", &mut panel)] {
+        let event = next_event_type(stream, "decision_escalated_to_human").await;
+        assert_eq!(
+            event["work_package_id"],
+            json!(package_id),
+            "{label} escalation event must carry the work package id"
+        );
+        assert!(
+            event["id"].as_i64().is_some_and(|id| id > 0),
+            "{label} escalation event must carry a timeline id: {event}"
+        );
+        assert_eq!(event["actor"], "architect");
+        assert_eq!(event["payload"]["owner_tier"], "HUMAN");
+        assert_eq!(event["payload"]["escalated_from_tier"], "ARCHITECT");
+        assert_eq!(event["payload"]["decision_id"], json!(decision_id));
+        assert_eq!(
+            event["payload"]["human_brief"]["summary"],
+            "构建环境坏了，技术项需要主人拍板"
+        );
+        assert_eq!(
+            event["payload"]["human_brief"]["option_effects"]["修复 CI 后继续"],
+            "恢复推进"
+        );
+    }
+
+    let after = wait_status(http, |status| {
+        status["decisions"]["open_human"] == 1 && status["decisions"]["open_architect"] == 0
+    })
+    .await;
+    assert_eq!(after["decisions"]["open"], 1, "{after}");
 }

@@ -132,7 +132,7 @@ async fn mcp_stdio_handshake_proxies_all_tools_and_reports_errors() {
 
     let list = mcp.request(2, "tools/list", json!({})).await;
     let tools = list["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 12);
     let names: HashSet<&str> = tools
         .iter()
         .map(|tool| tool["name"].as_str().expect("tool name"))
@@ -148,9 +148,26 @@ async fn mcp_stdio_handshake_proxies_all_tools_and_reports_errors() {
         "hub_review_work_package",
         "hub_create_decision",
         "hub_list_decisions",
+        "hub_handle_technical_decision",
         "hub_complete_initiative",
     ]);
     assert_eq!(names, expected);
+    let technical_tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "hub_handle_technical_decision")
+        .expect("technical decision tool definition");
+    let technical_description = technical_tool["description"].as_str().unwrap();
+    assert!(technical_description.contains("retry the work package with guidance"));
+    assert!(technical_description.contains("escalate the decision to the owner"));
+    assert!(technical_description.contains("HTTP 403"));
+    assert_eq!(
+        technical_tool["inputSchema"]["required"],
+        json!(["decision_id", "action"])
+    );
+    assert_eq!(
+        technical_tool["inputSchema"]["properties"]["action"]["enum"],
+        json!(["retry_with_guidance", "escalate_to_human"])
+    );
     let upsert_tool = tools
         .iter()
         .find(|tool| tool["name"] == "hub_upsert_work_packages")

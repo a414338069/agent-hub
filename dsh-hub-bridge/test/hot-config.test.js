@@ -79,12 +79,24 @@ test('normalizeConfig normalizes and validates the optional model override', () 
   const config = normalizeConfig({ model })
   assert.deepEqual(config.model, model)
   assert.ok(Object.isFrozen(config))
+
+  assert.equal(normalizeConfig().reasoningEffort, null)
+  assert.equal(normalizeConfig({ reasoningEffort: null }).reasoningEffort, null)
+  assert.equal(normalizeConfig({ reasoningEffort: '  ' }).reasoningEffort, null)
+  for (const effort of ['low', 'medium', 'high', 'max']) {
+    assert.equal(normalizeConfig({ reasoningEffort: ` ${effort} ` }).reasoningEffort, effort)
+  }
+  for (const invalid of ['turbo', 'LOW', 7, [], {}]) {
+    assert.throws(() => normalizeConfig({ reasoningEffort: invalid }), {
+      name: 'TypeError',
+      message: 'reasoningEffort must be null or one of low, medium, high, max',
+    })
+  }
 })
 
-test('updateConfig applies a lower handoff threshold on the very next rotation sample and getStatus reports the connection', async () => {
+test('local updateConfig alone never rotates; the hub /api/config threshold is the single source and getStatus reports the connection', async () => {
   const { server, ctx, bridge, sessionId, agent } = await createClaimedFixture()
   try {
-    server.shouldRotate = () => false
     ctx.setTokens(sessionId, 100)
     await ctx.emit('session/event', agent.session, {
       type: 'turn/end',
@@ -105,7 +117,22 @@ test('updateConfig applies a lower handoff threshold on the very next rotation s
       turn: 2,
       reason: { kind: 'completed' },
     })
-    assert.equal(ctx.followups.length, 2, 'the next sample must use the new threshold')
+    assert.equal(
+      ctx.followups.length,
+      1,
+      'a local-only threshold drift must not trigger rotation; the hub should_rotate is authoritative',
+    )
+
+    const patched = await bridge.client.request('PATCH', '/api/config', {
+      body: { handoff_token_threshold: 100 },
+    })
+    assert.equal(patched.handoff_token_threshold, 100)
+    await ctx.emit('session/event', agent.session, {
+      type: 'turn/end',
+      turn: 3,
+      reason: { kind: 'completed' },
+    })
+    assert.equal(ctx.followups.length, 2, 'the hub threshold must drive the next rotation sample')
     const prompt = ctx.followups[1].message.content[0].text
     assert.ok(prompt.includes('hub_save_handoff'))
     assert.ok(prompt.includes('totalTokens=100'))
@@ -204,6 +231,10 @@ test('updateConfig rejects invalid patches without changing state and is frozen 
       () => bridge.updateConfig({ model: { provider: 'p', model: 'm', reasoningEffort: 7 } }),
       /reasoningEffort/,
     )
+    assert.throws(
+      () => bridge.updateConfig({ reasoningEffort: 'turbo' }),
+      /reasoningEffort must be null or one of low, medium, high, max/,
+    )
     for (const invalid of ['bad', [], null]) {
       assert.throws(() => bridge.updateConfig(invalid), {
         name: 'TypeError',
@@ -222,6 +253,7 @@ test('updateConfig rejects invalid patches without changing state and is frozen 
 
     const valid = bridge.updateConfig({
       model: { provider: ' magpie ', model: ' group/deepseek-flash ', reasoningEffort: 'high' },
+      reasoningEffort: 'max',
       handoffTokenThreshold: 12,
       handoffRoundThreshold: 2,
     })
@@ -231,6 +263,7 @@ test('updateConfig rejects invalid patches without changing state and is frozen 
       model: 'group/deepseek-flash',
       reasoningEffort: 'high',
     })
+    assert.equal(bridge.config.reasoningEffort, 'max')
     assert.equal(bridge.config.handoffTokenThreshold, 12)
     assert.equal(bridge.config.handoffRoundThreshold, 2)
     assert.equal(bridge.sessions.config, bridge.config)

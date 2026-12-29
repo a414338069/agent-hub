@@ -1,6 +1,17 @@
 import { HubHttpError } from './http.js'
 import { buildRotationText } from './messages.js'
 
+// A package in any of these states must never receive a waterline handoff
+// prompt: the delivery seat is not expected to work (or may no longer work),
+// and a late prompt would race the resolved decision / terminal cleanup.
+export const ROTATION_BLOCKED_STATUSES = Object.freeze([
+  'BLOCKED_ON_HUMAN',
+  'PAUSED',
+  'DONE',
+  'CANCELLED',
+])
+const ROTATION_BLOCKED = new Set(ROTATION_BLOCKED_STATUSES)
+
 /**
  * Waterline policy for one delivery-seat session at a submission/completion
  * boundary. `promptedSessions` is the durable in-process guard that ensures the
@@ -36,9 +47,12 @@ export class RotationManager {
   }
 
   /**
-   * Measure tokens, report the new waterline, then decide using the server's
-   * `should_rotate` OR the local configured thresholds. Called after every
-   * hub_submit response and after every completed turn boundary.
+   * Measure tokens, report the new waterline, then decide using ONLY the
+   * server's `should_rotate`. The hub's persisted /api/config thresholds are
+   * the single source of truth; local config is a display mirror and must not
+   * trigger rotation on its own (no min/max split brain). Note that a hub
+   * predating should_rotate simply never rotates rather than guessing locally.
+   * Called after every hub_submit response and completed turn boundary.
    */
   async sampleAndMaybePrompt({
     workPackage,
@@ -50,6 +64,19 @@ export class RotationManager {
   }) {
     if (!workPackage || !sessionId) return { skipped: 'missing-identity' }
     if (this.archivedSessions.has(sessionId)) return { skipped: 'archived' }
+    let current = workPackage
+    try {
+      const fresh = await this.client.get(`/api/work-packages/${workPackage.id}`, { signal })
+      if (fresh && typeof fresh === 'object') current = fresh
+    } catch (error) {
+      if (error instanceof HubHttpError && error.status === 404) {
+        return { skipped: 'inactive' }
+      }
+      throw error
+    }
+    if (ROTATION_BLOCKED.has(current.status)) {
+      return { skipped: 'status', status: current.status }
+    }
 
     const sessionObject = session ?? this.sessions.getSession(sessionId, agent)
     const tokenUsed = this.sessions.measureTokens(sessionObject)
@@ -81,9 +108,7 @@ export class RotationManager {
       tokenUsed ?? (Number.isFinite(recordedTokens) && recordedTokens >= 0 ? recordedTokens : 0)
     const rounds = Number(record.rounds_in_session) || 0
     const byServer = Boolean(listing?.should_rotate)
-    const byTokens = tokens >= this.config.handoffTokenThreshold
-    const byRounds = rounds >= this.config.handoffRoundThreshold
-    if (!byServer && !byTokens && !byRounds) {
+    if (!byServer) {
       return { prompted: false, tokenUsed: tokens, rounds }
     }
     if (this.promptedSessions.has(sessionId)) {
@@ -93,8 +118,8 @@ export class RotationManager {
     const reason = {
       boundary,
       serverShouldRotate: byServer,
-      tokensAtOrAboveThreshold: byTokens,
-      roundsAtOrAboveThreshold: byRounds,
+      tokensAtOrAboveThreshold: tokens >= this.config.handoffTokenThreshold,
+      roundsAtOrAboveThreshold: rounds >= this.config.handoffRoundThreshold,
     }
     this.promptedSessions.add(sessionId)
     this.onPrompting?.({ workPackageId: workPackage.id, sessionId, tokenUsed: tokens, rounds, reason })

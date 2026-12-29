@@ -19,6 +19,12 @@ pub struct HarnessEnv {
     /// Injected by tests (and smoke runs leave it `None`); production resolves it
     /// from the Windows uninstall registry. Never falls back to a global npm shim.
     pub dsh_cli_path: Option<PathBuf>,
+    /// Effective Pi Coding Agent directory: `PI_CODING_AGENT_DIR`, the
+    /// `pi_agent_dir` preference (applied by the server through
+    /// [`Self::with_pi_agent_dir`]) or `<home>/.pi/agent`.
+    pub pi_agent_dir: PathBuf,
+    /// Detected `pi` CLI on `PATH`; injected by tests, `None` in smoke runs.
+    pub pi_cli_path: Option<PathBuf>,
 }
 
 impl HarnessEnv {
@@ -31,14 +37,18 @@ impl HarnessEnv {
         hub_url: impl Into<String>,
         prefs_path: impl Into<PathBuf>,
     ) -> Self {
+        let home_dir = home_dir.into();
+        let pi_agent_dir = Self::default_pi_agent_dir(&home_dir);
         Self {
-            home_dir: home_dir.into(),
+            home_dir,
             local_appdata: local_appdata.into(),
             dsh_home,
             cli_path: cli_path.into(),
             hub_url: hub_url.into(),
             prefs_path: prefs_path.into(),
             dsh_cli_path: None,
+            pi_agent_dir,
+            pi_cli_path: None,
         }
     }
 
@@ -48,12 +58,30 @@ impl HarnessEnv {
         self
     }
 
+    /// Override the effective Pi Agent directory (tests and explicit callers).
+    pub fn with_pi_agent_dir(mut self, pi_agent_dir: Option<PathBuf>) -> Self {
+        if let Some(dir) = pi_agent_dir {
+            self.pi_agent_dir = dir;
+        }
+        self
+    }
+
+    /// Override the detected `pi` CLI path (tests and explicit callers).
+    pub fn with_pi_cli_path(mut self, pi_cli_path: Option<PathBuf>) -> Self {
+        self.pi_cli_path = pi_cli_path;
+        self
+    }
+
     /// Pure resolution from injected inputs (no filesystem access except through `exists`).
     ///
     /// Resolution order for `dsh_home`: explicit value, `DSH_HOME` value,
     /// `D:\dsh_home` when `exists` reports it, then `<home>/.dsh`.
     /// Resolution order for the CLI binary: `<dir of current_exe>/agent-hub[.exe]`,
     /// then `<local_appdata>/Programs/agent-hub/agent-hub[.exe]`.
+    ///
+    /// Resolution order for `pi_agent_dir`: `PI_CODING_AGENT_DIR` value, then
+    /// `<home>/.pi/agent`. The `pi_agent_dir` preference is layered on top by
+    /// the server request resolution. The `pi` CLI is looked up on `PATH`.
     #[allow(clippy::too_many_arguments)]
     pub fn detect(
         hub_url: impl Into<String>,
@@ -63,10 +91,14 @@ impl HarnessEnv {
         current_exe: Option<PathBuf>,
         env_home: Option<OsString>,
         env_local_appdata: Option<OsString>,
+        env_pi_agent_dir: Option<OsString>,
+        env_path: Option<OsString>,
         exists: &dyn Fn(&Path) -> bool,
     ) -> (Self, bool) {
         let home_dir = Self::resolve_home(env_home);
         let local_appdata = Self::resolve_local_appdata(env_local_appdata, &home_dir);
+        let pi_agent_dir = Self::resolve_pi_agent_dir(None, env_pi_agent_dir, &home_dir);
+        let pi_cli_path = Self::resolve_pi_cli_path(env_path, exists);
         // Probe the well-known `D:\dsh_home` location only when neither an
         // explicit value nor the `DSH_HOME` variable decides the result, so
         // callers that pin the directory never touch that host path.
@@ -86,6 +118,8 @@ impl HarnessEnv {
             hub_url: hub_url.into(),
             prefs_path,
             dsh_cli_path: None,
+            pi_agent_dir,
+            pi_cli_path,
         };
         (env, cli_exists)
     }
@@ -159,12 +193,55 @@ impl HarnessEnv {
         db_path.with_file_name("harness-prefs.json")
     }
 
+    /// Default Pi Agent directory below the user home (`~/.pi/agent`).
+    pub fn default_pi_agent_dir(home_dir: &Path) -> PathBuf {
+        home_dir.join(".pi").join("agent")
+    }
+
+    /// Pure resolution of the Pi Agent directory: explicit override (prefs or
+    /// request), then `PI_CODING_AGENT_DIR`, then `<home>/.pi/agent`.
+    pub fn resolve_pi_agent_dir(
+        explicit: Option<PathBuf>,
+        env_var: Option<OsString>,
+        home_dir: &Path,
+    ) -> PathBuf {
+        if let Some(explicit) = explicit {
+            return explicit;
+        }
+        if let Some(value) = env_var.filter(|value| !value.is_empty()) {
+            return PathBuf::from(value);
+        }
+        Self::default_pi_agent_dir(home_dir)
+    }
+
+    /// Locate the `pi` CLI by scanning the `PATH` entries for the
+    /// platform-appropriate executable names. Only existence is checked.
+    pub fn resolve_pi_cli_path(
+        env_path: Option<OsString>,
+        exists: &dyn Fn(&Path) -> bool,
+    ) -> Option<PathBuf> {
+        let env_path = env_path.filter(|value| !value.is_empty())?;
+        for directory in std::env::split_paths(&env_path) {
+            if directory.as_os_str().is_empty() {
+                continue;
+            }
+            for name in pi_cli_file_names() {
+                let candidate = directory.join(name);
+                if exists(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
+
     /// `--smoke` isolated environment rooted under `<data_dir>/smoke-harness/`.
     /// No directories are created.
     pub fn for_smoke(data_dir: &Path, db_path: &Path, hub_url: impl Into<String>) -> Self {
         let root = data_dir.join("smoke-harness");
         let home_dir = root.join("home");
         let local_appdata = home_dir.join("AppData").join("Local");
+        let pi_agent_dir = Self::default_pi_agent_dir(&home_dir);
         let cli_path = local_appdata
             .join("Programs")
             .join("agent-hub")
@@ -177,6 +254,8 @@ impl HarnessEnv {
             hub_url: hub_url.into(),
             prefs_path: Self::prefs_path_for(db_path),
             dsh_cli_path: None,
+            pi_agent_dir,
+            pi_cli_path: None,
         }
     }
 
@@ -201,6 +280,8 @@ impl HarnessEnv {
         #[cfg(not(target_os = "macos"))]
         let env_local_appdata = std::env::var_os("LOCALAPPDATA");
         let env_dsh_home = std::env::var_os("DSH_HOME");
+        let env_pi_agent_dir = std::env::var_os("PI_CODING_AGENT_DIR");
+        let env_path = std::env::var_os("PATH");
         let current_exe = std::env::current_exe().ok();
         let (mut env, cli_exists) = Self::detect(
             hub_url,
@@ -210,6 +291,8 @@ impl HarnessEnv {
             current_exe,
             env_home,
             env_local_appdata,
+            env_pi_agent_dir,
+            env_path,
             &|path| path.exists(),
         );
         env.dsh_cli_path = probe_dsh_cli_path();
@@ -227,6 +310,18 @@ impl HarnessEnv {
 
 fn cli_file_name() -> String {
     format!("agent-hub{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// Candidate executable names for the `pi` CLI, in lookup order.
+fn pi_cli_file_names() -> &'static [&'static str] {
+    #[cfg(windows)]
+    {
+        &["pi.cmd", "pi.exe", "pi.bat", "pi"]
+    }
+    #[cfg(not(windows))]
+    {
+        &["pi"]
+    }
 }
 
 /// InstallLocation of the official DSH Desktop entry (`DisplayName` equal to

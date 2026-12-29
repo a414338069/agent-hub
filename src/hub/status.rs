@@ -55,17 +55,32 @@ impl Hub {
 
         let mut decisions = DecisionCounts::default();
         {
-            let mut statement = self
-                .conn
-                .prepare("SELECT status, COUNT(*) FROM decisions GROUP BY status")?;
+            let mut statement = self.conn.prepare(
+                "SELECT status, owner_tier, COUNT(*) FROM decisions GROUP BY status, owner_tier",
+            )?;
             let rows = statement.query_map([], |row| {
-                Ok((row.get::<_, DecisionStatus>(0)?, row.get::<_, i64>(1)?))
+                Ok((
+                    row.get::<_, DecisionStatus>(0)?,
+                    row.get::<_, OwnerTier>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
             })?;
             for row in rows {
-                let (status, count) = row?;
+                let (status, tier, count) = row?;
                 let count = count_u32(count);
                 match status {
-                    DecisionStatus::Open => decisions.open = count,
+                    DecisionStatus::Open => {
+                        decisions.open = decisions.open.saturating_add(count);
+                        match tier {
+                            OwnerTier::Human => {
+                                decisions.open_human = decisions.open_human.saturating_add(count)
+                            }
+                            OwnerTier::Architect => {
+                                decisions.open_architect =
+                                    decisions.open_architect.saturating_add(count)
+                            }
+                        }
+                    }
                     DecisionStatus::Resolved => decisions.resolved = count,
                 }
             }

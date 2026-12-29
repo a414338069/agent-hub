@@ -1,12 +1,15 @@
 export const DEFAULT_CONFIG = Object.freeze({
   baseUrl: 'http://127.0.0.1:7788',
   model: null,
+  reasoningEffort: null,
   handoffTokenThreshold: 400_000,
   handoffRoundThreshold: 3,
   heartbeatIntervalMs: 30_000,
   reconnectBaseDelayMs: 500,
   reconnectMaxDelayMs: 30_000,
 })
+
+export const TOP_LEVEL_REASONING_EFFORTS = Object.freeze(['low', 'medium', 'high', 'max'])
 
 function positiveInteger(value, name) {
   if (!Number.isSafeInteger(value) || value <= 0) {
@@ -38,6 +41,19 @@ export function normalizeModel(value) {
     if (effort !== '') result.reasoningEffort = effort
   }
   return Object.freeze(result)
+}
+
+export function normalizeReasoningEffort(value) {
+  if (value === undefined || value === null) return null
+  if (typeof value !== 'string') {
+    throw new TypeError('reasoningEffort must be null or one of low, medium, high, max')
+  }
+  const effort = value.trim()
+  if (effort === '') return null
+  if (!TOP_LEVEL_REASONING_EFFORTS.includes(effort)) {
+    throw new TypeError('reasoningEffort must be null or one of low, medium, high, max')
+  }
+  return effort
 }
 
 export function normalizeConfig(input = {}) {
@@ -72,6 +88,7 @@ export function normalizeConfig(input = {}) {
     throw new TypeError('reconnectMaxDelayMs must be >= reconnectBaseDelayMs')
   }
   config.model = normalizeModel(config.model)
+  config.reasoningEffort = normalizeReasoningEffort(config.reasoningEffort)
 
   return Object.freeze(config)
 }

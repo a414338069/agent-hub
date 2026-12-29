@@ -50,6 +50,16 @@ try {
         'dsh-hub-bridge\client.js'
         'dsh-hub-bridge\README.md'
         'dsh-hub-bridge\lib\bridge.js'
+        'pi-hub-bridge\package.json'
+        'pi-hub-bridge\README.md'
+        'pi-hub-bridge\index.js'
+        'pi-hub-bridge\worker.mjs'
+        'pi-hub-bridge\lib\config.js'
+        'pi-hub-bridge\lib\http.js'
+        'pi-hub-bridge\lib\messages.js'
+        'pi-hub-bridge\lib\rpc-client.js'
+        'pi-hub-bridge\lib\sse.js'
+        'pi-hub-bridge\lib\usage.js'
     )
     foreach ($relative in $requiredPayload) {
         $required = Join-Path $resolvedStage $relative
@@ -61,6 +71,10 @@ try {
         $excludedPath = Join-Path $resolvedStage "dsh-hub-bridge\$excluded"
         if (Test-Path -LiteralPath $excludedPath) {
             throw "stage contains excluded bridge directory: $excludedPath"
+        }
+        $piExcludedPath = Join-Path $resolvedStage "pi-hub-bridge\$excluded"
+        if (Test-Path -LiteralPath $piExcludedPath) {
+            throw "stage contains excluded Pi bridge directory: $piExcludedPath"
         }
     }
     $issPath = Join-Path $PSScriptRoot 'agent-hub.iss'

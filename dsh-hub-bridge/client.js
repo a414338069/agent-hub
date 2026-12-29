@@ -146,26 +146,51 @@
     return null
   }
 
+  const FALLBACK_EFFORTS = [
+    { id: 'low', name: '低' },
+    { id: 'medium', name: '中' },
+    { id: 'high', name: '高' },
+    { id: 'max', name: '最高' },
+  ]
+
   function effortsOf(model) {
     const efforts = model?.reasoning?.efforts
-    return Array.isArray(efforts) ? efforts : []
+    return Array.isArray(efforts) && efforts.length > 0 ? efforts : []
   }
 
+  // Catalog metadata wins when present. Otherwise never fall into `low` by
+  // default: prefer high, then medium, then the first declared effort.
   function defaultEffort(model) {
     const efforts = effortsOf(model)
-    if (efforts.length === 0) return ''
+    const source = efforts.length > 0 ? efforts : FALLBACK_EFFORTS
     const preferred = model?.reasoning?.defaultEffort
-    if (preferred && efforts.some((entry) => entry.id === preferred)) return preferred
-    return efforts[0].id
+    if (
+      typeof preferred === 'string' &&
+      preferred !== '' &&
+      source.some((entry) => entry.id === preferred)
+    ) {
+      return preferred
+    }
+    for (const candidate of ['high', 'medium']) {
+      if (source.some((entry) => entry.id === candidate)) return candidate
+    }
+    return source[0].id
   }
 
   function initialEffort(model, configuredEffort) {
     const efforts = effortsOf(model)
-    if (efforts.length === 0) return ''
-    if (configuredEffort && efforts.some((entry) => entry.id === configuredEffort)) {
+    const source = efforts.length > 0 ? efforts : FALLBACK_EFFORTS
+    if (configuredEffort && source.some((entry) => entry.id === configuredEffort)) {
       return configuredEffort
     }
     return defaultEffort(model)
+  }
+
+  function effortOptionsFor(model, isGlobalDefault) {
+    if (isGlobalDefault) return [{ id: '', name: '跟随默认' }, ...FALLBACK_EFFORTS]
+    const efforts = effortsOf(model)
+    if (efforts.length > 0) return efforts
+    return [{ id: '', name: '默认' }, ...FALLBACK_EFFORTS]
   }
 
   function parsePositiveInteger(value) {
@@ -208,6 +233,7 @@
     const config = data?.config ?? {}
     const catalog = Array.isArray(data?.catalog) ? data.catalog : []
     const configured = config.model ?? null
+    const topEffort = typeof config.reasoningEffort === 'string' ? config.reasoningEffort : ''
     const hasConfigured =
       configured !== null &&
       typeof configured === 'object' &&
@@ -231,10 +257,13 @@
       }
       return values
     }
-    if (!hasConfigured) return values
+    if (!hasConfigured) {
+      values.effort = topEffort
+      return values
+    }
     values.modelValue = encodeModelRef(configured.provider, configured.model)
     const matched = findCatalogModel(catalog, configured.provider, configured.model)
-    if (matched) values.effort = initialEffort(matched, configured.reasoningEffort)
+    values.effort = initialEffort(matched, configured.reasoningEffort)
     return values
   }
 
@@ -342,24 +371,26 @@
           if (!ref) return null
           return findCatalogModel(catalog, ref.provider, ref.model)
         }, [catalog, modelValue])
-        const selectedEfforts = selectedModel ? effortsOf(selectedModel) : []
-        const effectiveEffort =
-          selectedEfforts.length > 0 &&
-          !selectedEfforts.some((entry) => entry.id === effort)
-            ? defaultEffort(selectedModel)
-            : effort
+        const isGlobalDefault = modelValue === ''
+        const effortOptions = effortOptionsFor(selectedModel, isGlobalDefault)
+        const effectiveEffort = effortOptions.some((entry) => entry.id === effort)
+          ? effort
+          : isGlobalDefault
+            ? ''
+            : defaultEffort(selectedModel)
 
         const handleModelChange = (event) => {
           const value = event.target.value
           setModelValue(value)
           setValidationError(null)
           if (value === '') {
-            setEffort('')
+            const top = server?.config?.reasoningEffort
+            setEffort(typeof top === 'string' ? top : '')
             return
           }
           const ref = decodeModelRef(value)
           const matched = ref ? findCatalogModel(catalog, ref.provider, ref.model) : null
-          setEffort(matched ? defaultEffort(matched) : '')
+          setEffort(defaultEffort(matched))
         }
 
         const handleTest = async () => {
@@ -382,6 +413,7 @@
           setValidationError(null)
           setSaveMessage(null)
           let model = null
+          let topEffort = null
           if (catalog.length === 0) {
             const provider = manualProvider.trim()
             const modelId = manualModel.trim()
@@ -393,6 +425,9 @@
               model = { provider, model: modelId }
               const manualReasoning = manualEffort.trim()
               if (manualReasoning !== '') model.reasoningEffort = manualReasoning
+            } else {
+              const manualReasoning = manualEffort.trim()
+              if (manualReasoning !== '') topEffort = manualReasoning
             }
           } else if (modelValue !== '') {
             const ref = decodeModelRef(modelValue)
@@ -404,8 +439,14 @@
                 model.reasoningEffort = efforts.some((entry) => entry.id === effort)
                   ? effort
                   : defaultEffort(matched)
+              } else if (effort !== '') {
+                model.reasoningEffort = FALLBACK_EFFORTS.some((entry) => entry.id === effort)
+                  ? effort
+                  : defaultEffort(matched)
               }
             }
+          } else if (effort !== '') {
+            topEffort = effort
           }
           const token = parsePositiveInteger(tokenThreshold)
           const rounds = parsePositiveInteger(roundThreshold)
@@ -416,14 +457,30 @@
           const payload = {
             baseUrl: baseUrl.trim(),
             model,
+            reasoningEffort: topEffort,
             handoffTokenThreshold: token,
             handoffRoundThreshold: rounds,
           }
           setSaving(true)
           try {
             const result = await apiRequest('config', { method: 'POST', body: payload })
-            const notice = result?.persisted === false ? `未持久化：${result?.notice ?? ''}` : null
-            setSaveMessage({ kind: notice ? 'warn' : 'success', text: '已保存并立即生效。', notice })
+            const hubSync = result?.hubSync
+            const synced = Boolean(hubSync?.attempted && hubSync?.synced)
+            const notices = []
+            if (result?.persisted === false) {
+              notices.push(`未持久化：${result?.notice ?? ''}`)
+            }
+            if (hubSync?.attempted && !hubSync?.synced) {
+              notices.push(
+                hubSync.notice ?? '中台阈值同步失败：本地设置已保存，但水位轮转仍以中台的阈值为准。',
+              )
+            }
+            const notice = notices.length > 0 ? notices.join('\n') : null
+            setSaveMessage({
+              kind: notice ? 'warn' : 'success',
+              text: synced ? '已保存并立即生效；水位阈值已同步到中台。' : '已保存并立即生效。',
+              notice,
+            })
             await loadState({ silent: true })
           } catch (error) {
             setSaveMessage({ kind: 'error', text: `保存失败：${errorMessage(error)}`, notice: null })
@@ -492,12 +549,12 @@
                     }))),
                 h('div', { className: 'ahb-row' },
                   h('label', { className: 'ahb-field' },
-                    h('span', { className: 'ahb-label-text' }, '思考强度'),
+                    h('span', { className: 'ahb-label-text' }, '思考深度'),
                     h('span', { className: 'ahb-field-hint' }, '可选；留空使用模型默认设置'),
                     h('input', {
                       type: 'text',
                       className: 'ahb-input',
-                      'aria-label': '思考强度',
+                      'aria-label': '思考深度',
                       placeholder: '例如 high / medium / low',
                       value: manualEffort,
                       onChange: (event) => {
@@ -545,21 +602,22 @@
                     value: modelValue,
                     onChange: handleModelChange,
                   }, options))),
-              selectedEfforts.length > 0
-                ? h('div', { className: 'ahb-row' },
-                  h('label', { className: 'ahb-field' },
-                    h('span', { className: 'ahb-label-text' }, '思考强度'),
-                    h('select', {
-                      className: 'ahb-select',
-                      'aria-label': '思考强度',
-                      value: effectiveEffort,
-                      onChange: (event) => {
-                        setEffort(event.target.value)
-                        setValidationError(null)
-                      },
-                    }, selectedEfforts.map((entry) =>
-                      h('option', { key: entry.id, value: entry.id }, entry.name ?? entry.id)))))
-                : null,
+              h('div', { className: 'ahb-row' },
+                h('label', { className: 'ahb-field' },
+                  h('span', { className: 'ahb-label-text' }, '思考深度'),
+                  h('select', {
+                    className: 'ahb-select',
+                    'aria-label': '思考深度',
+                    value: effectiveEffort,
+                    onChange: (event) => {
+                      setEffort(event.target.value)
+                      setValidationError(null)
+                    },
+                  }, effortOptions.map((entry) =>
+                    h('option', {
+                      key: entry.id === '' ? '__default__' : entry.id,
+                      value: entry.id,
+                    }, entry.name ?? entry.id))))),
               catalogNotice !== null && catalogNotice !== undefined
                 ? h('p', { key: 'catalog-notice', className: 'ahb-notice' }, catalogNotice)
                 : null))
@@ -613,7 +671,7 @@
                     setValidationError(null)
                   },
                 }),
-                h('span', { className: 'ahb-field-hint' }, '单会话达到后提示交接，默认 400000')),
+                h('span', { className: 'ahb-field-hint' }, '单会话达到后提示交接；保存时同步中台 /api/config，轮转以中台 should_rotate 为准')),
               h('label', { className: 'ahb-field' },
                 h('span', { className: 'ahb-label-text' }, '轮数阈值'),
                 h('input', {
@@ -628,7 +686,7 @@
                     setValidationError(null)
                   },
                 }),
-                h('span', { className: 'ahb-field-hint' }, '单会话连续推进轮次上限，默认 3')))))
+                h('span', { className: 'ahb-field-hint' }, '单会话连续推进轮次上限；保存时同步中台 /api/config')))))
 
         const children = [
           renderHeader(statusBadge),

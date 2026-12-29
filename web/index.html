@@ -81,9 +81,9 @@
           <svg class="kpi-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
         </button>
         <button id="harness-btn" class="btn btn--sm btn--ghost" type="button" aria-haspopup="dialog" title="执行端装配">执行端装配</button>
-        <div id="bridge-badge" class="bridge-badge bridge-badge--unknown" role="status" aria-live="polite" title="DSH 桥接插件连接状态">
+        <div id="bridge-badge" class="bridge-badge bridge-badge--unknown" role="status" aria-live="polite" title="DSH / Pi 桥接插件连接状态">
           <span class="bridge-badge-dot" aria-hidden="true"></span>
-          <span id="bridge-badge-label">DSH 桥接未知</span>
+          <span id="bridge-badge-label">DSH / Pi 桥接未知</span>
         </div>
         <div id="sse-indicator" class="connection connection--connecting" role="status" aria-live="polite" title="实时事件流连接状态">
           <span class="connection-dot" aria-hidden="true"></span>
@@ -158,9 +158,9 @@
           <div class="stat-note" id="stat-initiatives-note">状态为 ACTIVE 的需求单</div>
         </div>
         <div class="stat-tile">
-          <div class="stat-label">待裁决单</div>
+          <div class="stat-label">待主人拍板</div>
           <div class="stat-value"><span id="stat-decisions-value">—</span></div>
-          <div class="stat-note" id="stat-decisions-note">等待主人批复的 OPEN 裁决单</div>
+          <div class="stat-note" id="stat-decisions-note">待主人拍板 HUMAN · 审阅席处置中 ARCHITECT</div>
         </div>
         <div class="control-tile" id="global-control-tile">
           <div class="control-copy">
@@ -192,7 +192,28 @@
             <svg class="inbox-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
           </button>
         </div>
-        <div id="inbox-list" class="inbox-list" hidden></div>
+        <div id="inbox-list" class="inbox-list" hidden>
+          <section id="inbox-human-group" class="inbox-group inbox-group--human" aria-labelledby="inbox-human-title">
+            <header class="inbox-group-head">
+              <span id="inbox-human-title" class="tier-badge tier-badge--human">待主人拍板 <span class="kind-code">HUMAN</span></span>
+              <span id="inbox-human-count" class="inbox-group-count" title="待主人拍板数量">0</span>
+              <span class="inbox-group-hint">置顶：需要主人拍板或放行的事项</span>
+            </header>
+            <div id="inbox-human-list" class="inbox-group-cards"></div>
+          </section>
+          <section id="inbox-architect-group" class="inbox-group inbox-group--architect" aria-labelledby="inbox-architect-title">
+            <button type="button" id="inbox-architect-toggle" class="inbox-group-toggle" data-action="toggle-architect-inbox" aria-expanded="false" aria-controls="inbox-architect-list">
+              <span class="inbox-group-caret" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+              </span>
+              <span id="inbox-architect-title" class="tier-badge tier-badge--architect">审阅席处置中 <span class="kind-code">ARCHITECT</span></span>
+              <span id="inbox-architect-count" class="inbox-group-count" title="审阅席处置中数量">0</span>
+              <span class="inbox-group-hint">审阅席先在权限内处置；通常无需主人介入</span>
+              <span id="inbox-architect-toggle-label" class="inbox-group-toggle-label">无</span>
+            </button>
+            <div id="inbox-architect-list" class="inbox-group-cards" hidden></div>
+          </section>
+        </div>
           </section>
 
           <section id="empty-onboarding" class="onboarding" aria-labelledby="onboarding-title" hidden></section>
@@ -273,6 +294,8 @@
             <div><dt>交付席</dt><dd>编码与交付：在独立 worktree 实现、自检、提交并过机械门禁</dd></div>
             <div><dt>五类红线</dt><dd>返工熔断 REWORK_BREAKER · 蓝图越界 BLUEPRINT_BOUNDARY · 合入冲突 MERGE_CONFLICT · 执行异常 EXECUTION_ANOMALY · 高风险红线 HIGH_RISK</dd></div>
             <div><dt>Token 水位</dt><dd>0–74% 正常（翠绿）· 75–94% 临近轮转（琥珀）· 95–99% 即将轮转（橙红）· ≥100% 显示轮转徽标</dd></div>
+            <div><dt>累计 Token 账本</dt><dd>按需求单 / 工作包 / 席位（审阅席 vs 交付席）累计的 4 桶 Token（输入 / 输出 / 缓存读 / 缓存写）与公共开销，区别于活跃会话的「当前上下文水位」</dd></div>
+            <div><dt>两级裁决</dt><dd>待主人拍板（HUMAN）置顶红标；审阅席处置中（ARCHITECT）折叠在下方，必要时可由主人接管裁决</dd></div>
           </dl>
         </section>
         <section class="help-section" aria-labelledby="help-statuses">

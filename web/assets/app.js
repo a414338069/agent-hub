@@ -97,12 +97,13 @@
     'handoff_saved',
     'decision_created',
     'decision_resolved',
+    'decision_escalated_to_human',
     'session_registered',
     'session_rotated',
     'work_package_paused',
     'work_package_resumed',
   ]);
-  const DECISION_EVENT_TYPES = new Set(['decision_created', 'decision_resolved']);
+  const DECISION_EVENT_TYPES = new Set(['decision_created', 'decision_resolved', 'decision_escalated_to_human']);
   const DEEPLINK_STORAGE_KEY = 'agent-hub-deeplink';
   const DEEPLINK_CHANNEL_NAME = 'agent-hub-deeplink';
   const KPI_STORAGE_KEY = 'agent-hub-kpi-collapsed';
@@ -125,6 +126,7 @@
     handoff_saved: ['已保存接力单', 'warn'],
     decision_created: ['裁决单已创建', 'warn'],
     decision_resolved: ['人工批示', 'accent'],
+    decision_escalated_to_human: ['审阅席升级给主人拍板', 'warn'],
     session_registered: ['会话已登记', 'neutral'],
     session_rotated: ['会话已轮转', 'info'],
     work_package_paused: ['工作包已急停', 'warn'],
@@ -239,7 +241,12 @@
     booted: false,
     lastLoadedAt: 0,
     inboxExpanded: false,
+    architectInboxExpanded: false,
+    ownerTakeover: new Set(),
     activeDecisionId: null,
+    usage: {},
+    usageErrors: {},
+    usageSyncBusy: {},
     detailTab: 'overview',
     kpiCollapsed: false,
     pendingDeepLink: null,
@@ -354,6 +361,87 @@
     if (!error) return '未知错误';
     if (typeof error === 'string') return error;
     return error.message || String(error);
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 双席 Token 账本（累计消耗 ≠ 当前上下文水位）                         */
+  /* ------------------------------------------------------------------ */
+
+  function formatTokenCompact(value) {
+    const n = Math.max(0, Number(value) || 0);
+    if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`;
+    if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`;
+    if (n >= 1e3) return `${(n / 1e3).toFixed(1)}K`;
+    return formatNumber(n);
+  }
+
+  function usageOfInitiative(initiativeId) {
+    return state.usage && state.usage[initiativeId] ? state.usage[initiativeId] : null;
+  }
+
+  const EMPTY_USAGE_SUMMARY = {
+    input_tokens: 0,
+    output_tokens: 0,
+    cache_read_tokens: 0,
+    cache_write_tokens: 0,
+    total_tokens: 0,
+    cache_hit_rate: 0,
+    context_peak_tokens: 0,
+    turns_count: 0,
+    entries: 0,
+  };
+
+  function usageSeatSummary(usage, seat) {
+    const bySeat = usage && usage.by_seat && typeof usage.by_seat === 'object' ? usage.by_seat : null;
+    const entry = bySeat && bySeat[seat] ? bySeat[seat] : null;
+    return entry || EMPTY_USAGE_SUMMARY;
+  }
+
+  function usageForPackage(usage, packageId) {
+    const list = usage && Array.isArray(usage.by_work_package) ? usage.by_work_package : [];
+    return list.find((item) => Number(item.work_package_id) === Number(packageId)) || null;
+  }
+
+  function formatCacheRate(summary) {
+    if (!summary || Number(summary.entries) <= 0) return '—';
+    const rate = Number(summary.cache_hit_rate);
+    if (!Number.isFinite(rate)) return '—';
+    return `${(rate * 100).toFixed(1)}%`;
+  }
+
+  function usageBucketsText(summary) {
+    const s = summary || EMPTY_USAGE_SUMMARY;
+    return `输入 ${formatNumber(s.input_tokens || 0)} · 输出 ${formatNumber(s.output_tokens || 0)} · 缓存读 ${formatNumber(s.cache_read_tokens || 0)} · 缓存写 ${formatNumber(s.cache_write_tokens || 0)}`;
+  }
+
+  async function loadAllUsage(initiatives) {
+    const nextUsage = {};
+    const nextErrors = {};
+    const ids = (Array.isArray(initiatives) ? initiatives : [])
+      .map((item) => Number(item && item.id))
+      .filter((id) => Number.isFinite(id) && id > 0);
+    await Promise.all(ids.map(async (id) => {
+      try {
+        nextUsage[id] = await api(`/api/initiatives/${encodeURIComponent(String(id))}/usage`);
+      } catch (error) {
+        nextErrors[id] = errorMessage(error);
+      }
+    }));
+    return { usage: nextUsage, errors: nextErrors };
+  }
+
+  async function refreshUsage(initiativeId) {
+    const id = Number(initiativeId);
+    if (!Number.isFinite(id) || id <= 0) return null;
+    try {
+      const usage = await api(`/api/initiatives/${encodeURIComponent(String(id))}/usage`);
+      state.usage[id] = usage;
+      delete state.usageErrors[id];
+      return usage;
+    } catch (error) {
+      state.usageErrors[id] = errorMessage(error);
+      return null;
+    }
   }
 
   function findInitiative(id) {
@@ -731,6 +819,12 @@
         state.activeDecisionId = null;
       }
 
+      // 双席 Token 账本逐需求单读取；单个失败不拖垮主看板，仅在该处提示。
+      const usageResult = await loadAllUsage(state.initiatives);
+      if (seq !== refreshSeq) return false;
+      state.usage = usageResult.usage;
+      state.usageErrors = usageResult.errors;
+
       if (!state.booted) {
         state.booted = true;
         // 首屏快照刚到手就记为最近一次自动刷新：页面加载期紧跟而来的 focus 不再重复拉一轮。
@@ -852,10 +946,17 @@
     $('#stat-initiatives-note').textContent = initiativeCounts.total ? countParts.join(' · ') : '暂无需求单';
 
     const decisionCounts = summary.decisions || {};
-    $('#stat-decisions-value').textContent = formatNumber(decisionCounts.open || 0);
-    $('#stat-decisions-note').textContent = decisionCounts.resolved
-      ? `等待主人批复的 OPEN 裁决单 · 已批复 ${formatNumber(decisionCounts.resolved)}`
-      : '等待主人批复的 OPEN 裁决单';
+    const openHuman = Number.isFinite(Number(decisionCounts.open_human))
+      ? Number(decisionCounts.open_human)
+      : Number(decisionCounts.open || 0);
+    const openArchitect = Number.isFinite(Number(decisionCounts.open_architect))
+      ? Number(decisionCounts.open_architect)
+      : 0;
+    $('#stat-decisions-value').textContent = formatNumber(openHuman);
+    const decisionNoteParts = [`待主人拍板 ${formatNumber(openHuman)}`];
+    if (openArchitect > 0) decisionNoteParts.push(`审阅席处置中 ${formatNumber(openArchitect)}`);
+    if (decisionCounts.resolved) decisionNoteParts.push(`已批复 ${formatNumber(decisionCounts.resolved)}`);
+    $('#stat-decisions-note').textContent = decisionNoteParts.join(' · ');
 
     const openInitiatives = state.initiatives.filter((item) => item.status === 'ACTIVE' || item.status === 'PAUSED');
     const openIds = new Set(openInitiatives.map((item) => item.id));
@@ -875,35 +976,56 @@
     renderBridgeBadge();
   }
 
-  function bridgeBadgeKind(summary) {
+  function bridgeClientKind(summary, client) {
     if (!summary || typeof summary !== 'object') return 'unknown';
     const byClient = summary.sse_subscribers_by_client;
     if (!byClient || typeof byClient !== 'object'
-      || !Object.prototype.hasOwnProperty.call(byClient, 'dsh_bridge')) {
+      || !Object.prototype.hasOwnProperty.call(byClient, client)) {
       return 'unknown';
     }
-    const raw = byClient.dsh_bridge;
+    const raw = byClient[client];
     if (raw === null || raw === undefined || raw === '') return 'unknown';
     const count = Number(raw);
     if (!Number.isFinite(count)) return 'unknown';
     return count > 0 ? 'online' : 'offline';
   }
 
+  function bridgeBadgeKind(summary) {
+    const dsh = bridgeClientKind(summary, 'dsh_bridge');
+    const pi = bridgeClientKind(summary, 'pi_bridge');
+    if (dsh === 'online' || pi === 'online') return 'online';
+    if (dsh === 'offline' || pi === 'offline') return 'offline';
+    return 'unknown';
+  }
+
+  function bridgeBadgeDetail(summary) {
+    const dsh = bridgeClientKind(summary, 'dsh_bridge');
+    const pi = bridgeClientKind(summary, 'pi_bridge');
+    const label = (kind) => (kind === 'online' ? '在线' : kind === 'offline' ? '离线' : '未知');
+    return { dsh, pi, text: `DSH ${label(dsh)} · Pi ${label(pi)}` };
+  }
+
   function renderBridgeBadge() {
     const badge = $('#bridge-badge');
     if (!badge) return;
     const kind = bridgeBadgeKind(state.status);
+    const detail = bridgeBadgeDetail(state.status);
     const label = $('#bridge-badge-label');
-    const text = kind === 'online' ? 'DSH 桥接在线' : kind === 'offline' ? 'DSH 桥接离线' : 'DSH 桥接未知';
     badge.className = `bridge-badge bridge-badge--${kind}`;
-    if (label) label.textContent = text;
+    badge.dataset.dshBridge = detail.dsh;
+    badge.dataset.piBridge = detail.pi;
+    if (label) label.textContent = detail.text;
     updateHarnessBridgeBadge();
-    if (kind === 'unknown') {
-      badge.title = '桥接状态未知：当前服务端未返回按客户端统计（sse_subscribers_by_client）';
-      return;
-    }
-    const count = Number(state.status.sse_subscribers_by_client.dsh_bridge);
-    badge.title = `DSH 桥接${kind === 'online' ? '在线' : '离线'} · 桥接事件流连接 ${formatNumber(count)} 个`;
+    const byClient = state.status && state.status.sse_subscribers_by_client && typeof state.status.sse_subscribers_by_client === 'object'
+      ? state.status.sse_subscribers_by_client
+      : null;
+    const counts = [];
+    if (byClient && detail.dsh !== 'unknown') counts.push(`DSH 连接 ${formatNumber(Number(byClient.dsh_bridge))} 个`);
+    if (byClient && detail.pi !== 'unknown') counts.push(`Pi 连接 ${formatNumber(Number(byClient.pi_bridge))} 个`);
+    const statusText = `DSH 桥接${detail.dsh === 'online' ? '在线' : detail.dsh === 'offline' ? '离线' : '未知'} · Pi 桥接${detail.pi === 'online' ? '在线' : detail.pi === 'offline' ? '离线' : '未知'}`;
+    badge.title = kind === 'unknown'
+      ? `${statusText}：当前服务端未返回按客户端统计（sse_subscribers_by_client）`
+      : `${statusText}${counts.length ? ` · ${counts.join('，')}` : ''}`;
   }
 
   /* 需求单范围：进行中 = ACTIVE + PAUSED，已结束 = COMPLETED + CANCELLED。 */
@@ -1196,6 +1318,10 @@
       const statusKey = esc(String(initiative.status || '').toLowerCase());
       const statusText = esc(initiativeStatusLabel(initiative.status));
       const percent = Math.max(0, Math.min(100, progress.percent));
+      const usage = usageOfInitiative(initiative.id);
+      const tokenLine = usage
+        ? `<span class="initiative-item-tokens" title="累计消耗 ${esc(formatNumber(usage.total && usage.total.total_tokens))} Token（非当前上下文水位）· 审阅席 ${esc(formatNumber(usageSeatSummary(usage, 'architect').total_tokens))} · 交付席 ${esc(formatNumber(usageSeatSummary(usage, 'lead').total_tokens))} · 缓存命中率 ${esc(formatCacheRate(usage.total))}">累计 ${esc(formatTokenCompact(usage.total && usage.total.total_tokens))} Token · 审阅 ${esc(formatTokenCompact(usageSeatSummary(usage, 'architect').total_tokens))} / 交付 ${esc(formatTokenCompact(usageSeatSummary(usage, 'lead').total_tokens))}</span>`
+        : '';
       return `<button type="button" class="initiative-item${selected ? ' is-selected' : ''} initiative-item--${statusKey}" data-action="filter-initiative" data-initiative-id="${initiative.id}" aria-pressed="${selected}" title="${esc(initiative.title)} · ${statusText} · ${esc(initiative.repo_path || '')}">
         <span class="initiative-item-line">
           <span class="initiative-status-dot initiative-status-dot--${statusKey}" title="${statusText}" aria-hidden="true"></span>
@@ -1203,6 +1329,7 @@
           <span class="initiative-item-progress" title="已完成 / 全部工作包">${formatNumber(progress.done)}/${formatNumber(progress.total)}</span>
         </span>
         <span class="initiative-item-title">${esc(initiative.title)}</span>
+        ${tokenLine}
         <span class="initiative-item-meter" aria-hidden="true"><span style="width:${percent}%"></span></span>
       </button>`;
     }).join('');
@@ -1259,7 +1386,70 @@
         <button type="button" class="btn btn--sm" data-action="complete-initiative" data-initiative-id="${initiative.id}" ${activeStatus ? '' : 'disabled'} title="${activeStatus ? '收口需求单' : esc(reasonInactive)}">收口完成</button>
         <button type="button" class="btn btn--sm btn--danger-ghost" data-action="cancel-initiative" data-initiative-id="${initiative.id}" ${canCancel ? '' : 'disabled'} title="${canCancel ? '取消需求单' : '需求单已到终态'}">取消需求单</button>
         <button type="button" class="btn btn--sm" data-action="cleanup-initiative" data-initiative-id="${initiative.id}" title="兜底清理残留 worktree / 临时分支">兜底清理</button>
-      </div>`;
+      </div>
+      ${renderInitiativeUsagePanel(initiative)}`;
+  }
+
+  function usageSeatHtml(label, seatKey, summary) {
+    const s = summary || EMPTY_USAGE_SUMMARY;
+    const buckets = usageBucketsText(s);
+    return `<div class="usage-metric usage-metric--seat usage-metric--${seatKey}">
+      <span class="usage-label">${esc(label)}</span>
+      <strong title="${esc(buckets)}">${formatNumber(s.total_tokens || 0)}</strong>
+      <span class="usage-sub" title="${esc(buckets)}">${esc(buckets)}</span>
+    </div>`;
+  }
+
+  function renderInitiativeUsagePanel(initiative) {
+    const usage = usageOfInitiative(initiative.id);
+    const busy = Boolean(state.usageSyncBusy[initiative.id]);
+    const syncButton = `<button type="button" class="btn btn--xs usage-sync-btn" data-action="sync-architect-usage" data-initiative-id="${initiative.id}"${busy ? ' disabled aria-busy="true"' : ''} title="调用 POST /api/usage/sync-architect，只读解析审阅席日志并幂等写入 Token 账本">同步审阅席 Token</button>`;
+    if (!usage) {
+      const error = state.usageErrors && state.usageErrors[initiative.id];
+      return `<section class="usage-panel usage-panel--empty" aria-label="双席 Token 账本">
+        <div class="usage-head">
+          <strong class="usage-title">双席 Token 账本</strong>
+          <span class="usage-hint">累计消耗（4 桶合计）≠ 当前上下文水位</span>
+          ${syncButton}
+        </div>
+        <p class="usage-note">${error ? `读取 Token 账本失败：${esc(error)}` : '正在读取双席 Token 账本…'}</p>
+      </section>`;
+    }
+    const total = usage.total || EMPTY_USAGE_SUMMARY;
+    const architect = usageSeatSummary(usage, 'architect');
+    const lead = usageSeatSummary(usage, 'lead');
+    const overhead = usage.initiative_overhead || EMPTY_USAGE_SUMMARY;
+    return `<section class="usage-panel" aria-label="双席 Token 账本">
+      <div class="usage-head">
+        <strong class="usage-title">双席 Token 账本</strong>
+        <span class="usage-hint" title="账本累计 4 桶 Token 是历次会话累计消耗；当前上下文水位是活跃会话此刻的上下文占用，两者口径不同，不能相加或混用。">累计消耗（4 桶合计）≠ 当前上下文水位</span>
+        ${syncButton}
+      </div>
+      <div class="usage-grid">
+        <div class="usage-metric usage-metric--total">
+          <span class="usage-label">累计消耗 · 4 桶合计</span>
+          <strong title="${esc(usageBucketsText(total))}">${formatNumber(total.total_tokens || 0)}</strong>
+          <span class="usage-sub" title="${esc(usageBucketsText(total))}">${esc(usageBucketsText(total))}</span>
+        </div>
+        ${usageSeatHtml('审阅席', 'architect', architect)}
+        ${usageSeatHtml('交付席', 'lead', lead)}
+        <div class="usage-metric">
+          <span class="usage-label">缓存命中率</span>
+          <strong>${esc(formatCacheRate(total))}</strong>
+          <span class="usage-sub">cache_read / (input + cache_read + cache_write)</span>
+        </div>
+        <div class="usage-metric">
+          <span class="usage-label">公共开销（需求级）</span>
+          <strong title="${esc(usageBucketsText(overhead))}">${formatNumber(overhead.total_tokens || 0)}</strong>
+          <span class="usage-sub">未归到具体 WP · 累计计入总计</span>
+        </div>
+        <div class="usage-metric">
+          <span class="usage-label">峰值上下文水位</span>
+          <strong>${formatNumber(total.context_peak_tokens || 0)}</strong>
+          <span class="usage-sub">历次会话峰值，非累计消耗</span>
+        </div>
+      </div>
+    </section>`;
   }
 
   function countAll(map, key) {
@@ -1311,8 +1501,96 @@
   }
 
   /* ------------------------------------------------------------------ */
-  /* 渲染：待裁决收件箱                                                  */
+  /* 渲染：两级裁决收件箱（人话视图）                                    */
   /* ------------------------------------------------------------------ */
+
+  function decisionTier(decision) {
+    return decision && String(decision.owner_tier || '').trim().toUpperCase() === 'ARCHITECT' ? 'ARCHITECT' : 'HUMAN';
+  }
+
+  function splitDecisions() {
+    const human = [];
+    const architect = [];
+    for (const decision of state.decisions) {
+      if (decisionTier(decision) === 'ARCHITECT') architect.push(decision);
+      else human.push(decision);
+    }
+    return { human, architect };
+  }
+
+  function decisionBrief(decision) {
+    const brief = decision && decision.human_brief;
+    if (!brief || typeof brief !== 'object' || Array.isArray(brief)) return null;
+    return brief;
+  }
+
+  function adviceLabelFor(decision) {
+    // 审阅席主动升级并填写 human_brief、审阅席上报蓝图越界时，意见来自审阅席；
+    // 其余（门禁熔断/合入冲突/审阅打回/高风险等）是系统自动生成的提示，不能冒充审阅席建议。
+    if (decisionTier(decision) === 'ARCHITECT') return '系统提示';
+    const brief = decisionBrief(decision);
+    if (brief || decision.kind === 'BLUEPRINT_BOUNDARY') return '审阅席建议';
+    return '系统提示';
+  }
+
+  function normalizeOptionEffects(value) {
+    const effects = [];
+    if (!value) return effects;
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (typeof item === 'string' && item.trim()) {
+          effects.push({ option: '', effect: item.trim() });
+        } else if (item && typeof item === 'object') {
+          const option = hasText(item.option) ? item.option : (hasText(item.label) ? item.label : (hasText(item.name) ? item.name : ''));
+          const effect = hasText(item.effect)
+            ? item.effect
+            : (hasText(item.consequence) ? item.consequence : (hasText(item.description) ? item.description : (hasText(item.detail) ? item.detail : '')));
+          if (option || effect) effects.push({ option: option.trim(), effect: effect.trim() });
+        }
+      }
+      return effects;
+    }
+    if (typeof value === 'object') {
+      for (const [option, effect] of Object.entries(value)) {
+        if (hasText(effect)) effects.push({ option: String(option), effect });
+        else if (effect !== null && effect !== undefined) {
+          effects.push({ option: String(option), effect: typeof effect === 'object' ? JSON.stringify(effect) : String(effect) });
+        }
+      }
+    }
+    return effects;
+  }
+
+  function renderDecisionOptions(decision, brief) {
+    const options = Array.isArray(decision.options)
+      ? decision.options.filter((item) => typeof item === 'string' && item.trim() !== '')
+      : [];
+    const effects = normalizeOptionEffects(brief && brief.option_effects);
+    const label = effects.length ? '选项后果说明' : '备选方案';
+    if (!options.length && !effects.length) {
+      return `<div class="decision-block"><span class="field-label">${esc(label)}</span><p class="empty-note">未提供备选方案与后果说明。</p></div>`;
+    }
+    const used = new Set();
+    const rows = [];
+    for (const option of options) {
+      const matched = effects.find((item) => item.option === option || item.option === option.trim());
+      if (matched) used.add(matched);
+      const effect = matched && hasText(matched.effect)
+        ? `<span class="option-effect">后果：${esc(matched.effect)}</span>`
+        : '';
+      rows.push(`<li><span class="option-label">${esc(option)}</span>${effect}</li>`);
+    }
+    for (const item of effects) {
+      if (used.has(item)) continue;
+      if (!item.option && !item.effect) continue;
+      const option = item.option ? `<span class="option-label">${esc(item.option)}</span>` : '';
+      const effect = item.effect
+        ? `<span class="option-effect">${item.option ? `后果：${esc(item.effect)}` : esc(item.effect)}</span>`
+        : '';
+      rows.push(`<li>${option}${effect}</li>`);
+    }
+    return `<div class="decision-block decision-options"><span class="field-label">${esc(label)}</span><ol class="options-list">${rows.join('')}</ol></div>`;
+  }
 
   function renderInbox() {
     const section = $('#inbox');
@@ -1323,47 +1601,115 @@
     const toggle = $('#inbox-toggle');
     const toggleLabel = $('#inbox-toggle-label');
     const decisions = state.decisions;
+    const { human, architect } = splitDecisions();
+    const total = decisions.length;
     const expanded = Boolean(state.inboxExpanded);
     if (badge) {
-      badge.textContent = String(decisions.length);
-      badge.classList.toggle('is-zero', decisions.length === 0);
+      badge.textContent = String(human.length);
+      badge.classList.toggle('is-zero', human.length === 0);
+      badge.classList.toggle('is-alert', human.length > 0);
+      badge.title = `待主人拍板 ${human.length} 条 · 审阅席处置中 ${architect.length} 条`;
     }
     if (section) {
-      section.classList.toggle('inbox--clear', decisions.length === 0);
-      section.classList.toggle('inbox--open', decisions.length > 0);
+      section.classList.toggle('inbox--clear', total === 0);
+      section.classList.toggle('inbox--open', total > 0);
+      section.classList.toggle('inbox--has-human', human.length > 0);
+      section.classList.toggle('inbox--has-architect', architect.length > 0);
       section.classList.toggle('is-expanded', expanded);
     }
-    if (icon) icon.innerHTML = decisions.length ? ICONS.warning : ICONS.check;
+    if (icon) icon.innerHTML = total ? ICONS.warning : ICONS.check;
     if (summary) {
-      if (!decisions.length) {
+      if (!total) {
         summary.textContent = '五类红线均无待批事项 · 一切正常';
       } else {
-        const first = decisions[0];
+        const parts = [];
+        if (human.length) parts.push(`${human.length} 条待主人拍板`);
+        if (architect.length) parts.push(`${architect.length} 条审阅席处置中`);
+        const first = human.length ? human[0] : architect[0];
         const kind = (DECISION_KINDS[first.kind] && DECISION_KINDS[first.kind].label) || first.kind || '红线';
         const pkg = findPackage(first.work_package_id);
-        summary.textContent = `${decisions.length} 条待主人裁决 · 最新：${kind}${pkg ? `（${pkg.code}）` : ''}`;
+        summary.textContent = `${parts.join(' · ')} · 最新：${kind}${pkg ? `（${pkg.code}）` : ''}`;
       }
     }
     if (toggle) toggle.setAttribute('aria-expanded', expanded ? 'true' : 'false');
-    if (toggleLabel) toggleLabel.textContent = expanded ? '收起' : (decisions.length ? '展开裁决' : '展开');
+    if (toggleLabel) toggleLabel.textContent = expanded ? '收起' : (total ? '展开裁决' : '展开');
     if (!list) return;
     list.hidden = !expanded;
     // 收起的收件箱不重绘隐藏的裁决卡；展开或 J/K 切换时再按需 patch。
     if (!expanded) return;
-    if (!decisions.length) {
-      list.innerHTML = `<div class="inbox-empty">${ICONS.check}<span>目前没有待裁决单，五类红线均无待批事项。</span></div>`;
-      return;
+
+    const humanList = $('#inbox-human-list');
+    const architectList = $('#inbox-architect-list');
+    const humanCount = $('#inbox-human-count');
+    const architectCount = $('#inbox-architect-count');
+    const architectToggle = $('#inbox-architect-toggle');
+    const architectToggleLabel = $('#inbox-architect-toggle-label');
+    const architectGroup = $('#inbox-architect-group');
+    if (humanCount) humanCount.textContent = formatNumber(human.length);
+    if (architectCount) architectCount.textContent = formatNumber(architect.length);
+    if (humanList) {
+      if (!decisions.length) {
+        humanList.innerHTML = `<div class="inbox-empty">${ICONS.check}<span>目前没有待裁决单，五类红线均无待批事项。</span></div>`;
+      } else if (!human.length) {
+        humanList.innerHTML = `<div class="inbox-empty">${ICONS.check}<span>当前没有需要主人拍板的事项；审阅席正在自行处置技术事项，无需主人介入。</span></div>`;
+      } else {
+        patchKeyedChildren(
+          humanList,
+          human.map((decision) => ({ key: decision.id, html: renderDecisionCard(decision) })),
+          'data-decision-id',
+        );
+      }
     }
-    patchKeyedChildren(
-      list,
-      decisions.map((decision) => ({ key: decision.id, html: renderDecisionCard(decision) })),
-      'data-decision-id',
-    );
+    const architectExpanded = Boolean(state.architectInboxExpanded) && architect.length > 0;
+    if (architectToggle) {
+      architectToggle.setAttribute('aria-expanded', architectExpanded ? 'true' : 'false');
+      architectToggle.disabled = !architect.length;
+    }
+    if (architectGroup) architectGroup.classList.toggle('is-expanded', architectExpanded);
+    if (architectToggleLabel) architectToggleLabel.textContent = architect.length ? (architectExpanded ? '收起' : '展开') : '无';
+    if (architectList) {
+      architectList.hidden = !architectExpanded;
+      if (architectExpanded) {
+        patchKeyedChildren(
+          architectList,
+          architect.map((decision) => ({ key: decision.id, html: renderDecisionCard(decision) })),
+          'data-decision-id',
+        );
+      } else if (!architect.length) {
+        architectList.innerHTML = '<div class="inbox-empty"><span>审阅席当前没有待处置的技术事项。</span></div>';
+      }
+    }
   }
 
   function setInboxExpanded(next) {
     state.inboxExpanded = Boolean(next);
     renderInbox();
+  }
+
+  function toggleArchitectInbox() {
+    state.architectInboxExpanded = !state.architectInboxExpanded;
+    renderInbox();
+    const button = $('#inbox-architect-toggle');
+    if (button) button.focus({ preventScroll: true });
+  }
+
+  function toggleOwnerTakeover(decisionId) {
+    const id = Number(decisionId);
+    if (!Number.isFinite(id)) return;
+    const decision = findDecision(id);
+    if (!decision || decisionTier(decision) !== 'ARCHITECT') return;
+    if (state.ownerTakeover.has(id)) state.ownerTakeover.delete(id);
+    else {
+      state.ownerTakeover.add(id);
+      state.architectInboxExpanded = true;
+    }
+    state.inboxExpanded = true;
+    renderInbox();
+    const card = decisionCardElement(id);
+    if (card) {
+      const target = card.querySelector('[data-action="resolve-decision"]') || card.querySelector('[data-action="takeover-decision"]');
+      if (target) target.focus({ preventScroll: true });
+    }
   }
 
   function decisionActionClass(action) {
@@ -1377,15 +1723,26 @@
   function renderDecisionCard(decision) {
     const kind = DECISION_KINDS[decision.kind] || { label: decision.kind || '未知红线' };
     const kindClass = String(decision.kind || 'unknown').toLowerCase();
+    const tier = decisionTier(decision);
     const pkg = findPackage(decision.work_package_id);
     const packageTitle = pkg ? `${pkg.code} · ${pkg.title}` : `工作包 #${decision.work_package_id}`;
-    const options = Array.isArray(decision.options) ? decision.options : [];
     const actions = DECISION_ACTIONS[decision.kind] || [];
     const background = hasText(decision.background) ? decision.background : '未提供阻塞背景。';
-    const advice = hasText(decision.architect_advice) ? decision.architect_advice : '审阅席尚未给出建议。';
-    const optionsHtml = options.length
-      ? `<ol class="options-list">${options.map((option) => `<li>${esc(option)}</li>`).join('')}</ol>`
-      : '<p class="empty-note">未提供备选方案。</p>';
+    const adviceLabel = adviceLabelFor(decision);
+    const advice = hasText(decision.architect_advice)
+      ? decision.architect_advice
+      : (adviceLabel === '审阅席建议' ? '审阅席尚未给出建议。' : '系统尚未给出提示。');
+    const brief = decisionBrief(decision);
+    const briefHtml = brief
+      ? `<div class="decision-brief">
+          <div class="decision-block"><span class="field-label">发生了什么</span><p>${esc(hasText(brief.summary) ? brief.summary : background)}</p></div>
+          <div class="decision-block"><span class="field-label">影响范围</span><p>${esc(hasText(brief.impact) ? brief.impact : '未说明影响范围。')}</p></div>
+          <div class="decision-block"><span class="field-label">为什么需要你拍板</span><p>${esc(hasText(brief.why_human) ? brief.why_human : '需要主人确认后才能继续。')}</p></div>
+        </div>`
+      : `<div class="decision-block"><span class="field-label">阻塞背景</span><p>${esc(background)}</p></div>`;
+    const rawEvidence = hasText(decision.raw_evidence)
+      ? `<details class="decision-raw"><summary>原始证据 raw_evidence</summary><pre class="code-block">${esc(decision.raw_evidence)}</pre></details>`
+      : '';
     // 「推荐」只来自后端 recommended_action；没有该字段或不在当前按钮集合里就不渲染任何徽标。
     const recommendedAction = typeof decision.recommended_action === 'string' && actions.includes(decision.recommended_action)
       ? decision.recommended_action
@@ -1404,29 +1761,44 @@
       : `<span class="decision-package">${esc(packageTitle)}</span>`;
 
     const active = state.activeDecisionId === decision.id;
-    return `<article class="decision-card kind-${esc(kindClass)}${active ? ' is-active' : ''}" data-decision-id="${decision.id}" tabindex="-1">
+    const takeover = tier === 'ARCHITECT' && state.ownerTakeover.has(decision.id);
+    const tierBadge = tier === 'HUMAN'
+      ? '<span class="tier-badge tier-badge--human" title="owner_tier=HUMAN：需要主人拍板">待主人拍板 <span class="kind-code">HUMAN</span></span>'
+      : '<span class="tier-badge tier-badge--architect" title="owner_tier=ARCHITECT：审阅席先在权限内处置">审阅席处置中 <span class="kind-code">ARCHITECT</span></span>';
+    const actionsHtml = `<div class="decision-action-group">${actionHtml || '<span class="empty-note">未知裁决类型，暂无法在页面批复。</span>'}</div>`;
+    const footerHtml = tier === 'ARCHITECT' && !takeover
+      ? `<div class="decision-takeover">
+          <p class="decision-tier-note">该事项由审阅席优先处置（ARCHITECT），通常无需主人介入；如审阅席未及时处理，可由主人直接接管裁决。</p>
+          <div class="decision-action-group">
+            <button type="button" class="btn btn--sm btn--warn-ghost" data-action="takeover-decision" data-decision-id="${decision.id}" aria-expanded="false">由主人接管裁决</button>
+          </div>
+        </div>`
+      : `${takeover ? `<div class="decision-takeover">
+          <p class="decision-tier-note decision-tier-note--takeover">已切换为主人接管：批复会以主人身份提交并写入裁决记录。</p>
+          <div class="decision-action-group">
+            <button type="button" class="btn btn--xs" data-action="takeover-decision" data-decision-id="${decision.id}" aria-expanded="true">交还审阅席</button>
+          </div>
+        </div>` : ''}
+        ${actionsHtml}`;
+    return `<article class="decision-card kind-${esc(kindClass)}${active ? ' is-active' : ''}${tier === 'ARCHITECT' ? ' decision-card--architect' : ' decision-card--human'}" data-decision-id="${decision.id}" data-owner-tier="${tier}" tabindex="-1">
       <header class="decision-head">
         <div class="decision-heading">
+          ${tierBadge}
           <span class="kind-badge">${esc(kind.label)} <span class="kind-code">${esc(decision.kind)}</span></span>
           <span class="decision-code">${esc(decision.code)}</span>
         </div>
         ${packageButton}
       </header>
-      <div class="decision-block">
-        <span class="field-label">阻塞背景</span>
-        <p>${esc(background)}</p>
-      </div>
-      <div class="decision-block">
-        <span class="field-label">备选方案</span>
-        ${optionsHtml}
-      </div>
+      ${briefHtml}
+      ${renderDecisionOptions(decision, brief)}
       <div class="decision-block decision-advice">
-        <span class="field-label">审阅席建议</span>
+        <span class="field-label">${esc(adviceLabel)}</span>
         <p>${esc(advice)}</p>
       </div>
+      ${rawEvidence}
       <footer class="decision-actions">
         <span class="decision-meta">创建于 ${esc(formatTime(decision.created_at))}</span>
-        <div class="decision-action-group">${actionHtml || '<span class="empty-note">未知裁决类型，暂无法在页面批复。</span>'}</div>
+        ${footerHtml}
       </footer>
     </article>`;
   }
@@ -1525,6 +1897,11 @@
   function renderListRow(pkg) {
     const selected = state.selectedPackageId === pkg.id;
     const stamp = formatTime(pkg.updated_at);
+    const usage = usageOfInitiative(pkg.initiative_id);
+    const wpUsage = usageForPackage(usage, pkg.id);
+    const tokenStat = wpUsage
+      ? `<span class="list-row-usage" title="账本累计消耗 ${esc(formatNumber(wpUsage.total && wpUsage.total.total_tokens))} Token（非当前上下文水位）· 审阅席 ${esc(formatNumber(wpUsage.architect && wpUsage.architect.total_tokens))} · 交付席 ${esc(formatNumber(wpUsage.lead && wpUsage.lead.total_tokens))} · 缓存命中率 ${esc(formatCacheRate(wpUsage.total))} · 峰值上下文 ${esc(formatNumber(wpUsage.total && wpUsage.total.context_peak_tokens))}">累计 <strong>${esc(formatTokenCompact(wpUsage.total && wpUsage.total.total_tokens))}</strong> · 审阅 ${esc(formatTokenCompact(wpUsage.architect && wpUsage.architect.total_tokens))} / 交付 ${esc(formatTokenCompact(wpUsage.lead && wpUsage.lead.total_tokens))}</span>`
+      : '';
     return `<article class="list-row${selected ? ' is-selected' : ''}" data-action="open-package" data-package-id="${pkg.id}" tabindex="0" role="button" aria-label="打开工作包 ${esc(pkg.code)}：${esc(pkg.title)}">
       <span class="list-row-code">${esc(pkg.code)}</span>
       <h4 class="list-row-title" title="${esc(pkg.title)}">${esc(pkg.title)}</h4>
@@ -1532,6 +1909,7 @@
       <span class="list-row-stats">
         <span class="list-row-stat">推进轮 <strong>${formatNumber(pkg.review_round || 0)}</strong></span>
         <span class="list-row-stat${pkg.gate_failures ? ' is-warn' : ''}">门禁失败 <strong>${formatNumber(pkg.gate_failures || 0)}</strong></span>
+        ${tokenStat}
       </span>
       <time class="list-row-updated" datetime="${esc(isoTime(pkg.updated_at))}" title="更新于 ${esc(stamp)}">${esc(formatTime(pkg.updated_at, true))}</time>
       <span class="list-row-chevron" aria-hidden="true">›</span>
@@ -1843,11 +2221,71 @@
         return renderHandoffsSection(detail.handoffs || []);
       case 'overview':
       default:
-        return renderOverviewSection(pkg);
+        return renderOverviewSection(pkg, initiative);
     }
   }
 
-  function renderOverviewSection(pkg) {
+  function renderPackageUsageSection(pkg) {
+    const usage = usageOfInitiative(pkg.initiative_id);
+    if (!usage) {
+      const error = state.usageErrors && state.usageErrors[pkg.initiative_id];
+      return `<section class="detail-section usage-detail" aria-label="双席 Token 账本">
+        <div class="detail-section-head">
+          <h3>双席 Token 账本</h3>
+          <span class="badge">累计消耗 ≠ 当前上下文水位</span>
+        </div>
+        <p class="empty-note">${error ? `读取 Token 账本失败：${esc(error)}` : '正在读取双席 Token 账本…'}</p>
+      </section>`;
+    }
+    const wp = usageForPackage(usage, pkg.id);
+    const total = wp && wp.total ? wp.total : EMPTY_USAGE_SUMMARY;
+    const architect = wp && wp.architect ? wp.architect : EMPTY_USAGE_SUMMARY;
+    const lead = wp && wp.lead ? wp.lead : EMPTY_USAGE_SUMMARY;
+    const overhead = usage.initiative_overhead || EMPTY_USAGE_SUMMARY;
+    const buckets = (summary) => esc(usageBucketsText(summary));
+    return `<section class="detail-section usage-detail" aria-label="双席 Token 账本">
+      <div class="detail-section-head">
+        <h3>双席 Token 账本</h3>
+        <span class="badge">累计消耗 ≠ 当前上下文水位</span>
+        <span class="detail-count">${wp ? '已按工作包归因' : '该工作包暂无账本记录'}</span>
+      </div>
+      <div class="usage-detail-grid">
+        <div class="usage-detail-card">
+          <span class="field-label">累计消耗 · 4 桶合计</span>
+          <strong class="usage-detail-total">${formatNumber(total.total_tokens || 0)}</strong>
+          <span class="usage-detail-buckets">${buckets(total)}</span>
+        </div>
+        <div class="usage-detail-card">
+          <span class="field-label">审阅席（累计）</span>
+          <strong class="usage-detail-total">${formatNumber(architect.total_tokens || 0)}</strong>
+          <span class="usage-detail-buckets">${buckets(architect)}</span>
+        </div>
+        <div class="usage-detail-card">
+          <span class="field-label">交付席（累计）</span>
+          <strong class="usage-detail-total">${formatNumber(lead.total_tokens || 0)}</strong>
+          <span class="usage-detail-buckets">${buckets(lead)}</span>
+        </div>
+        <div class="usage-detail-card">
+          <span class="field-label">缓存命中率</span>
+          <strong class="usage-detail-total">${esc(formatCacheRate(total))}</strong>
+          <span class="usage-detail-buckets">cache_read / (input + cache_read + cache_write)</span>
+        </div>
+        <div class="usage-detail-card">
+          <span class="field-label">峰值上下文水位</span>
+          <strong class="usage-detail-total">${formatNumber(total.context_peak_tokens || 0)}</strong>
+          <span class="usage-detail-buckets">历次会话峰值 · 非累计消耗</span>
+        </div>
+        <div class="usage-detail-card">
+          <span class="field-label">公共开销（需求级）</span>
+          <strong class="usage-detail-total">${formatNumber(overhead.total_tokens || 0)}</strong>
+          <span class="usage-detail-buckets" title="${buckets(overhead)}">未归到具体 WP · 不计入该工作包</span>
+        </div>
+      </div>
+      <p class="form-hint">这里展示的是 Token 账本的累计消耗（4 桶合计）与峰值上下文；「当前上下文水位」按活跃会话实时计算，见「会话链」页签，两者口径不同。</p>
+    </section>`;
+  }
+
+  function renderOverviewSection(pkg, initiative) {
     const boundary = (value) => (hasText(value) ? `<p>${esc(value)}</p>` : '<p class="empty-note">未填写。</p>');
     const verify = hasText(pkg.verify_cmd)
       ? `<code class="inline-code">${esc(pkg.verify_cmd)}</code>`
@@ -1871,6 +2309,7 @@
         <div class="run-fact"><span class="field-label">Worktree</span><code>${esc(pkg.worktree_path || '未创建')}</code></div>
         <div class="run-fact"><span class="field-label">最后心跳</span><code>${esc(formatTime(pkg.last_heartbeat_at))}</code></div>
       </div>
+      ${renderPackageUsageSection(pkg)}
     </section>`;
   }
 
@@ -1986,6 +2425,8 @@
         return renderDecisionCreated(payload);
       case 'decision_resolved':
         return renderDecisionResolved(payload);
+      case 'decision_escalated_to_human':
+        return renderDecisionEscalated(payload);
       case 'blueprint_updated':
         return renderBlueprintUpdated(payload);
       default:
@@ -2101,6 +2542,32 @@
     if (payload.status !== undefined) chips.push(`<span class="chip">批复后状态</span>${tokenPill(payload.status)}`);
     if (chips.length) chunks.push(`<div class="evidence-chips">${chips.join('')}</div>`);
     chunks.push(eventField('人工批示', hasText(payload.comment) ? `<blockquote class="quote-block">${esc(payload.comment)}</blockquote>` : '<span class="empty-note">未填写批示意见。</span>'));
+    return chunks.join('');
+  }
+
+  function renderDecisionEscalated(payload) {
+    const brief = payload && payload.human_brief && typeof payload.human_brief === 'object' && !Array.isArray(payload.human_brief)
+      ? payload.human_brief
+      : null;
+    const chunks = [];
+    if (hasText(payload.code)) {
+      chunks.push(`<p class="event-summary">裁决单 <code class="inline-code">${esc(payload.code)}</code> 已由审阅席升级，等待主人拍板。</p>`);
+    } else {
+      chunks.push('<p class="event-summary">审阅席已把技术裁决升级给主人拍板。</p>');
+    }
+    if (brief) {
+      const fields = [];
+      if (hasText(brief.summary)) fields.push(eventField('发生了什么', `<p>${esc(brief.summary)}</p>`));
+      if (hasText(brief.impact)) fields.push(eventField('影响范围', `<p>${esc(brief.impact)}</p>`));
+      if (hasText(brief.why_human)) fields.push(eventField('为什么需要你拍板', `<p>${esc(brief.why_human)}</p>`));
+      if (fields.length) chunks.push(`<div class="event-fields">${fields.join('')}</div>`);
+    }
+    const chips = [];
+    const kind = DECISION_KINDS[payload.kind];
+    if (kind) chips.push(`<span class="chip chip--warn">${esc(kind.label)} <span class="mono">${esc(payload.kind)}</span></span>`);
+    if (hasText(payload.owner_tier)) chips.push(`<span class="chip">owner_tier=${esc(payload.owner_tier)}</span>`);
+    if (hasText(payload.work_package_code)) chips.push(`<span class="chip">${esc(payload.work_package_code)}</span>`);
+    if (chips.length) chunks.push(`<div class="evidence-chips">${chips.join('')}</div>`);
     return chunks.join('');
   }
 
@@ -2569,6 +3036,35 @@
     });
   }
 
+  async function syncArchitectUsage(initiativeId, button) {
+    const id = Number(initiativeId);
+    if (!Number.isFinite(id) || id <= 0) return;
+    if (state.usageSyncBusy[id]) return;
+    state.usageSyncBusy[id] = true;
+    if (button) {
+      button.disabled = true;
+      button.setAttribute('aria-busy', 'true');
+    }
+    renderInitiatives();
+    try {
+      const result = await api('/api/usage/sync-architect', { method: 'POST', body: { initiative_id: id } });
+      if (result && result.collected === true) {
+        toast(`已同步审阅席 Token：写入 ${formatNumber(result.entries_written || 0)} 条账本记录。`, 'success');
+      } else {
+        const reason = result && hasText(result.reason) ? `：${result.reason}` : '';
+        toast(`未找到可读取的审阅席日志${reason}。未写入任何数字。`, 'info');
+      }
+      await refreshUsage(id);
+    } catch (error) {
+      toast(`同步审阅席 Token 失败：${errorMessage(error)}`, 'error');
+    } finally {
+      state.usageSyncBusy[id] = false;
+      renderInitiatives();
+      renderDrawer();
+      renderBoard();
+    }
+  }
+
   function setFilter(initiativeId) {
     const next = initiativeId === null ? null : Number(initiativeId);
     state.filter = next;
@@ -2600,6 +3096,12 @@
     state.selectedPackageId = packageId;
     renderBoard();
     renderDrawer();
+    if (pkg.initiative_id && !usageOfInitiative(pkg.initiative_id)) {
+      refreshUsage(pkg.initiative_id).then(() => {
+        if (state.selectedPackageId === packageId) renderDrawer();
+        renderInitiatives();
+      });
+    }
     const dialog = $('#detail-drawer');
     if (dialog && !dialog.open) {
       dialog.showModal();
@@ -2923,7 +3425,9 @@
     const initiative = pkg ? findInitiative(pkg.initiative_id) : null;
     const packageLabel = pkg ? `${pkg.code} · ${pkg.title}` : `工作包 #${decision.work_package_id}`;
     const context = `<p class="confirm-detail">${esc(packageLabel)}${initiative ? ` · ${esc(initiative.code)}` : ''} · ${esc(kind.label)} · ${esc(decision.code)}</p>`;
-    const advice = `<div class="confirm-quote"><span class="field-label">审阅席建议</span><p>${hasText(decision.architect_advice) ? esc(decision.architect_advice) : '审阅席尚未给出建议。'}</p></div>`;
+    const adviceLabel = adviceLabelFor(decision);
+    const adviceFallback = adviceLabel === '审阅席建议' ? '审阅席尚未给出建议。' : '系统尚未给出提示。';
+    const advice = `<div class="confirm-quote"><span class="field-label">${esc(adviceLabel)}</span><p>${hasText(decision.architect_advice) ? esc(decision.architect_advice) : esc(adviceFallback)}</p></div>`;
 
     const submit = async (form) => {
       const payload = { action };
@@ -3001,10 +3505,14 @@
   /* 执行端装配                                                          */
   /* ------------------------------------------------------------------ */
 
-  const HARNESS_ORDER = ['antigravity', 'dsh_desktop', 'claude_code', 'codex_cli'];
+  const HARNESS_ORDER = ['antigravity', 'dsh_desktop', 'pi_agent', 'claude_code', 'codex_cli'];
+  // 只有 DSH Desktop（桥接插件）与 Pi Agent（pi-hub-bridge Worker）具备后台
+  // SSE 自动抢单能力；其余执行端以 MCP + Skill 接入，在选择池中标注 MCP。
+  const HARNESS_AUTO_HARNESSES = new Set(['dsh_desktop', 'pi_agent']);
   const HARNESS_FALLBACK_LABELS = {
     antigravity: 'Antigravity',
     dsh_desktop: 'DSH Desktop',
+    pi_agent: 'Pi Agent',
     claude_code: 'Claude Code',
     codex_cli: 'Codex CLI',
   };
@@ -3028,8 +3536,10 @@
   const harnessUi = {
     status: null,
     preview: null,
-    cardSeats: {},
     dshDraft: undefined,
+    architectDraft: undefined,
+    techLeadsDraft: undefined,
+    expanded: {},
     seq: 0,
   };
 
@@ -3127,26 +3637,91 @@
     return typeof seats.dsh_home === 'string' && seats.dsh_home.trim() ? seats.dsh_home.trim() : null;
   }
 
-  function harnessAssignedSeats(harnessId) {
+  function harnessSavedSeats() {
     const seats = harnessUi.status && harnessUi.status.seats ? harnessUi.status.seats : {};
-    return HARNESS_SEAT_IDS.filter((seat) => seats[seat] === harnessId);
+    const savedLeads = Array.isArray(seats.tech_leads)
+      ? seats.tech_leads
+      : (seats.tech_lead ? [seats.tech_lead] : ['dsh_desktop']);
+    const techLeads = HARNESS_ORDER.filter((id) => savedLeads.includes(id));
+    return {
+      architect: HARNESS_ORDER.includes(seats.architect) ? seats.architect : 'antigravity',
+      techLeads: techLeads.length ? techLeads : ['dsh_desktop'],
+    };
+  }
+
+  function harnessSeatsState() {
+    const saved = harnessSavedSeats();
+    const architect = HARNESS_ORDER.includes(harnessUi.architectDraft) ? harnessUi.architectDraft : saved.architect;
+    const source = Array.isArray(harnessUi.techLeadsDraft) ? harnessUi.techLeadsDraft : saved.techLeads;
+    let techLeads = HARNESS_ORDER.filter((id) => source.includes(id));
+    if (!techLeads.length) techLeads = ['dsh_desktop'];
+    return { architect, techLeads };
+  }
+
+  function harnessDraftDirty(state) {
+    const saved = harnessSavedSeats();
+    return state.architect !== saved.architect
+      || state.techLeads.length !== saved.techLeads.length
+      || state.techLeads.some((id, index) => id !== saved.techLeads[index]);
   }
 
   function harnessPreviewSeat(harnessId) {
-    const assigned = harnessAssignedSeats(harnessId);
-    if (assigned.length === 1) return assigned[0];
-    return harnessUi.cardSeats[harnessId] === 'tech_lead' ? 'tech_lead' : 'architect';
+    // 交付席池优先：DSH Desktop 与 Pi Agent 的桥接/扩展只在交付席装配时释放。
+    const state = harnessSeatsState();
+    return state.techLeads.includes(harnessId) ? 'tech_lead' : 'architect';
   }
 
   function harnessUninstallSeat(harnessId) {
-    const assigned = harnessAssignedSeats(harnessId);
-    if (!assigned.length) return null;
-    if (assigned.length === 1) return assigned[0];
-    return harnessUi.cardSeats[harnessId] === 'tech_lead' ? 'tech_lead' : 'architect';
+    const state = harnessSeatsState();
+    const isArchitect = state.architect === harnessId;
+    const isTechLead = state.techLeads.includes(harnessId);
+    if (isArchitect && isTechLead) return null;
+    if (isTechLead) return 'tech_lead';
+    if (isArchitect) return 'architect';
+    return null;
   }
 
   function harnessSeatOptionsHtml(selectedId) {
     return HARNESS_ORDER.map((id) => `<option value="${esc(id)}" ${id === selectedId ? 'selected' : ''}>${esc(harnessLabelById(id))}</option>`).join('');
+  }
+
+  function harnessPoolChipsHtml(state) {
+    return HARNESS_ORDER.map((id) => {
+      const checked = state.techLeads.includes(id);
+      const runner = HARNESS_AUTO_HARNESSES.has(id);
+      const tag = runner ? '自动抢单' : 'MCP';
+      const title = runner
+        ? `${harnessLabelById(id)}：桥接 Worker 通过 SSE 自动抢单`
+        : `${harnessLabelById(id)}：MCP + Skill 接入，不后台自动抢单`;
+      return `<label class="harness-pool-chip${checked ? ' is-selected' : ''}" title="${esc(title)}">
+        <input type="checkbox" class="harness-pool-check" data-harness-pool="${esc(id)}" value="${esc(id)}" ${checked ? 'checked' : ''}>
+        <span class="harness-pool-name">${esc(harnessLabelById(id))}</span>
+        <span class="harness-pool-tag">${tag}</span>
+      </label>`;
+    }).join('');
+  }
+
+  function harnessPoolStrategyText(state) {
+    const runners = state.techLeads.filter((id) => HARNESS_AUTO_HARNESSES.has(id));
+    const mcpOnly = state.techLeads.filter((id) => !HARNESS_AUTO_HARNESSES.has(id));
+    const parts = [];
+    if (runners.length) {
+      parts.push(`${runners.map((id) => harnessLabelById(id)).join(' + ')} 自动抢单`);
+    }
+    if (mcpOnly.length) {
+      parts.push(`${mcpOnly.map((id) => harnessLabelById(id)).join(' / ')} 以 MCP + Skill 接入（不后台抢单）`);
+    }
+    let mode;
+    if (runners.length > 1) mode = `并发执行池（${runners.length} 个 Runner 可同时抢单）`;
+    else if (runners.length === 1) mode = `单交付席串行（${harnessLabelById(runners[0])}）`;
+    else mode = '仅 MCP + Skill 接入';
+    return `${mode} · ${parts.join(' · ')} · 工作包由首个认领的交付席独占（claimed_harness）`;
+  }
+
+  function harnessBridgeClientKind(client) {
+    const live = state.status && typeof state.status === 'object' ? state.status : null;
+    const summary = live && live.sse_subscribers_by_client ? live : (harnessUi.status || null);
+    return bridgeClientKind(summary, client);
   }
 
   function harnessBridgeKind() {
@@ -3155,27 +3730,31 @@
     return bridgeBadgeKind(summary);
   }
 
-  function harnessBridgeBadgeHtml() {
-    const kind = harnessBridgeKind();
-    const label = kind === 'online' ? '桥接在线' : kind === 'offline' ? '桥接离线' : '桥接未知';
+  function harnessBridgeBadgeHtml(client = 'dsh_bridge') {
+    const kind = harnessBridgeClientKind(client);
+    const prefix = client === 'pi_bridge' ? 'Pi' : 'DSH';
+    const label = kind === 'online' ? `${prefix} 桥接在线` : kind === 'offline' ? `${prefix} 桥接离线` : `${prefix} 桥接未知`;
     const tone = kind === 'online' ? 'badge--ok' : kind === 'offline' ? 'badge--warn' : '';
-    return `<span class="badge ${tone}" data-harness-bridge-badge data-bridge-kind="${kind}" title="DSH 桥接${kind === 'online' ? '在线' : kind === 'offline' ? '离线' : '状态未知'}">${label}</span>`;
+    const statusText = kind === 'online' ? '在线' : kind === 'offline' ? '离线' : '状态未知';
+    return `<span class="badge ${tone}" data-harness-bridge-badge data-bridge-client="${client}" data-bridge-kind="${kind}" title="${prefix} 桥接${statusText}">${label}</span>`;
   }
 
   function updateHarnessBridgeBadge() {
     const dialog = $('#harness-dialog');
     if (!dialog || !dialog.open) return;
-    const node = dialog.querySelector('[data-harness-bridge-badge]');
-    if (!node) return;
-    const kind = harnessBridgeKind();
-    node.className = `badge ${kind === 'online' ? 'badge--ok' : kind === 'offline' ? 'badge--warn' : ''}`.trim();
-    node.setAttribute('data-bridge-kind', kind);
-    node.textContent = kind === 'online' ? '桥接在线' : kind === 'offline' ? '桥接离线' : '桥接未知';
-    node.title = kind === 'online'
-      ? 'DSH 桥接在线：桥接事件流已连接'
-      : kind === 'offline'
-        ? 'DSH 桥接离线：未检测到桥接事件流连接'
-        : 'DSH 桥接状态未知：服务端未返回按客户端统计';
+    dialog.querySelectorAll('[data-harness-bridge-badge]').forEach((node) => {
+      const client = node.getAttribute('data-bridge-client') === 'pi_bridge' ? 'pi_bridge' : 'dsh_bridge';
+      const kind = harnessBridgeClientKind(client);
+      const prefix = client === 'pi_bridge' ? 'Pi' : 'DSH';
+      node.className = `badge ${kind === 'online' ? 'badge--ok' : kind === 'offline' ? 'badge--warn' : ''}`.trim();
+      node.setAttribute('data-bridge-kind', kind);
+      node.textContent = kind === 'online' ? `${prefix} 桥接在线` : kind === 'offline' ? `${prefix} 桥接离线` : `${prefix} 桥接未知`;
+      node.title = kind === 'online'
+        ? `${prefix} 桥接在线：桥接事件流已连接`
+        : kind === 'offline'
+          ? `${prefix} 桥接离线：未检测到桥接事件流连接`
+          : `${prefix} 桥接状态未知：服务端未返回按客户端统计`;
+    });
   }
 
   function harnessPluginPlan(steps) {
@@ -3223,13 +3802,201 @@
     return '插件尚未安装；一键装配会尝试通过 DSH 官方桌面 CLI 自动安装。';
   }
 
-  function harnessCardHtml(item, index, seats, canWrite) {
+  function harnessDshDetailHtml(item, seats) {
+    const status = harnessUi.status || {};
+    const bridge = item.bridge && typeof item.bridge === 'object' ? item.bridge : {};
+    const bridgeDir = typeof bridge.dir === 'string' ? bridge.dir : '';
+    const cliPath = typeof bridge.dsh_cli_path === 'string' ? bridge.dsh_cli_path : '';
+    const pluginSpec = typeof bridge.plugin_spec === 'string' ? bridge.plugin_spec : '';
+    const dshHomeValue = harnessUi.dshDraft !== undefined
+      ? harnessUi.dshDraft
+      : (typeof seats.dsh_home === 'string' ? seats.dsh_home : '');
+    const normalizedDir = bridgeDir.replace(/\\/g, '/');
+    const pluginCmd = bridgeDir ? `plugin_manager(action="install_bundle", target="${normalizedDir}")` : '';
+    const sseCount = status.sse_subscribers === null || status.sse_subscribers === undefined ? '0' : String(status.sse_subscribers);
+    const bridgeBlock = bridgeDir
+      ? `<div class="harness-dsh-field">
+          <span class="harness-field-label">Bridge 目录</span>
+          <div class="copy-line">
+            <code data-harness-bridge-dir>${esc(bridgeDir)}</code>
+            <button type="button" class="copy-btn harness-copy-btn" aria-label="复制 Bridge 目录" title="复制 Bridge 目录">${ICONS.copy}</button>
+          </div>
+        </div>`
+      : '';
+    const cliBlock = `<div class="harness-dsh-field">
+        <span class="harness-field-label">官方 CLI 探测路径</span>
+        ${cliPath
+          ? `<div class="copy-line">
+              <code data-harness-dsh-cli>${esc(cliPath)}</code>
+              <button type="button" class="copy-btn harness-copy-btn" aria-label="复制官方 CLI 路径" title="复制官方 CLI 路径">${ICONS.copy}</button>
+            </div>`
+          : '<div class="harness-dsh-missing">未探测到 DSH 官方桌面 CLI（dsh.cmd），装配时将降级为手动安装</div>'}
+      </div>`;
+    const sourceBlock = `<div class="harness-dsh-field">
+        <span class="harness-field-label">当前插件来源</span>
+        ${pluginSpec
+          ? `<div class="copy-line">
+              <code data-harness-plugin-spec>${esc(pluginSpec)}</code>
+              <button type="button" class="copy-btn harness-copy-btn" aria-label="复制插件来源" title="复制插件来源">${ICONS.copy}</button>
+            </div>`
+          : `<div class="harness-dsh-missing">${bridge.plugin_installed ? '已安装，但未读到插件来源' : '未安装 dsh-hub-bridge 插件'}</div>`}
+      </div>`;
+    const devNote = bridge.is_dev_link
+      ? '<div class="harness-dsh-note harness-dsh-note--warn">开发态已保护：检测到开发态插件链接，装配与卸载都会保留源码链接，不执行覆盖安装或卸载。</div>'
+      : '';
+    const readonlyAttrs = harnessCanWrite() ? '' : ' disabled title="请在桌面端主窗口内嵌模式下执行"';
+    return `<div class="harness-row-detail" id="harness-detail-dsh_desktop" data-harness-detail="dsh_desktop">
+      <div class="harness-dsh">
+        <div class="harness-dsh-row">
+          <label class="harness-field-label" for="harness-dsh-home">DSH_HOME 目录探测</label>
+          <div class="harness-dsh-input">
+            <input class="input harness-mono" id="harness-dsh-home" type="text" placeholder="例如 D:/dsh_home" autocomplete="off" spellcheck="false" value="${esc(dshHomeValue)}">
+            <button type="button" class="btn btn--sm" data-harness-reprobe>重新探测</button>
+          </div>
+        </div>
+        ${bridgeBlock}
+        ${cliBlock}
+        ${sourceBlock}
+        ${devNote}
+        <div class="harness-dsh-meta">实时事件流订阅数：<span data-harness-sse-count>${esc(sseCount)}</span></div>
+      </div>
+      <div class="harness-detail-actions">
+        <button type="button" class="btn btn--sm btn--danger-ghost" data-harness-action="uninstall"${readonlyAttrs}>卸载 DSH 配置与插件</button>
+        <span class="harness-detail-hint">卸载会先备份 Skill；开发态链接会保留</span>
+      </div>
+      <details class="harness-troubleshoot">
+        <summary>排障路径与降级/启动命令</summary>
+        <div class="harness-troubleshoot-body">
+          <p>桥接文件目录：<code>${esc(bridgeDir || '（未探测到）')}</code></p>
+          <p>插件状态：${esc(harnessPluginStatusText(bridge) || '（未知）')}</p>
+          <p>手动安装命令（降级备用）：</p>
+          <div class="copy-line">
+            <code data-harness-plugin-cmd>${esc(pluginCmd)}</code>
+            <button type="button" class="copy-btn harness-copy-btn" aria-label="复制 plugin_manager 命令" title="复制命令">${ICONS.copy}</button>
+          </div>
+          <p>降级顺序：DSH 官方桌面 CLI 自动安装 → 失败或缺失时执行上面的 plugin_manager 命令（或在 Plugins → Add plugin 选择桥接目录）→ 重启 DSH Desktop 并在 Plugins 页面启用 dsh-hub-bridge。</p>
+          <p>启动命令：装配完成后重启 DSH Desktop，桥接插件会随宿主启动并连接 ?client=dsh_bridge。</p>
+        </div>
+      </details>
+    </div>`;
+  }
+
+  function harnessPiDetailHtml(item, seats) {
+    const status = harnessUi.status || {};
+    const extension = item.extension && typeof item.extension === 'object' ? item.extension : {};
+    const extensionDir = typeof extension.dir === 'string' ? extension.dir : '';
+    const piDir = typeof seats.pi_agent_dir === 'string' && seats.pi_agent_dir.trim()
+      ? seats.pi_agent_dir.trim()
+      : '';
+    const files = Number.isFinite(Number(extension.files)) ? Number(extension.files) : 0;
+    const releasedText = extension.released
+      ? '已释放且与内嵌版本一致'
+      : extension.installed
+        ? '已检测到扩展目录，但内容不完整或已过期，需要重新装配'
+        : '尚未释放';
+    const cliPath = typeof item.cli_path === 'string' ? item.cli_path : '';
+    const hubUrl = status.hub_url ? String(status.hub_url) : '';
+    const normalizedDir = extensionDir.replace(/\\/g, '/');
+    const workerCmd = extensionDir ? `node "${normalizedDir}/worker.mjs" --base-url ${hubUrl}` : '';
+    const extensionCmd = extensionDir ? `pi --extension "${normalizedDir}"` : '';
+    const readonlyAttrs = harnessCanWrite() ? '' : ' disabled title="请在桌面端主窗口内嵌模式下执行"';
+    return `<div class="harness-row-detail" id="harness-detail-pi_agent" data-harness-detail="pi_agent">
+      <div class="harness-pi-probe">
+        <div class="harness-dsh-field">
+          <span class="harness-field-label">Pi Agent 目录</span>
+          ${piDir
+            ? `<div class="copy-line">
+                <code data-harness-pi-dir>${esc(piDir)}</code>
+                <button type="button" class="copy-btn harness-copy-btn" aria-label="复制 Pi Agent 目录" title="复制 Pi Agent 目录">${ICONS.copy}</button>
+              </div>`
+            : '<div class="harness-dsh-missing">未探测到 Pi Agent 目录（pi_agent_dir）</div>'}
+        </div>
+        <div class="harness-dsh-field">
+          <span class="harness-field-label">扩展目录探测</span>
+          ${extensionDir
+            ? `<div class="copy-line">
+                <code data-harness-pi-extension-dir>${esc(extensionDir)}</code>
+                <button type="button" class="copy-btn harness-copy-btn" aria-label="复制扩展目录" title="复制扩展目录">${ICONS.copy}</button>
+              </div>`
+            : '<div class="harness-dsh-missing">未找到 pi-hub-bridge 扩展目录</div>'}
+        </div>
+        <div class="harness-dsh-field">
+          <span class="harness-field-label">扩展文件</span>
+          <div class="harness-pi-meta">已探测 <strong data-harness-pi-files>${esc(files)}</strong> 个文件 · ${esc(releasedText)}</div>
+        </div>
+        <div class="harness-dsh-field">
+          <span class="harness-field-label">Pi CLI 探测路径</span>
+          ${cliPath
+            ? `<div class="copy-line">
+                <code data-harness-pi-cli>${esc(cliPath)}</code>
+                <button type="button" class="copy-btn harness-copy-btn" aria-label="复制 Pi CLI 路径" title="复制 Pi CLI 路径">${ICONS.copy}</button>
+              </div>`
+            : '<div class="harness-dsh-missing">未探测到 Pi CLI（pi / pi.cmd / pi.exe），可由 AGENT_HUB_PI_CMD 指定</div>'}
+        </div>
+        <div class="harness-dsh-meta">桥接实时事件流：${harnessBridgeBadgeHtml('pi_bridge')} · 内嵌 10 个运行期文件（不含 test/ 与 test-kit/）</div>
+      </div>
+      <div class="harness-detail-actions">
+        <button type="button" class="btn btn--sm btn--danger-ghost" data-harness-action="uninstall"${readonlyAttrs}>卸载 Pi 扩展与 Skill</button>
+        <span class="harness-detail-hint">卸载会先备份扩展目录与对应 Skill</span>
+      </div>
+      <details class="harness-troubleshoot">
+        <summary>排障路径与降级/启动命令</summary>
+        <div class="harness-troubleshoot-body">
+          <p>启动 Pi Agent 交付席 Worker：</p>
+          <div class="copy-line">
+            <code data-harness-pi-worker-cmd>${esc(workerCmd)}</code>
+            <button type="button" class="copy-btn harness-copy-btn" aria-label="复制 Worker 启动命令" title="复制 Worker 启动命令">${ICONS.copy}</button>
+          </div>
+          <p>降级手动加载扩展：</p>
+          <div class="copy-line">
+            <code data-harness-pi-extension-cmd>${esc(extensionCmd)}</code>
+            <button type="button" class="copy-btn harness-copy-btn" aria-label="复制扩展手动加载命令" title="复制扩展手动加载命令">${ICONS.copy}</button>
+          </div>
+          <p>排障：普通交互式 pi 会话保持静默，仅保留 /hub 查询；托管交付由 Worker 注入 AGENT_HUB_WORK_PACKAGE_ID 后拉起 pi --mode rpc；Worker 通过 ?client=pi_bridge 自动抢单，若未抢单请检查交付席池是否勾选 Pi Agent 与 SSE 订阅数。</p>
+        </div>
+      </details>
+    </div>`;
+  }
+
+  function harnessGenericDetailHtml(item) {
+    const id = String(item.harness);
+    const configPath = typeof item.config_path === 'string' ? item.config_path : '';
+    const readonlyAttrs = harnessCanWrite() ? '' : ' disabled title="请在桌面端主窗口内嵌模式下执行"';
+    return `<div class="harness-row-detail" id="harness-detail-${esc(id)}" data-harness-detail="${esc(id)}">
+      <div class="harness-generic-probe">
+        <div class="harness-dsh-field">
+          <span class="harness-field-label">配置文件路径探测</span>
+          ${configPath
+            ? `<div class="copy-line">
+                <code data-harness-config-path>${esc(configPath)}</code>
+                <button type="button" class="copy-btn harness-copy-btn" aria-label="复制配置路径" title="复制配置路径">${ICONS.copy}</button>
+              </div>`
+            : '<div class="harness-dsh-missing">未探测到配置文件路径</div>'}
+        </div>
+        <div class="harness-dsh-meta">装配写入 MCP 条目与对应席位 Skill；预览可先查看将写入的片段。</div>
+      </div>
+      <div class="harness-detail-actions">
+        <button type="button" class="btn btn--sm btn--danger-ghost" data-harness-action="uninstall"${readonlyAttrs}>卸载配置</button>
+        <span class="harness-detail-hint">卸载会先自动备份，再移除 MCP 条目与对应 Skill</span>
+      </div>
+      <details class="harness-troubleshoot">
+        <summary>排障路径与降级/启动命令</summary>
+        <div class="harness-troubleshoot-body">
+          <p>排障路径：核对上面的配置文件路径与 MCP 条目中的 agent-hub 命令是否指向当前 CLI。</p>
+          <p>降级方式：一键装配不可用时，点击「预览」复制将写入的片段后手动合并到配置文件，再重启对应客户端。</p>
+        </div>
+      </details>
+    </div>`;
+  }
+
+  function harnessRowHtml(item, index, seats, state, canWrite) {
     const id = String(item.harness);
     const label = harnessLabel(item, id);
-    const assigned = HARNESS_SEAT_IDS.filter((seat) => seats[seat] === id);
-    const seatBadges = assigned.length
-      ? assigned.map((seat) => `<span class="badge badge--accent">${esc(HARNESS_SEAT_NAMES[seat])}</span>`).join('')
-      : '<span class="badge">未指派</span>';
+    const expanded = Boolean(harnessUi.expanded[id]);
+    const seatBadges = [];
+    if (state.architect === id) seatBadges.push('<span class="badge badge--accent">审阅席</span>');
+    if (state.techLeads.includes(id)) seatBadges.push('<span class="badge badge--ok">交付席</span>');
+    if (!seatBadges.length) seatBadges.push('<span class="badge">未指派</span>');
 
     const badges = [];
     if (item.client_detected) badges.push('<span class="badge badge--ok">客户端已检测</span>');
@@ -3258,102 +4025,33 @@
         badges.push('<span class="badge badge--warn">插件未启用</span>');
       }
       if (item.bridge.is_dev_link) badges.push('<span class="badge badge--warn">开发态已保护</span>');
-      badges.push(harnessBridgeBadgeHtml());
+      badges.push(harnessBridgeBadgeHtml('dsh_bridge'));
+    }
+    if (id === 'pi_agent' && item.extension && typeof item.extension === 'object') {
+      if (item.extension.released) badges.push('<span class="badge badge--ok">扩展已释放</span>');
+      else if (item.extension.installed) badges.push('<span class="badge badge--warn">扩展需更新</span>');
+      else badges.push('<span class="badge">扩展未释放</span>');
+      badges.push(harnessBridgeBadgeHtml('pi_bridge'));
     }
 
-    let seatRow;
-    if (assigned.length === 1) {
-      seatRow = `<div class="harness-card-seat">
-        <span class="harness-field-label">装配席位</span>
-        <span class="badge badge--accent">${esc(HARNESS_SEAT_NAMES[assigned[0]])}</span>
-      </div>`;
-    } else {
-      const selected = harnessUi.cardSeats[id] === 'tech_lead' ? 'tech_lead' : 'architect';
-      seatRow = `<div class="harness-card-seat">
-        <label class="harness-field-label" for="harness-card-seat-${index}">装配席位</label>
-        <select class="select harness-card-seat-select" id="harness-card-seat-${index}" data-harness-card-seat="${esc(id)}">
-          <option value="architect" ${selected === 'architect' ? 'selected' : ''}>审阅席</option>
-          <option value="tech_lead" ${selected === 'tech_lead' ? 'selected' : ''}>交付席</option>
-        </select>
-      </div>`;
-    }
-
-    let dshExtras = '';
-    if (id === 'dsh_desktop') {
-      const bridge = item.bridge && typeof item.bridge === 'object' ? item.bridge : null;
-      const bridgeDir = bridge && typeof bridge.dir === 'string' ? bridge.dir : '';
-      const cliPath = bridge && typeof bridge.dsh_cli_path === 'string' ? bridge.dsh_cli_path : '';
-      const pluginSpec = bridge && typeof bridge.plugin_spec === 'string' ? bridge.plugin_spec : '';
-      const bridgeBlock = bridgeDir
-        ? `<div class="harness-dsh-field">
-            <span class="harness-field-label">Bridge 目录</span>
-            <div class="copy-line">
-              <code data-harness-bridge-dir></code>
-              <button type="button" class="copy-btn harness-copy-btn" aria-label="复制 Bridge 目录" title="复制 Bridge 目录">${ICONS.copy}</button>
-            </div>
-          </div>`
-        : '';
-      const cliBlock = `<div class="harness-dsh-field">
-          <span class="harness-field-label">官方 CLI 探测路径</span>
-          ${cliPath
-            ? `<div class="copy-line">
-                <code data-harness-dsh-cli>${esc(cliPath)}</code>
-                <button type="button" class="copy-btn harness-copy-btn" aria-label="复制官方 CLI 路径" title="复制官方 CLI 路径">${ICONS.copy}</button>
-              </div>`
-            : '<div class="harness-dsh-missing">未探测到 DSH 官方桌面 CLI（dsh.cmd），装配时将降级为手动安装</div>'}
-        </div>`;
-      const sourceBlock = `<div class="harness-dsh-field">
-          <span class="harness-field-label">当前插件来源</span>
-          ${pluginSpec
-            ? `<div class="copy-line">
-                <code data-harness-plugin-spec>${esc(pluginSpec)}</code>
-                <button type="button" class="copy-btn harness-copy-btn" aria-label="复制插件来源" title="复制插件来源">${ICONS.copy}</button>
-              </div>`
-            : `<div class="harness-dsh-missing">${bridge && bridge.plugin_installed ? '已安装，但未读到插件来源' : '未安装 dsh-hub-bridge 插件'}</div>`}
-        </div>`;
-      const devNote = bridge && bridge.is_dev_link
-        ? '<div class="harness-dsh-note harness-dsh-note--warn">开发态已保护：检测到开发态插件链接，装配与卸载都会保留源码链接，不执行覆盖安装或卸载。</div>'
-        : '';
-      const pluginBlock = bridge && bridge.released && bridgeDir
-        ? `<div class="harness-dsh-field">
-            <span class="harness-field-label">手动安装指令（降级备用）</span>
-            <div class="copy-line">
-              <code data-harness-plugin-cmd></code>
-              <button type="button" class="copy-btn harness-copy-btn" aria-label="复制 plugin_manager 命令" title="复制命令">${ICONS.copy}</button>
-            </div>
-          </div>`
-        : '';
-      dshExtras = `<div class="harness-dsh">
-        <div class="harness-dsh-row">
-          <label class="harness-field-label" for="harness-dsh-home">DSH_HOME</label>
-          <div class="harness-dsh-input">
-            <input class="input harness-mono" id="harness-dsh-home" type="text" placeholder="例如 D:/dsh_home" autocomplete="off" spellcheck="false">
-            <button type="button" class="btn btn--sm" data-harness-reprobe>重新探测</button>
-          </div>
-        </div>
-        ${bridgeBlock}
-        ${cliBlock}
-        ${sourceBlock}
-        ${devNote}
-        ${pluginBlock}
-        <div class="harness-dsh-meta">实时事件流订阅数：<span data-harness-sse-count></span></div>
-      </div>`;
-    }
+    let detailHtml;
+    if (id === 'dsh_desktop') detailHtml = harnessDshDetailHtml(item, seats);
+    else if (id === 'pi_agent') detailHtml = harnessPiDetailHtml(item, seats);
+    else detailHtml = harnessGenericDetailHtml(item);
 
     const readonlyAttrs = canWrite ? '' : ' disabled title="请在桌面端主窗口内嵌模式下执行"';
-    return `<article class="harness-card" data-harness-id="${esc(id)}" data-harness-index="${index}">
-      <div class="harness-card-head">
-        <h3 class="harness-card-title">${esc(label)}</h3>
-        <div class="harness-badges">${seatBadges}</div>
+    return `<article class="harness-row" data-harness-id="${esc(id)}" data-harness-index="${index}" data-harness-expanded="${expanded ? 'true' : 'false'}">
+      <div class="harness-row-main">
+        <h3 class="harness-row-title">${esc(label)}</h3>
+        <div class="harness-row-seats">${seatBadges.join('')}</div>
+        <div class="harness-row-badges">${badges.join('')}</div>
+        <div class="harness-row-actions">
+          <button type="button" class="btn btn--sm" data-harness-action="preview">预览</button>
+          <button type="button" class="btn btn--sm btn--primary" data-harness-action="apply"${readonlyAttrs}>一键装配</button>
+          <button type="button" class="btn btn--sm btn--ghost harness-detail-toggle" data-harness-toggle="${esc(id)}" aria-expanded="${expanded ? 'true' : 'false'}" aria-controls="harness-detail-${esc(id)}" title="展开或收起详情">详情 ▾</button>
+        </div>
       </div>
-      <div class="harness-badges">${badges.join('')}</div>
-      ${seatRow}
-      ${dshExtras}
-      <div class="harness-actions">
-        <button type="button" class="btn btn--sm" data-harness-action="preview">预览改动</button>
-        <button type="button" class="btn btn--sm btn--primary" data-harness-action="apply"${readonlyAttrs}>一键装配</button>
-        <button type="button" class="btn btn--sm btn--danger-ghost" data-harness-action="uninstall"${readonlyAttrs}>卸载配置</button>
-      </div>
+      <div class="harness-row-detail" id="harness-detail-${esc(id)}" data-harness-detail="${esc(id)}"${expanded ? '' : ' hidden'}>${detailHtml}</div>
     </article>`;
   }
 
@@ -3532,8 +4230,8 @@
       if (!HARNESS_ORDER.includes(item.harness)) ordered.push(item);
     });
 
-    const selectedArchitect = HARNESS_ORDER.includes(seats.architect) ? seats.architect : 'antigravity';
-    const selectedTechLead = HARNESS_ORDER.includes(seats.tech_lead) ? seats.tech_lead : 'dsh_desktop';
+    const seatState = harnessSeatsState();
+    const dirty = harnessDraftDirty(seatState);
     const readOnlyCallout = canWrite ? '' : `<div class="warn-callout harness-readonly">
       <strong>请在桌面端主窗口内嵌模式下执行一键写入</strong>
       <span>当前为只读模式：可查看探测状态、预览改动并复制配置，写入与席位保存已禁用</span>
@@ -3543,7 +4241,7 @@
       : '';
     const saveDisabled = canWrite ? '' : ' disabled title="请在桌面端主窗口内嵌模式下执行"';
     const readOnlyNote = canWrite ? '' : '<span class="harness-readonly-note">只读模式：席位指派不会保存</span>';
-    const cardsHtml = ordered.map((item, index) => harnessCardHtml(item, index, seats, canWrite)).join('');
+    const rowsHtml = ordered.map((item, index) => harnessRowHtml(item, index, seats, seatState, canWrite)).join('');
 
     dialog.innerHTML = `<div class="harness-shell">
       <div class="harness-head">
@@ -3557,21 +4255,25 @@
       <div class="harness-body">
         <div class="danger-callout harness-config-invalid" hidden></div>
         ${readOnlyCallout}
-        <section class="harness-seats" aria-label="席位指派">
-          <div class="harness-seat">
-            <label class="harness-seat-label" for="harness-seat-architect">审阅席（架构与审阅）</label>
-            <select class="select harness-seat-select" id="harness-seat-architect" data-harness-seat="architect">${harnessSeatOptionsHtml(selectedArchitect)}</select>
+        <section class="harness-seats harness-orchestration" aria-label="席位编排">
+          <div class="harness-orchestration-main">
+            <div class="harness-seat harness-seat--architect">
+              <label class="harness-seat-label" for="harness-seat-architect">审阅席（单选）</label>
+              <select class="select harness-seat-select" id="harness-seat-architect" data-harness-seat="architect">${harnessSeatOptionsHtml(seatState.architect)}</select>
+            </div>
+            <div class="harness-seat harness-seat--pool">
+              <span class="harness-seat-label" id="harness-pool-label">交付席执行池（多选胶囊，至少 1 个）</span>
+              <div class="harness-pool" role="group" aria-labelledby="harness-pool-label">${harnessPoolChipsHtml(seatState)}</div>
+            </div>
+            <div class="harness-save">
+              <button type="button" class="btn btn--primary harness-save-btn" data-harness-save${saveDisabled}>保存席位指派</button>
+              ${readOnlyNote}
+              <span class="harness-save-state" data-harness-save-state>${dirty ? '有未保存改动' : '已与保存的编排一致'}</span>
+            </div>
           </div>
-          <div class="harness-seat">
-            <label class="harness-seat-label" for="harness-seat-tech-lead">交付席（编码与交付）</label>
-            <select class="select harness-seat-select" id="harness-seat-tech-lead" data-harness-seat="tech_lead">${harnessSeatOptionsHtml(selectedTechLead)}</select>
-          </div>
-          <div class="harness-save">
-            <button type="button" class="btn btn--primary harness-save-btn" data-harness-save${saveDisabled}>保存席位指派</button>
-            ${readOnlyNote}
-          </div>
+          <p class="harness-strategy" data-harness-strategy>并发策略：${esc(harnessPoolStrategyText(seatState))}</p>
         </section>
-        <div class="harness-grid">${cardsHtml}</div>
+        <div class="harness-list">${rowsHtml}</div>
       </div>
     </div>`;
 
@@ -3598,31 +4300,6 @@
           );
           invalidBox.append(line);
         });
-      }
-    }
-
-    const dshCard = dialog.querySelector('.harness-card[data-harness-id="dsh_desktop"]');
-    if (dshCard) {
-      const input = dshCard.querySelector('#harness-dsh-home');
-      if (input) {
-        input.value = harnessUi.dshDraft !== undefined
-          ? harnessUi.dshDraft
-          : (typeof seats.dsh_home === 'string' ? seats.dsh_home : '');
-      }
-      const dshItem = byId.get('dsh_desktop');
-      const bridge = dshItem && dshItem.bridge && typeof dshItem.bridge === 'object' ? dshItem.bridge : null;
-      const bridgeDir = bridge && typeof bridge.dir === 'string' ? bridge.dir : '';
-      const bridgeNode = dshCard.querySelector('[data-harness-bridge-dir]');
-      if (bridgeNode) bridgeNode.textContent = bridgeDir;
-      const pluginNode = dshCard.querySelector('[data-harness-plugin-cmd]');
-      if (pluginNode) {
-        const normalized = bridgeDir.replace(/\\/g, '/');
-        pluginNode.textContent = `plugin_manager(action="install_bundle", target="${normalized}")`;
-      }
-      const sseNode = dshCard.querySelector('[data-harness-sse-count]');
-      if (sseNode) {
-        const count = status.sse_subscribers;
-        sseNode.textContent = count === null || count === undefined ? '0' : String(count);
       }
     }
 
@@ -3672,14 +4349,35 @@
     if (saveButton) saveButton.addEventListener('click', () => saveHarnessSeats(saveButton));
     dialog.querySelectorAll('[data-harness-seat]').forEach((select) => {
       select.addEventListener('change', () => {
-        if (!harnessCanWrite()) return;
-        saveHarnessSeats(select);
+        harnessUi.architectDraft = HARNESS_ORDER.includes(select.value) ? select.value : 'antigravity';
+        renderHarnessDialog();
       });
     });
-    dialog.querySelectorAll('[data-harness-card-seat]').forEach((select) => {
-      select.addEventListener('change', () => {
-        const id = select.getAttribute('data-harness-card-seat') || '';
-        if (id) harnessUi.cardSeats[id] = select.value === 'tech_lead' ? 'tech_lead' : 'architect';
+    dialog.querySelectorAll('[data-harness-pool]').forEach((checkbox) => {
+      checkbox.addEventListener('change', () => {
+        const id = checkbox.getAttribute('data-harness-pool') || '';
+        if (!HARNESS_ORDER.includes(id)) return;
+        const current = harnessSeatsState().techLeads;
+        const next = checkbox.checked
+          ? [...current, id]
+          : current.filter((candidate) => candidate !== id);
+        if (!next.length) {
+          checkbox.checked = true;
+          toast('交付席执行池至少保留 1 个执行端。', 'warn');
+          return;
+        }
+        harnessUi.techLeadsDraft = HARNESS_ORDER.filter((candidate) => next.includes(candidate));
+        renderHarnessDialog();
+      });
+    });
+    dialog.querySelectorAll('[data-harness-toggle]').forEach((toggle) => {
+      toggle.addEventListener('click', () => {
+        const id = toggle.getAttribute('data-harness-toggle') || '';
+        if (!id) return;
+        const next = !harnessUi.expanded[id];
+        if (next) harnessUi.expanded[id] = true;
+        else delete harnessUi.expanded[id];
+        renderHarnessDialog();
       });
     });
     const reprobe = dialog.querySelector('[data-harness-reprobe]');
@@ -3712,8 +4410,10 @@
     if (!dialog) return;
     if (!dialog.open) dialog.showModal();
     harnessUi.preview = null;
-    harnessUi.cardSeats = {};
     harnessUi.dshDraft = undefined;
+    harnessUi.architectDraft = undefined;
+    harnessUi.techLeadsDraft = undefined;
+    harnessUi.expanded = {};
     harnessUi.status = null;
     const seq = ++harnessUi.seq;
     renderHarnessLoading();
@@ -3831,8 +4531,10 @@
     const item = harnesses.find((entry) => entry && entry.harness === harnessId);
     const label = harnessLabel(item, harnessId);
     const scopeText = harnessId === 'dsh_desktop'
-      ? '将先自动备份，再移除 MCP 配置、对应 Skill 与 DSH 桥接插件（开发态链接会保留）'
-      : '将先自动备份，再移除 MCP 配置与对应 Skill';
+      ? '将先自动备份，再卸载 DSH 桥接插件并移除对应 Skill（开发态链接会保留）'
+      : harnessId === 'pi_agent'
+        ? '将先自动备份，再移除对应 Skill 与 pi-hub-bridge 扩展目录'
+        : '将先自动备份，再移除 MCP 配置与对应 Skill';
     const confirmed = window.confirm(`确认卸载 ${label} 的 Agent Hub 配置？${scopeText}。`);
     if (!confirmed) return;
     const seat = harnessUninstallSeat(harnessId);
@@ -3869,21 +4571,27 @@
     if (!dialog || !dialog.open || !harnessUi.status || !harnessCanWrite()) return;
     const seats = harnessUi.status.seats && typeof harnessUi.status.seats === 'object' ? harnessUi.status.seats : {};
     const architectSelect = dialog.querySelector('[data-harness-seat="architect"]');
-    const techLeadSelect = dialog.querySelector('[data-harness-seat="tech_lead"]');
-    const architect = architectSelect ? architectSelect.value : (HARNESS_ORDER.includes(seats.architect) ? seats.architect : 'antigravity');
-    const techLead = techLeadSelect ? techLeadSelect.value : (HARNESS_ORDER.includes(seats.tech_lead) ? seats.tech_lead : 'dsh_desktop');
+    const seatState = harnessSeatsState();
+    const architect = architectSelect && HARNESS_ORDER.includes(architectSelect.value)
+      ? architectSelect.value
+      : seatState.architect;
+    const techLeads = seatState.techLeads;
     const dshHome = harnessDshHomeValue();
+    const body = { architect, tech_leads: techLeads, dsh_home: dshHome };
+    if (typeof seats.pi_agent_dir === 'string') body.pi_agent_dir = seats.pi_agent_dir;
     const seq = harnessUi.seq;
     await withButtonTask(trigger || null, async () => {
       const result = await harnessApi('/api/harness/seats', {
         method: 'PUT',
-        body: { architect, tech_lead: techLead, dsh_home: dshHome },
+        body,
       });
       if (seq !== harnessUi.seq || !harnessUi.status) return;
       if (result && result.seats) {
         harnessUi.status.seats = { ...seats, ...result.seats };
       }
       harnessUi.dshDraft = undefined;
+      harnessUi.architectDraft = undefined;
+      harnessUi.techLeadsDraft = undefined;
       toast('席位指派已保存', 'success');
       renderHarnessDialog();
     });
@@ -3913,8 +4621,10 @@
     dialog.addEventListener('close', () => {
       harnessUi.seq += 1;
       harnessUi.preview = null;
-      harnessUi.cardSeats = {};
       harnessUi.dshDraft = undefined;
+      harnessUi.architectDraft = undefined;
+      harnessUi.techLeadsDraft = undefined;
+      harnessUi.expanded = {};
       harnessUi.status = null;
       dialog.innerHTML = '';
     });
@@ -3980,6 +4690,17 @@
         const decision = findDecision(Number(trigger.dataset.decisionId));
         const resolution = trigger.dataset.resolution;
         if (decision && resolution) openResolveModal(decision, resolution);
+        break;
+      }
+      case 'toggle-architect-inbox':
+        toggleArchitectInbox();
+        break;
+      case 'takeover-decision':
+        toggleOwnerTakeover(trigger.dataset.decisionId);
+        break;
+      case 'sync-architect-usage': {
+        const id = Number(trigger.dataset.initiativeId);
+        if (Number.isFinite(id)) syncArchitectUsage(id, trigger);
         break;
       }
       case 'add-package': {
@@ -4102,6 +4823,7 @@
       const decision = findDecision(link.decision);
       if (decision) {
         state.inboxExpanded = true;
+        if (decisionTier(decision) === 'ARCHITECT') state.architectInboxExpanded = true;
         state.activeDecisionId = decision.id;
         renderInbox();
         const card = decisionCardElement(decision.id);
@@ -4233,12 +4955,16 @@
   }
 
   function moveActiveDecision(direction) {
-    if (!state.decisions.length) return;
-    let index = state.decisions.findIndex((item) => item.id === state.activeDecisionId);
+    const { human, architect } = splitDecisions();
+    // 主人优先在置顶的「待主人拍板」里移动；只有审阅席事项时再落到审阅席分组。
+    const pool = human.length ? human : architect;
+    if (!pool.length) return;
+    let index = pool.findIndex((item) => item.id === state.activeDecisionId);
     if (index < 0) index = direction > 0 ? -1 : 0;
-    const next = (index + direction + state.decisions.length) % state.decisions.length;
-    state.activeDecisionId = state.decisions[next].id;
+    const next = (index + direction + pool.length) % pool.length;
+    state.activeDecisionId = pool[next].id;
     state.inboxExpanded = true;
+    if (decisionTier(pool[next]) === 'ARCHITECT') state.architectInboxExpanded = true;
     renderInbox();
     const card = decisionCardElement(state.activeDecisionId);
     if (card) {
@@ -4249,7 +4975,11 @@
 
   function focusRecommendedAction() {
     if (!state.decisions.length) return false;
-    if (!findDecision(state.activeDecisionId)) state.activeDecisionId = state.decisions[0].id;
+    const { human } = splitDecisions();
+    const firstDecision = human.length ? human[0] : state.decisions[0];
+    if (!findDecision(state.activeDecisionId)) state.activeDecisionId = firstDecision.id;
+    const activeDecision = findDecision(state.activeDecisionId);
+    if (activeDecision && decisionTier(activeDecision) === 'ARCHITECT') state.architectInboxExpanded = true;
     if (!state.inboxExpanded) {
       state.inboxExpanded = true;
       renderInbox();
@@ -4258,7 +4988,8 @@
     if (!card) return false;
     const preferred = card.querySelector('[data-recommended="true"]');
     const fallback = card.querySelector('.decision-actions button[data-action="resolve-decision"]');
-    const target = preferred || fallback;
+    const takeover = card.querySelector('[data-action="takeover-decision"]');
+    const target = preferred || fallback || takeover;
     if (!target) return false;
     target.focus({ preventScroll: true });
     target.scrollIntoView({ block: 'nearest' });

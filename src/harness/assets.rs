@@ -1,7 +1,9 @@
 //! Embedded skills and bridge plugin assets.
 //!
-//! The bridge runtime ships 16 files; its `test/` and `test-kit/` trees are
-//! development-only and must never be embedded or released.
+//! The DSH bridge runtime ships 17 files (including `lib/usage.js`); the Pi Agent bridge runtime
+//! ships 10 files (`index.js`, `worker.mjs`, `package.json`, `README.md` and six `lib/*.js`
+//! modules). Their `test/` and `test-kit/` trees are development-only and must never be embedded
+//! or released.
 
 use std::borrow::Cow;
 use std::io::ErrorKind;
@@ -22,8 +24,16 @@ pub struct EmbeddedSkills;
 #[exclude = "test-kit/*"]
 pub struct EmbeddedBridge;
 
-pub const BRIDGE_RUNTIME_FILE_COUNT: usize = 16;
+#[derive(rust_embed::Embed)]
+#[folder = "pi-hub-bridge/"]
+#[exclude = "test/*"]
+#[exclude = "test-kit/*"]
+pub struct EmbeddedPiBridge;
+
+pub const BRIDGE_RUNTIME_FILE_COUNT: usize = 17;
 pub const BRIDGE_DIR_NAME: &str = "dsh-hub-bridge";
+pub const PI_BRIDGE_RUNTIME_FILE_COUNT: usize = 10;
+pub const PI_BRIDGE_DIR_NAME: &str = "pi-hub-bridge";
 
 const BRIDGE_PATCH_FILE: &str = "cordis.patch.yml";
 
@@ -51,6 +61,29 @@ pub fn bridge_files() -> Result<Vec<(String, Cow<'static, [u8]>)>, HarnessError>
         let file = EmbeddedBridge::get(&name).ok_or_else(|| HarnessError::Io {
             path: PathBuf::from(&name),
             source: std::io::Error::new(ErrorKind::NotFound, "embedded bridge asset is missing"),
+        })?;
+        files.push((name, file.data));
+    }
+    Ok(files)
+}
+
+/// All embedded `pi-hub-bridge` runtime files as `(forward-slash relative path, bytes)`,
+/// sorted by path. `test/` and `test-kit/` are never returned.
+#[allow(clippy::type_complexity)]
+pub fn pi_bridge_files() -> Result<Vec<(String, Cow<'static, [u8]>)>, HarnessError> {
+    let mut names: Vec<String> = EmbeddedPiBridge::iter().map(Cow::into_owned).collect();
+    names.sort();
+    let mut files = Vec::with_capacity(names.len());
+    for name in names {
+        if name.starts_with("test/") || name.starts_with("test-kit/") {
+            continue;
+        }
+        let file = EmbeddedPiBridge::get(&name).ok_or_else(|| HarnessError::Io {
+            path: PathBuf::from(&name),
+            source: std::io::Error::new(
+                ErrorKind::NotFound,
+                "embedded pi-hub-bridge asset is missing",
+            ),
         })?;
         files.push((name, file.data));
     }

@@ -7,9 +7,12 @@ import {
 } from './messages.js'
 import { RotationManager } from './rotation.js'
 import { SseReconnector } from './sse.js'
+import { UsageReporter } from './usage.js'
 import { WatchdogManager } from './watchdog.js'
 
 const ACTIVE_DELIVERY_STATUSES = new Set(['IN_DEV', 'GATE_CHECKING', 'IN_REVIEW', 'MERGING'])
+
+const BRIDGE_HARNESS = 'dsh_desktop'
 
 const WAKE_TRIGGERS = new Set([
   'gate_failed',
@@ -18,6 +21,12 @@ const WAKE_TRIGGERS = new Set([
   'decision_resolved',
   'work_package_resumed',
 ])
+
+// How long a gate_failed SSE echo is treated as the echo of the hub_submit
+// response that just finished in this process. The normal case is the event
+// arriving while the POST is in flight; the short grace window covers an SSE
+// frame that lands just after the HTTP response.
+const GATE_FAILED_ECHO_WINDOW_MS = 15_000
 
 function isActiveDelivery(status) {
   return ACTIVE_DELIVERY_STATUSES.has(status)
@@ -36,6 +45,16 @@ function occupiesSlot(pkg) {
   }
   if (pkg.status === 'BLOCKED_ON_HUMAN') return isActiveDelivery(pkg.blocked_from)
   return false
+}
+
+// A package claimed by another delivery seat (for example pi_agent) must not
+// be recovered or woken by this bridge. NULL/empty stays backward compatible
+// with hubs that predate claimed_harness.
+function claimedByThisBridge(pkg) {
+  const claimed = pkg?.claimed_harness
+  if (claimed === undefined || claimed === null) return true
+  const value = String(claimed).trim().toLowerCase()
+  return value === '' || value === BRIDGE_HARNESS
 }
 
 function messageOf(error) {
@@ -67,6 +86,11 @@ export class HubBridge {
       randomUUID: runtime.randomUUID,
       logger: this.logger,
     })
+    this.usage = new UsageReporter({
+      client: this.client,
+      sessions: this.sessions,
+      logger: this.logger,
+    })
 
     this._abort = new AbortController()
     this.signal = this._abort.signal
@@ -93,6 +117,9 @@ export class HubBridge {
     this._runs = new Set()
     this._sseGeneration = 0
     this._sseAbort = null
+    this.sessionActivity = new Map()
+    this._disposeActivity = null
+    this._disposeTurnEnd = null
 
     this.rotation = new RotationManager({
       client: this.client,
@@ -119,6 +146,28 @@ export class HubBridge {
     if (this.started) return
     this.started = true
     if (this.stopped) return
+    if (typeof this.ctx?.on === 'function') {
+      try {
+        const dispose = this.ctx.on('agent/status', (payload) => {
+          const sessionId = payload?.agent?.id ?? payload?.agent?.session?.id
+          if (typeof sessionId !== 'string' || sessionId === '') return
+          if (payload?.status === 'idle' || payload?.status === 'running') {
+            this.sessionActivity.set(sessionId, payload.status)
+          }
+        })
+        if (typeof dispose === 'function') this._disposeActivity = dispose
+      } catch (error) {
+        this.#logWarning('agent/status activity listener registration failed', error)
+      }
+      try {
+        const dispose = this.ctx.on('session/event', (session, event) =>
+          this.#onSessionEventForUsage(session, event),
+        )
+        if (typeof dispose === 'function') this._disposeTurnEnd = dispose
+      } catch (error) {
+        this.#logWarning('session/event usage listener registration failed', error)
+      }
+    }
     this.watchdog.start()
     this.#startSse()
   }
@@ -129,6 +178,19 @@ export class HubBridge {
     this._abort.abort()
     this._sseAbort?.abort()
     this.connection.state = 'disconnected'
+    try {
+      this._disposeActivity?.()
+    } catch {
+      // Activity listener teardown is best effort.
+    }
+    this._disposeActivity = null
+    try {
+      this._disposeTurnEnd?.()
+    } catch {
+      // Usage listener teardown is best effort.
+    }
+    this._disposeTurnEnd = null
+    this.sessionActivity.clear()
     this.watchdog.stop()
     this._stopPromise = (async () => {
       await Promise.allSettled([...this.queues.values(), ...this._runs])
@@ -242,6 +304,11 @@ export class HubBridge {
     this.logger?.warn?.(`agent-hub: ${message}: ${messageOf(error)}`)
   }
 
+  #isSessionIdle(sessionId, agent = this.sessions.getAgent(sessionId)) {
+    if (agent && typeof agent.status === 'string') return agent.status === 'idle'
+    return this.sessionActivity.get(sessionId) === 'idle'
+  }
+
   #upsertPackage(pkg) {
     if (!pkg || !Number.isFinite(Number(pkg.id))) return
     const normalized = { ...pkg, id: Number(pkg.id) }
@@ -262,6 +329,11 @@ export class HubBridge {
         rotatingSessionId: null,
         sessionIds: new Set(),
         archivedSessionIds: new Set(),
+        submitInFlight: false,
+        lastSubmitOutcome: null,
+        lastSubmitCompletedAt: 0,
+        gateEventsDuringSubmit: new Set(),
+        gateEchoBudget: 0,
       }
       this.records.set(workPackageId, record)
     }
@@ -348,7 +420,10 @@ export class HubBridge {
     this.globallyPaused = Boolean(status?.globally_paused)
     if (this.globallyPaused) return
 
-    for (const candidate of list.filter((pkg) => pkg.status === 'READY_FOR_DEV')) {
+    const readyCandidates = list.filter((pkg) => pkg.status === 'READY_FOR_DEV')
+    const allowedToClaim =
+      readyCandidates.length === 0 ? false : await this.#seatMayClaim(signal)
+    for (const candidate of allowedToClaim ? readyCandidates : []) {
       if (this.signal.aborted) return
       const current = this.packages.get(Number(candidate.id))
       if (!current || current.status !== 'READY_FOR_DEV') continue
@@ -363,7 +438,7 @@ export class HubBridge {
       try {
         const claimed = await this.client.post(
           `/api/work-packages/${current.id}/claim`,
-          undefined,
+          { harness: BRIDGE_HARNESS },
           { signal },
         )
         this.#upsertPackage(claimed)
@@ -377,7 +452,7 @@ export class HubBridge {
     }
 
     for (const pkg of [...this.packages.values()]
-      .filter((item) => item.status === 'IN_DEV')
+      .filter((item) => item.status === 'IN_DEV' && claimedByThisBridge(item))
       .sort((a, b) => Number(a.id) - Number(b.id))) {
       if (this.signal.aborted) return
       try {
@@ -385,6 +460,25 @@ export class HubBridge {
       } catch (error) {
         this.#logWarning(`IN_DEV reconciliation for ${pkg.code ?? pkg.id} failed`, error)
       }
+    }
+  }
+
+  async #seatMayClaim(signal) {
+    try {
+      const status = await this.client.get('/api/harness/status', { signal })
+      const techLeads = status?.seats?.tech_leads
+      if (!Array.isArray(techLeads)) return true
+      return techLeads.some(
+        (harness) => String(harness ?? '').trim().toLowerCase() === BRIDGE_HARNESS,
+      )
+    } catch (error) {
+      if (signal?.aborted) throw error
+      // Older hubs without /api/harness/status keep the previous single-seat
+      // behavior; a transient status failure must not permanently stop claims.
+      this.logger?.debug?.(
+        `agent-hub: harness status unavailable, claiming as before: ${messageOf(error)}`,
+      )
+      return true
     }
   }
 
@@ -413,6 +507,7 @@ export class HubBridge {
     // not issue one redundant GET per IN_DEV package.
     const pkg = this.packages.get(workPackageId) ?? candidate
     if (pkg.status !== 'IN_DEV') return
+    if (!claimedByThisBridge(pkg)) return
     const record = this.#record(workPackageId)
     let info = await this.#sessionsInfo(workPackageId)
 
@@ -441,6 +536,23 @@ export class HubBridge {
       record.sessionId = sessionId
       if (this.rotation.isPrompted(sessionId)) {
         record.rotatingSessionId = sessionId
+        const pendingDecision = triggers.some(
+          (event) =>
+            event?.event_type === 'decision_resolved' &&
+            Number(event?.id) > record.lastTriggerEventId,
+        )
+        if (pendingDecision) {
+          // A rotating session that is still ACTIVE has not handed off yet.
+          // Never baseline away a decision directed at it; #wakeLocked will
+          // deliver the latest directive (and its top-highlighted comment).
+          await this.#wakeLocked(pkg, {
+            reason: 'decision_resolved',
+            triggerId: latestTriggerId,
+            timeline,
+            sessionsInfo: info,
+          })
+          return
+        }
         record.lastTriggerEventId = Math.max(record.lastTriggerEventId, latestTriggerId)
         record.triggerBaselineReady = true
         return
@@ -491,6 +603,7 @@ export class HubBridge {
         ? await this.client.get(`/api/work-packages/${packageOrId}`, { signal: this.signal })
         : packageOrId
     if (!pkg || pkg.status !== 'IN_DEV') return { skipped: 'status' }
+    if (!claimedByThisBridge(pkg)) return { skipped: 'foreign-claim' }
     const workPackageId = Number(pkg.id)
     const record = this.#record(workPackageId)
     if (triggerId > 0 && triggerId <= record.lastTriggerEventId) {
@@ -507,6 +620,39 @@ export class HubBridge {
       record.sessionId = sessionId
       if (record.rotatingSessionId === sessionId || this.rotation.isPrompted(sessionId)) {
         record.rotatingSessionId = sessionId
+        if (reason === 'decision_resolved') {
+          // Do not swallow a resolved-decision directive just because a
+          // rotation prompt was already sent. The session is still ACTIVE
+          // (often idle after an interrupted handoff), so deliver the latest
+          // directive to it; a handoff later rotates as usual. A running
+          // session also receives it (queued followup) so no event is lost
+          // whichever side of the idle transition the decision lands on.
+          const events =
+            timeline ??
+            (await this.client.get(`/api/work-packages/${workPackageId}/timeline`, {
+              signal: this.signal,
+            }))
+          const agent = await this.sessions.ensureAgent(sessionId)
+          const idle = this.#isSessionIdle(sessionId, agent)
+          await this.sessions.followup(
+            agent,
+            buildTaskText({
+              workPackage: pkg,
+              initiative: null,
+              handoff: null,
+              events,
+              mode: 'continue',
+            }),
+          )
+          if (triggerId > 0) {
+            record.lastTriggerEventId = Math.max(record.lastTriggerEventId, triggerId)
+          }
+          record.triggerBaselineReady = true
+          this.logger?.debug?.(
+            `agent-hub: delivered decision_resolved to rotating ${idle ? 'idle ' : ''}session ${sessionId} for ${pkg.code ?? workPackageId}`,
+          )
+          return { delivered: 'decision_resolved', sessionId }
+        }
         record.lastTriggerEventId = Math.max(record.lastTriggerEventId, triggerId)
         record.triggerBaselineReady = true
         return { skipped: 'rotating', sessionId }
@@ -629,6 +775,8 @@ export class HubBridge {
     }
     this.rotation.promptedSessions?.delete?.(sessionId)
     this.rotation.archivedSessions?.delete?.(sessionId)
+    this.usage.forget(sessionId)
+    this.sessionActivity.delete(sessionId)
     this.sessions.forget(sessionId)
   }
 
@@ -668,6 +816,11 @@ export class HubBridge {
       record.archivedSessionIds.clear()
       record.triggerBaselineReady = false
       record.lastTriggerEventId = 0
+      record.submitInFlight = false
+      record.lastSubmitOutcome = null
+      record.lastSubmitCompletedAt = 0
+      record.gateEventsDuringSubmit?.clear?.()
+      record.gateEchoBudget = 0
     }
     if (sessionIds.size > 0) {
       this.logger?.debug?.(
@@ -734,38 +887,82 @@ export class HubBridge {
     if (record.rotatingSessionId === sessionId) record.rotatingSessionId = null
   }
 
+  async #onSessionEventForUsage(session, event) {
+    if (!event || event.type !== 'turn/end') return
+    const sessionId = session?.id ?? event.sessionId
+    if (!sessionId) return
+    const workPackageId = this.sessionBindings.get(sessionId)
+    if (workPackageId === undefined) return
+    try {
+      await this.#runExclusive(workPackageId, async () => {
+        if (this.signal.aborted) return
+        let pkg = this.packages.get(workPackageId)
+        if (!pkg) {
+          pkg = await this.client.get(`/api/work-packages/${workPackageId}`, {
+            signal: this.signal,
+          })
+          this.#upsertPackage(pkg)
+        }
+        if (!pkg) return
+        await this.usage.reportBoundary({
+          workPackage: pkg,
+          sessionId,
+          session,
+          agent: this.sessions.getAgent(sessionId),
+          boundary: 'turn/end',
+          signal: this.signal,
+        })
+      })
+    } catch (error) {
+      this.#logWarning(`usage report at turn/end failed for session ${sessionId}`, error)
+    }
+  }
+
   async #onTurnCompleted({ session }) {
     const sessionId = session?.id
     if (!sessionId) return
     const workPackageId = this.sessionBindings.get(sessionId)
     if (workPackageId === undefined) return
-    let pkg = this.packages.get(workPackageId)
-    if (!pkg) {
-      pkg = await this.client.get(`/api/work-packages/${workPackageId}`, {
+    await this.#runExclusive(workPackageId, async () => {
+      if (this.signal.aborted) return
+      let pkg = this.packages.get(workPackageId)
+      if (!pkg) {
+        pkg = await this.client.get(`/api/work-packages/${workPackageId}`, {
+          signal: this.signal,
+        })
+        this.#upsertPackage(pkg)
+      }
+      if (!pkg) return
+      await this.rotation.sampleAndMaybePrompt({
+        workPackage: pkg,
+        sessionId,
+        session,
+        agent: this.sessions.getAgent(sessionId),
         signal: this.signal,
+        boundary: 'turn/end',
       })
-      this.#upsertPackage(pkg)
-    }
-    await this.rotation.sampleAndMaybePrompt({
-      workPackage: pkg,
-      sessionId,
-      session,
-      agent: this.sessions.getAgent(sessionId),
-      signal: this.signal,
-      boundary: 'turn/end',
     })
   }
 
   /**
-   * Called inside hub_submit's execute body. It awaits the local usage/rotation
-   * bookkeeping so the Host Tool observes the same boundary as the SSE stream,
-   * but never turns a bookkeeping failure into a failed gate submission.
+   * The whole hub_submit boundary (POST + usage report + rotation sample) is
+   * serialized per work package. Tracking it as in flight lets a queued SSE
+   * gate_failed echo know that the tool result already delivered the failure
+   * to the current agent turn, so a duplicate followup must be suppressed.
    */
-  async afterSubmit({ workPackageId, sessionId, agent, result, signal }) {
+  async #afterSubmitLocked({ workPackageId, sessionId, agent, result, signal }) {
     try {
       if (result && Number(result.id) === workPackageId) this.#upsertPackage(result)
       const pkg = this.packages.get(workPackageId) ?? result
       if (!pkg) return
+      await this.usage.reportBoundary({
+        workPackage: pkg,
+        sessionId,
+        session: this.sessions.getSession(sessionId, agent),
+        agent,
+        boundary: 'hub_submit',
+        signal,
+      })
       await this.rotation.sampleAndMaybePrompt({
         workPackage: pkg,
         sessionId,
@@ -781,6 +978,52 @@ export class HubBridge {
         )
       }
     }
+  }
+
+  async afterSubmit({ workPackageId, sessionId, agent, result, signal }) {
+    await this.#runExclusive(workPackageId, () =>
+      this.#afterSubmitLocked({ workPackageId, sessionId, agent, result, signal }),
+    )
+  }
+
+  async submitWorkPackage({ workPackageId, sessionId, agent, summary, signal }) {
+    return this.#runExclusive(workPackageId, async () => {
+      const record = this.#record(workPackageId)
+      record.submitInFlight = true
+      record.gateEventsDuringSubmit.clear()
+      record.gateEchoBudget = 0
+      try {
+        const result = await this.client.post(
+          `/api/work-packages/${workPackageId}/submit`,
+          { summary },
+          { signal },
+        )
+        record.lastSubmitOutcome =
+          typeof result?.outcome === 'string' ? result.outcome : null
+        await this.#afterSubmitLocked({
+          workPackageId,
+          sessionId,
+          agent,
+          result,
+          signal,
+        })
+        return result
+      } catch (error) {
+        record.lastSubmitOutcome = 'error'
+        throw error
+      } finally {
+        record.submitInFlight = false
+        record.lastSubmitCompletedAt = Date.now()
+        if (record.lastSubmitOutcome === 'failed') {
+          // If the SSE frame already arrived during the POST it is queued in
+          // gateEventsDuringSubmit and will be consumed there. Otherwise arm
+          // one echo suppression for the frame still in transit.
+          if (record.gateEventsDuringSubmit.size === 0) record.gateEchoBudget = 1
+        } else {
+          record.gateEchoBudget = 0
+        }
+      }
+    })
   }
 
   async afterHandoffSaved({ workPackageId, sessionId }) {
@@ -882,13 +1125,36 @@ export class HubBridge {
     const workPackageId = Number(event?.work_package_id)
     if (!Number.isFinite(workPackageId)) return
     await this.#runExclusive(workPackageId, async () => {
+      const record = this.#record(workPackageId)
+      if (Number.isFinite(eventId) && eventId <= record.lastTriggerEventId) return
+      if (event?.event_type === 'gate_failed') {
+        const seenDuringSubmit =
+          Number.isFinite(eventId) && record.gateEventsDuringSubmit.delete(eventId)
+        const recentEcho =
+          record.lastSubmitOutcome === 'failed' &&
+          record.gateEchoBudget > 0 &&
+          Date.now() - record.lastSubmitCompletedAt <= GATE_FAILED_ECHO_WINDOW_MS
+        if (seenDuringSubmit || recentEcho) {
+          // hub_submit already returned this failure evidence to the current
+          // agent turn. Consume the event id so a later reconcile cannot
+          // replay it as a second followup, but do not queue a duplicate wake.
+          if (recentEcho && !seenDuringSubmit) {
+            record.gateEchoBudget = Math.max(0, record.gateEchoBudget - 1)
+          }
+          if (Number.isFinite(eventId)) {
+            record.lastTriggerEventId = Math.max(record.lastTriggerEventId, eventId)
+          }
+          this.logger?.debug?.(
+            `agent-hub: suppressed gate_failed SSE echo ${eventId} for work package ${workPackageId} (hub_submit already returned its result)`,
+          )
+          return
+        }
+      }
       const pkg = await this.client.get(`/api/work-packages/${workPackageId}`, {
         signal: this.signal,
       })
       this.#upsertPackage(pkg)
       if (pkg.status !== 'IN_DEV') return
-      const record = this.#record(workPackageId)
-      if (Number.isFinite(eventId) && eventId <= record.lastTriggerEventId) return
       await this.#wakeLocked(pkg, {
         reason: event.event_type,
         triggerId: Number.isFinite(eventId) ? eventId : 0,
@@ -914,6 +1180,14 @@ export class HubBridge {
       // not re-emit work_package_state_changed for that queued package, so the
       // bridge must reconcile immediately on these slot-release events.
       const workPackageId = Number(event?.work_package_id)
+      if (
+        type === 'gate_failed' &&
+        Number.isFinite(workPackageId) &&
+        Number.isFinite(eventId)
+      ) {
+        const record = this.records.get(workPackageId)
+        if (record?.submitInFlight) record.gateEventsDuringSubmit.add(eventId)
+      }
       const releasesDeliverySlot =
         type === 'merge_succeeded' ||
         type === 'work_package_cancelled' ||

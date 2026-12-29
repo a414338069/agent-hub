@@ -397,7 +397,7 @@
     </p>
     <div class="meta-bar">
       <span class="pill acc">默认看板：http://127.0.0.1:7788</span>
-      <span class="pill ok">桌面托盘端 + 单二进制 CLI · 0.2 文档与体验收口</span>
+ <span class="pill ok">桌面托盘端 + 单二进制 CLI · 0.5.0 执行端装配重设计 · 多交付席执行池（DSH + Pi Agent）· 双桥接嵌入</span>
       <span class="pill">Rust 核心 + DSH 桥接插件 · 全量回归见仓库 README</span>
       <span class="pill warn">本地范围：仅本机 127.0.0.1 · 永不自动 git push</span>
     </div>
@@ -430,8 +430,8 @@
       <!-- Antigravity 审阅席 -->
       <rect x="242" y="20" width="218" height="106" rx="12" fill="var(--purple-bg)" stroke="var(--purple)" stroke-width="1.6"/>
       <text x="351" y="48" text-anchor="middle" fill="var(--purple)" font-size="14" font-weight="700">审阅席（如 Antigravity）</text>
-      <text x="351" y="70" text-anchor="middle" fill="var(--txt-sub)" font-size="12">hub-architect Skill · 11 个 MCP 工具</text>
-      <text x="351" y="90" text-anchor="middle" fill="var(--txt)" font-size="12">拆 WBS · 锁蓝图 · 精简审阅</text>
+      <text x="351" y="70" text-anchor="middle" fill="var(--txt-sub)" font-size="12">hub-architect Skill · 12 个 MCP 工具</text>
+      <text x="351" y="90" text-anchor="middle" fill="var(--txt)" font-size="12">拆 WBS · 锁蓝图 · 精简审阅 · 技术裁决</text>
       <text x="351" y="110" text-anchor="middle" fill="var(--ok)" font-size="12" font-weight="600">后台 wait 阻塞：等待期 0 Token</text>
 
       <!-- Agent Hub 中台 -->
@@ -453,7 +453,7 @@
       <text x="627" y="48" text-anchor="middle" fill="var(--ok)" font-size="14" font-weight="700">交付席（DSH Desktop）</text>
       <text x="627" y="70" text-anchor="middle" fill="var(--txt-sub)" font-size="12">dsh-hub-bridge 插件 · 4 个原生工具</text>
       <text x="627" y="90" text-anchor="middle" fill="var(--txt)" font-size="12">原生桌面会话（MCP/Skill/sub-agent）</text>
-      <text x="627" y="110" text-anchor="middle" fill="var(--warn)" font-size="12" font-weight="600">400K / 3 轮 自动接力单轮转</text>
+      <text x="627" y="110" text-anchor="middle" fill="var(--warn)" font-size="12" font-weight="600">统一 400K / 3 轮 自动接力单轮转</text>
 
       <!-- Worktrees -->
       <rect x="768" y="72" width="134" height="168" rx="12" fill="var(--card)" stroke="var(--line)" stroke-width="1.5"/>
@@ -501,12 +501,12 @@
     <div class="mini">
       <div class="k">角色 1</div>
       <div class="v zh">主人（你）</div>
-      <div class="d">聊透目标、锁蓝图、处理 5 类红线裁决单、最终人工验收合并主干。</div>
+      <div class="d">聊透目标、锁蓝图、拍板主人层裁决单（技术项先由审阅席处置）、最终人工验收合并主干。</div>
     </div>
     <div class="mini">
       <div class="k">角色 2</div>
       <div class="v zh">审阅席（Architect）</div>
-      <div class="d">拆解 WBS 依赖图、<code>wait</code> 休眠、只看精简交工单裁定 approve / reject。</div>
+      <div class="d">拆解 WBS 依赖图、<code>wait</code> 休眠、只看精简交工单裁定 approve / reject、预算内处置 ARCHITECT 技术裁决。</div>
     </div>
     <div class="mini">
       <div class="k">角色 3</div>
@@ -547,8 +547,8 @@
 
   <div class="callout info">
     <b>安装目录、打包与分发脚本：</b>运行 <code>.\scripts\package-desktop.ps1</code> 会构建带折纸蜂巢图标的 release 双二进制，并自动打包到稳定目录
-    <code>%LOCALAPPDATA%\Programs\agent-hub\</code>，内含三件套（<code>agent-hub-desktop.exe</code>、<code>WebView2Loader.dll</code>、<code>agent-hub.exe</code>）以及随带的 <code>skills\</code> 与纯净 <code>dsh-hub-bridge\</code>（16 个运行期文件，不含 <code>test\</code>，脱离仓库即可分享）。
-    再跑 <code>.\scripts\build-installer.ps1</code>：检测到 Inno Setup 6 的 <code>ISCC.exe</code> 时编译免管理员单文件安装包 <code>%LOCALAPPDATA%\agent-hub-dist\AgentHub-Setup-win-x64.exe</code>（0.3.0；本机可先执行 <code>winget install JRSoftware.InnoSetup</code>）；未检测到时回退输出带 <code>SHA256SUMS.txt</code> 的便携包 <code>%LOCALAPPDATA%\agent-hub-dist\AgentHub-portable-win-x64.zip</code>。
+<code>%LOCALAPPDATA%\Programs\agent-hub\</code>，内含三件套（<code>agent-hub-desktop.exe</code>、<code>WebView2Loader.dll</code>、<code>agent-hub.exe</code>）以及随带的 <code>skills\</code>、纯净 <code>dsh-hub-bridge\</code>（17 个运行期文件，含 <code>lib/usage.js</code>）与 <code>pi-hub-bridge\</code>（10 个运行期文件，含 <code>worker.mjs</code>），均不含 <code>test\</code> / <code>test-kit\</code>，脱离仓库即可分享。
+再跑 <code>.\scripts\build-installer.ps1</code>：检测到 Inno Setup 6 的 <code>ISCC.exe</code> 时编译免管理员单文件安装包 <code>%LOCALAPPDATA%\agent-hub-dist\AgentHub-Setup-win-x64.exe</code>（0.5.0；本机可先执行 <code>winget install JRSoftware.InnoSetup</code>）；未检测到时回退输出带 <code>SHA256SUMS.txt</code> 的便携包 <code>%LOCALAPPDATA%\agent-hub-dist\AgentHub-portable-win-x64.zip</code>。
     <b>重要提醒：</b>切勿把桌面端放在带 <code>Low Mandatory Level</code> 标签的低完整性目录中运行，否则 Windows UIPI 会拦截对 Explorer 的托盘注册，导致右下角看不到托盘图标；请安装或解压到 <code>%LOCALAPPDATA%\Programs\agent-hub</code> 这类普通 Medium 完整性目录。
   </div>
 
@@ -564,7 +564,7 @@
           <li><b>防双开与自动附着</b>：单实例保护——重复双击会唤醒已运行实例的主窗口；若 <code>127.0.0.1:7788</code> 已被外部 <code>agent-hub.exe serve</code> 占用，桌面端自动进入<b>附着模式</b>复用现有服务。</li>
         </ul>
         <div class="addr">http://127.0.0.1:7788</div>
-        <p>主看板与悬浮窗顶部的<b>实时桥接徽标</b>直接显示 <code>● DSH 桥接在线</code> / <code>● DSH 桥接离线</code>（服务端未返回按端统计时为「未知」）。徽标由 <code>/api/status</code> 的 <code>sse_subscribers_by_client.dsh_bridge</code> 推导，桥接连接或断开后实时切换、无需刷新页面；桌面端内置监控计入 <code>desktop</code> 分类，不冒充桥接连接。需要终端排查时可用：</p>
+<p>主看板与悬浮窗顶部的<b>实时桥接徽标</b>同时兼容展示 <code>DSH 在线 · Pi 在线</code>（任一端未知时显示「未知」，两端都离线时显示离线；悬浮窗备注分别给出连接数）。徽标由 <code>/api/status</code> 的 <code>sse_subscribers_by_client.dsh_bridge</code> 与 <code>sse_subscribers_by_client.pi_bridge</code> 推导，桥接连接或断开后实时切换、无需刷新页面；桌面端内置监控计入 <code>desktop</code> 分类，不冒充桥接连接。需要终端排查时可用：</p>
         <div class="pre-wrap"><pre>Invoke-RestMethod 'http://127.0.0.1:7788/api/health'
 Invoke-RestMethod 'http://127.0.0.1:7788/api/status'</pre></div>
         <details style="margin-top:10px">
@@ -585,16 +585,17 @@ New-Item -ItemType Directory -Force -Path $data | Out-Null
     <div class="step">
       <div class="step-n">2</div>
       <div class="step-b">
-        <b>在主窗口点右上角「执行端装配」一键完成配置（推荐 · 4 大执行端）</b>
+        <b>在主窗口点右上角「执行端装配」一键完成配置（推荐 · 5 大执行端）</b>
         <p>打开桌面端主窗口顶栏的<b>「执行端装配」</b>按钮，无需手动改 JSON / TOML 或找 Skill 文件：</p>
         <ul>
-          <li><b>自由指派席位</b>：在顶部选择<b>审阅席（架构与审阅）</b>（默认 <code>Antigravity</code>）与<b>交付席（编码与交付）</b>（默认 <code>DSH Desktop</code>），首批全覆盖 <b>Antigravity</b> / <b>DSH Desktop</b> / <b>Claude Code</b> / <b>Codex CLI</b> 四个执行端。</li>
-          <li><b>预览 → 备份 → 安全写入</b>：4 张执行端卡片会按需只读探测客户端、MCP、Skill 与端口是否匹配。点击<b>「预览改动」</b>核对精确文件路径、配置片段与 DSH 插件安装动作，再点<b>「确认写入配置」</b>（写入前自动创建 <code>.bak-&lt;时间戳&gt;</code> 备份；需要清理时也可点<b>「卸载配置」</b>精准移除 <code>agent-hub</code> 项，DSH 开发态链接会保留）。</li>
+          <li><b>顶部席位编排区</b>：<b>审阅席单选</b>（默认 <code>Antigravity</code>）+ <b>交付席执行池多选胶囊</b>（至少 1 个，默认 <code>DSH Desktop</code>）；可同时勾选 <b>DSH Desktop</b> 与 <b>Pi Agent</b>（标注「自动抢单」）组成并发执行池，<b>Antigravity / Claude Code / Codex CLI</b> 标注「MCP」（MCP + Skill 接入、不后台抢单）。编排区实时展示单席串行 / 多 Runner 并发策略与工作包由首个认领的交付席独占（<code>claimed_harness</code>），确认后点<b>「保存席位指派」</b>。</li>
+          <li><b>5 行紧凑清单 + 单行手风琴「详情 ▾」</b>：主体固定顺序 <b>Antigravity / DSH Desktop / Pi Agent / Claude Code / Codex CLI</b> 五行，只读探测客户端、MCP、Skill、端口、桥接与扩展状态；席位徽标跟随顶部编排实时变化，不再有 2×2 卡片留白或卡片内重复席位下拉。点每行「详情 ▾」展开 <b>DSH 与 Pi 的目录探测与卸载按钮</b>，排障路径、降级/启动命令默认折叠在 <code>&lt;details&gt;</code> 中。点行内<b>「预览」</b>核对精确文件路径与配置片段，再点<b>「一键装配」→「确认写入配置」</b>（写入前自动创建 <code>.bak-&lt;时间戳&gt;</code> 备份）。</li>
           <li><b>各执行端自动处理范围</b>：
             <ul>
               <li><b>Antigravity / Claude Code</b>：保序合并 JSON MCP 配置 + 写入对应角色 <code>SKILL.md</code>，保留其他 MCP 与原有字段；</li>
               <li><b>Codex CLI</b>：用 <code>toml_edit</code> 无损合并 <code>[mcp_servers.agent-hub]</code>，100% 保留原有注释与其他表 + 写入角色 <code>SKILL.md</code>；</li>
-              <li><b>DSH Desktop</b>：写入 <code>&lt;DSH_HOME&gt;\skills\</code> 并把 16 个内嵌运行期 <code>dsh-hub-bridge</code> 文件释放到 <code>%LOCALAPPDATA%\agent-hub\dsh-hub-bridge\</code>（按当前端口刷新 <code>baseUrl</code>），随后通过 <b>DSH 官方桌面 CLI</b>（<code>&lt;InstallLocation&gt;\resources\runtime\cli\bin\dsh.cmd</code>，由注册表只读探测，绝不使用全局 npm <code>dsh.cmd</code>）静默执行 <code>dsh.cmd plugin --profile desktop add link:&lt;bridge_dir&gt;</code> 自动安装插件，并回读 <code>profiles/desktop/package.json</code> 校验安装/启用状态。卡片补齐<b>「插件已安装」「桥接在线」</b>徽标、官方 CLI 探测路径、当前插件来源与<b>「开发态已保护」</b>提示。</li>
+              <li><b>DSH Desktop</b>：写入 <code>&lt;DSH_HOME&gt;\skills\</code> 并把 17 个内嵌运行期 <code>dsh-hub-bridge</code> 文件释放到 <code>%LOCALAPPDATA%\agent-hub\dsh-hub-bridge\</code>（按当前端口刷新 <code>baseUrl</code>），随后通过 <b>DSH 官方桌面 CLI</b>（<code>&lt;InstallLocation&gt;\resources\runtime\cli\bin\dsh.cmd</code>，由注册表只读探测，绝不使用全局 npm <code>dsh.cmd</code>）静默执行 <code>dsh.cmd plugin --profile desktop add link:&lt;bridge_dir&gt;</code> 自动安装插件，并回读 <code>profiles/desktop/package.json</code> 校验安装/启用状态。行内补齐<b>「插件已安装」「DSH 桥接在线」</b>徽标、官方 CLI 探测路径、当前插件来源与<b>「开发态已保护」</b>提示。</li>
+              <li><b>Pi Agent</b>：写入 <code>&lt;PI_AGENT_DIR&gt;\skills\hub-tech-lead\SKILL.md</code>，并把 10 个内嵌运行期 <code>pi-hub-bridge</code> 文件（<code>index.js</code>、<code>worker.mjs</code>、<code>package.json</code>、<code>README.md</code> 与 6 个 <code>lib/*.js</code>）释放到 <code>&lt;PI_AGENT_DIR&gt;\extensions\pi-hub-bridge\</code>；逐文件增量校验，已是最新不重复写入，任一文件被改动后重新装配即可修复。详情手风琴展示 Pi Agent 目录、扩展目录、扩展文件数/释放状态与 Pi CLI 探测路径，并给出默认收起的 Worker 启动命令 <code>node "&lt;扩展目录&gt;/worker.mjs" --base-url &lt;服务地址&gt;</code> 与降级手动加载命令 <code>pi --extension "&lt;扩展目录&gt;"</code>；卸载会先备份扩展目录与对应 Skill。</li>
             </ul>
           </li>
           <li><b>DSH 插件安装的三种结果</b>：① 检测到 <code>is_dev_link</code> 时<b>开发态已保护</b>，保留本机开发源码链接、不执行覆盖安装，并提示重启 DSH Desktop 确认插件已启用；② 通过官方 CLI 安装成功但未自动启用或 DSH 正在运行时，提示<b>重启 DSH Desktop</b> 并在 Plugins 页面启用 <code>dsh-hub-bridge</code>；③ 找不到官方 CLI 或命令失败时<b>优雅降级</b>，保留已释放的桥接目录与 Skill，并在结果中给出可复制目录与手动安装指引（<code>Plugins → Add plugin</code> 或 <code>plugin_manager(action="install_bundle", target="...")</code>）。</li>
@@ -608,8 +609,10 @@ New-Item -ItemType Directory -Force -Path $data | Out-Null
       <div class="step-b">
         <b>激活插件与重连 MCP（确认上线）</b>
         <ul>
-          <li><b>DSH Desktop（交付席）</b>：一键装配会自动通过 DSH 官方桌面 CLI 安装 <code>dsh-hub-bridge</code> 插件；装配完成后确认卡片显示<b>「插件已安装」「桥接在线」</b>徽标，并按结果提示<b>重启 DSH Desktop</b> 后在 <b>Plugins</b> 页面确认插件已启用。若提示「开发态已保护」，说明已保留本机开发源码链接、未执行覆盖安装；若提示降级，则按结果中的手动步骤（<code>Plugins → Add plugin</code> 选择 <code>%LOCALAPPDATA%\agent-hub\dsh-hub-bridge</code>，或复制 <code>plugin_manager(action="install_bundle", target="...")</code> 指令）安装启用。新开会话确认 <b>4 个原生 Host Tool</b>（<code>hub_get_context</code>、<code>hub_submit</code>、<code>hub_save_handoff</code>、<code>hub_escalate</code>）已出现；再看主看板或悬浮窗顶部徽标：已连接时显示 <b>● DSH 桥接在线</b>，断开时实时切换为 <b>● DSH 桥接离线</b>，无需刷新页面。</li>
-          <li><b>Antigravity（或所选审阅席）</b>：在 MCP Servers 页执行 <b>Restart / 重连</b>，确认 <code>agent-hub</code> 已连接并暴露 <b>11 个 <code>hub_*</code> 工具</b>；新开会话确认 <code>hub-architect</code> Skill 可见。</li>
+          <li><b>DSH Desktop（交付席）</b>：一键装配会自动通过 DSH 官方桌面 CLI 安装 <code>dsh-hub-bridge</code> 插件；装配完成后确认 DSH 行显示<b>「插件已安装」「DSH 桥接在线」</b>徽标，并按结果提示<b>重启 DSH Desktop</b> 后在 <b>Plugins</b> 页面确认插件已启用。若提示「开发态已保护」，说明已保留本机开发源码链接、未执行覆盖安装；若提示降级，则按结果中的手动步骤（<code>Plugins → Add plugin</code> 选择 <code>%LOCALAPPDATA%\agent-hub\dsh-hub-bridge</code>，或复制 <code>plugin_manager(action="install_bundle", target="...")</code> 指令）安装启用。</li>
+          <li><b>Pi Agent（交付席）</b>：装配完成后确认 Pi Agent 行显示<b>「扩展已释放」「Pi 桥接在线」</b>徽标（在线需先按详情 <code>&lt;details&gt;</code> 里的命令启动 Worker：<code>node "&lt;扩展目录&gt;/worker.mjs" --base-url &lt;服务地址&gt;</code>）。普通交互式 <code>pi</code> 会话保持静默，仅保留 <code>/hub</code> 查询；托管交付会话确认 <b>4 个 <code>hub_*</code> 工具</b>（<code>hub_get_context</code>、<code>hub_submit</code>、<code>hub_save_handoff</code>、<code>hub_escalate</code>）已出现。</li>
+          <li><b>看板 / 悬浮窗顶部桥接徽标</b>：任意一端在线即显示在线态，逐端状态为 <b>DSH 在线/离线/未知</b> 与 <b>Pi 在线/离线/未知</b>，无需刷新页面；DSH 新开会话同时确认 4 个原生 Host Tool 已出现。</li>
+          <li><b>Antigravity（或所选审阅席）</b>：在 MCP Servers 页执行 <b>Restart / 重连</b>，确认 <code>agent-hub</code> 已连接并暴露 <b>12 个 <code>hub_*</code> 工具</b>（含 <code>hub_handle_technical_decision</code>）；新开会话确认 <code>hub-architect</code> Skill 可见。</li>
         </ul>
         <details style="margin-top:10px">
           <summary>备选：命令行手工装配 Antigravity / DSH</summary>
@@ -642,6 +645,14 @@ Copy-Item -LiteralPath '&lt;仓库根&gt;\skills\hub-tech-lead\SKILL.md' `
         </details>
       </div>
     </div>
+  </div>
+
+  <div class="callout ok">
+    <b>0.5.0 新特性 · 执行端装配重设计、多交付席执行池与 Pi Agent 桥接：</b>弹窗顶部改为<b>席位编排区</b>（审阅席单选 + 交付席执行池多选胶囊，实时展示并发策略与保存按钮），主体为 <b>5 行紧凑清单</b>（Antigravity / DSH Desktop / Pi Agent / Claude Code / Codex CLI）+「详情 ▾」单行手风琴，移除 2×2 卡片与卡片内重复席位下拉；<b>DSH Desktop + Pi Agent</b> 两个自动抢单 Runner 可同时入池，其余执行端以 MCP + Skill 接入并在胶囊上标注「MCP」。多交付席通过 <code>tech_leads</code> 持久化并以 <code>claimed_harness</code> 独占认领；SSE 统计与 Token 账本新增 <code>pi_bridge</code> / <code>harness</code> 维度，看板与悬浮窗顶部徽标兼容展示 DSH / Pi 在线状态。<code>pi-hub-bridge</code> 运行期 10 个文件已嵌入 <code>rust-embed</code> 并由执行端装配增量释放/校验/卸载；打包脚本同步纳入 <code>dsh-hub-bridge</code>（17 个）与 <code>pi-hub-bridge</code>（10 个），版本统一升至 <b>0.5.0</b>；<code>hub-tech-lead</code> Skill 补充子代理委派指引与 Pi Agent 交付席兼容说明。DSH 设置页的思考深度（<code>reasoningEffort</code>）在所有模型选择下常驻，切换模型按 <code>high → medium → defaultEffort</code> 取默认，绝不误落 <code>low</code>。
+  </div>
+
+  <div class="callout ok">
+    <b>0.4.0 新特性 · 两级裁决、统一水位与双席 Token 账本：</b><b>两级裁决</b>把纯技术/环境故障（门禁连败、合入冲突、执行异常/超时）先交给审阅席在每工作包预算内（默认 2 次）用 <code>hub_handle_technical_decision</code> 自主处置，审阅打回熔断、DSH 弹窗阻塞、蓝图越界、高风险与超预算技术项永远直达主人；<code>POST /api/decisions/:id/resolve</code> 是主人路由，硬拒绝 <code>mcp-architect</code>（403），审阅席可原地升级并生成「人话视图」。<b>统一水位阈值</b>：新增 <code>GET/PATCH /api/config</code> 并持久化，DSH 设置页保存时同步 <code>PATCH /api/config</code>，<code>should_rotate</code> 与设置页共用单一事实来源（默认 <code>400,000 tokens / 3 轮</code>）。<b>双席 Token 账本</b>：持久化精确 4 桶 Token（输入/输出/缓存读/缓存写）与峰值上下文，按需求单 → 工作包 → 席位 → 模型拆分，区分「累计消耗」与「当前上下文水位」，需求单上可点「同步审阅席 Token」。<b>桥接可靠性</b>：阻塞态不误触发轮转、<code>decision_resolved</code> 不被吞、<code>hub_submit</code> 与 <code>gate_failed</code> 不撞车、最新裁决指令置顶为「【最新裁决指令（必须优先执行）】」。
   </div>
 
   <div class="callout ok">
@@ -686,13 +697,14 @@ Copy-Item -LiteralPath '&lt;仓库根&gt;\skills\hub-tech-lead\SKILL.md' `
 1. 调用 hub_create_initiative 创建需求单；
 2. 调用 hub_upsert_work_packages 一次原子创建全部工作包；
 3. 调用 hub_lock_blueprint 锁定蓝图进入调度；
-4. 在后台启动 agent-hub wait --initiative &lt;需求单整数ID&gt; --until IN_REVIEW,BLOCKED_ON_HUMAN --format markdown 进入 0 Token 休眠。
+4. 在后台启动 agent-hub wait --initiative &lt;需求单整数ID&gt; --until IN_REVIEW,BLOCKED_ON_HUMAN,BLOCKED_ON_ARCHITECT --format markdown 进入 0 Token 休眠。
 
 此后每当 wait 唤醒时：
 - 用 hub_get_work_package + hub_get_work_package_timeline 只读精简交工证据；
 - 符合蓝图则 approve（自动合入集成分支并解锁下游），有偏差则给结构化修改意见 reject；
-- 触红线则升级裁决单并通知我，不要擅改蓝图；
-- 全部工作包 DONE 后做全局复核并调 hub_complete_initiative，再向我汇报。</pre></div>
+- 若 BLOCKED_ON_HUMAN 且 hub_list_decisions 显示 owner_tier=ARCHITECT，用 hub_handle_technical_decision 在预算内重试带指引或升级主人；禁止 shell 直调 /api/decisions/:id/resolve；
+- owner_tier=HUMAN 或蓝图红线则通知我，不要擅改蓝图；
+- 全部工作包 DONE 后先调 POST /api/usage/sync-architect 同步审阅席 Token，全局复核通过再调 hub_complete_initiative，并向我汇报。</pre></div>
         <p>说完这一句，你就可以切去做别的事了——<b>等待期间高阶与低阶都不烧 Token。</b></p>
       </div>
     </div>
@@ -703,7 +715,7 @@ Copy-Item -LiteralPath '&lt;仓库根&gt;\skills\hub-tech-lead\SKILL.md' `
         <b>过程透明围观（随时可看，不必打断）</b>
         <ul>
           <li><b>看全局进度</b>：日常直接<b>左键点击右下角系统托盘图标</b>打开 Magpie 风格悬浮小窗（<code>/panel</code>），一眼查看并发槽位、Token 水位并直接批复待裁决单；点底栏<b>「打开主窗口」</b>或浏览器打开 <code>http://127.0.0.1:7788</code> 查看完整主工作台：左侧<b>需求单侧边栏</b>常驻可折叠，支持即时搜索与 <code>进行中 | 已结束 | 全部</code> 分段；右侧<b>看板 / 列表双视图</b>展示 5 列 WBS 看板（待开发 / 开发中 / 待审阅 / 待裁决 / 已完成）、SSE 实时状态与并发槽占用。主看板与悬浮窗顶部的<b>实时徽标</b>显示 <code>● DSH 桥接在线</code> / <code>● DSH 桥接离线</code>，桥接连接变化后无需刷新自动切换。主看板默认筛选<b>「进行中」</b>（ACTIVE + PAUSED），不把历史单灌满右列；切到「已结束」或点选 <code>COMPLETED</code> / <code>CANCELLED</code> 需求单自动切到列表视图，切回「进行中」或 <code>ACTIVE</code> / <code>PAUSED</code> 需求单自动切回看板视图，也可随时手动覆盖。看板 5 列固定在视口高度内、每列独立滚动；「已完成」列改为紧凑单行卡片，默认只展示最新 5 条并可展开其余，也可一键折叠为右侧窄条。列表视图按需求单折叠分组，组内工作包一行一个，点击任意行滑出右侧详情抽屉。主看板顶栏的 KPI 概览可折叠，待裁决收件箱默认收敛为 42px 摘要条；按 <code>?</code> 打开术语与快捷键速查，<code>J</code> / <code>K</code> 切换待裁决单，<code>Enter</code> 聚焦推荐操作，<code>Esc</code> 关闭弹窗或抽屉。</li>
-          <li><b>看交工证据与会话链</b>：点击任意工作包卡片展开详情抽屉，抽屉分「概况 / 蓝图 / 时间轴 / 会话链 / 接力单」5 个 Tab；可查只读蓝图、完整时间轴（<code>diff_stat</code> / <code>verify_output</code>）、每一任会话 ID（一键复制）、Token 相对 <code>400,000</code> 的三段水位（75% 琥珀 / 95% 橙红 / 100% 轮转徽标）与历史接力单。悬浮小窗的裁决卡与运行中卡片都可点击跳到主窗口深链（<code>/?decision=&lt;id&gt;</code>、<code>/?wp=&lt;id&gt;&amp;tab=sessions</code>、<code>/?view=harness</code>）。</li>
+          <li><b>看交工证据与会话链</b>：点击任意工作包卡片展开详情抽屉，抽屉分「概况 / 蓝图 / 时间轴 / 会话链 / 接力单」5 个 Tab；可查只读蓝图、完整时间轴（<code>diff_stat</code> / <code>verify_output</code>）、每一任会话 ID（一键复制）、Token 相对统一阈值 <code>400,000</code> 的三段水位（75% 琥珀 / 95% 橙红 / 100% 轮转徽标）与历史接力单。需求单侧边栏 / 顶栏与工作包列表行 / 详情抽屉同时展示<b>双席 Token 账本</b>（累计 4 桶消耗、审阅席 vs 交付席、缓存命中率、公共开销），与「当前上下文水位」分开呈现；需求单上提供「同步审阅席 Token」按钮。悬浮小窗的裁决卡与运行中卡片都可点击跳到主窗口深链（<code>/?decision=&lt;id&gt;</code>、<code>/?wp=&lt;id&gt;&amp;tab=sessions</code>、<code>/?view=harness</code>）。</li>
           <li><b>看编码主管全过程</b>：切到 DSH Desktop，直接点开标题为 <code>[WP-001] ...</code> 的原生会话，完整工具调用与 sub-agent 过程都在那里躺着。</li>
         </ul>
       </div>
@@ -713,19 +725,20 @@ Copy-Item -LiteralPath '&lt;仓库根&gt;\skills\hub-tech-lead\SKILL.md' `
       <div class="step-n warn">4</div>
       <div class="step-b">
         <b>红线拍板 &amp; 一键急停（只在真正需要你时介入）</b>
-        <p>看板顶部有<b>「全局急停 PAUSE / 恢复」</b>按钮，每张工作包卡片也有单包暂停/恢复。当触发以下 5 条红线之一时，工作包会自动进入置顶的<b>「待裁决收件箱」</b>：</p>
+        <p>看板顶部有<b>「全局急停 PAUSE / 恢复」</b>按钮，每张工作包卡片也有单包暂停/恢复。v0.4.0 起收件箱分为置顶红标 <b>「待主人拍板」</b>（<code>owner_tier=HUMAN</code>）与下方可折叠 <b>「审阅席处置中」</b>（<code>owner_tier=ARCHITECT</code>，含「由主人接管裁决」）。纯技术/环境故障先由审阅席用 <code>hub_handle_technical_decision</code> 在预算内处置（重试带指引或升级主人）；托盘只在有待主人裁决（<code>open_human &gt; 0</code>）时亮红点。裁决卡优先展示人话视图（发生了什么 / 影响范围 / 为什么需要你拍板 / 选项后果），原始证据折叠。5 条红线与层级如下：</p>
         <div class="table-scroll">
           <table>
-            <thead><tr><th style="width:170px">红线类型</th><th style="width:280px">触发条件</th><th>你在看板可选的批复动作</th></tr></thead>
+            <thead><tr><th style="width:170px">红线类型</th><th style="width:390px">层级与触发条件</th><th>你在看板可选的批复动作</th></tr></thead>
             <tbody>
-              <tr><td><code>REWORK_BREAKER</code></td><td>门禁连续失败 3 次，或审阅打回满 3 轮</td><td>采纳建议 / 指令批示 / <b>重置计数继续</b> / 取消工作包</td></tr>
-              <tr><td><code>BLUEPRINT_BOUNDARY</code></td><td>发现蓝图未覆盖的分叉或必须改蓝图</td><td>采纳建议 / 指令批示 / <b>在线编辑新蓝图</b> / 取消工作包</td></tr>
-              <tr><td><code>MERGE_CONFLICT</code></td><td>合入冲突经交付席 1 轮自解仍失败</td><td>采纳建议 / 指令批示 / <b>重置计数继续</b> / 取消工作包</td></tr>
-              <tr><td><code>EXECUTION_ANOMALY</code></td><td>DSH 报错、卡在审批/提问，或超 25 分钟无心跳</td><td>采纳建议 / 指令批示 / <b>重置计数继续</b> / 取消工作包</td></tr>
-              <tr><td><code>HIGH_RISK</code></td><td>工作包被标记为高风险变更</td><td><b>放行高风险</b> / 取消工作包</td></tr>
+              <tr><td><code>REWORK_BREAKER</code></td><td><b>ARCHITECT</b>：机械门禁连续失败 3 次（预算内先由审阅席处置）；<b>HUMAN</b>：审阅打回满 3 轮永远直达</td><td>采纳建议 / 指令批示 / <b>重置计数继续</b> / 取消工作包</td></tr>
+              <tr><td><code>BLUEPRINT_BOUNDARY</code></td><td><b>HUMAN（永远直达）</b>：发现蓝图未覆盖的分叉或必须改蓝图</td><td>采纳建议 / 指令批示 / <b>在线编辑新蓝图</b> / 取消工作包</td></tr>
+              <tr><td><code>MERGE_CONFLICT</code></td><td><b>ARCHITECT</b>：合入冲突经交付席 1 轮自解仍失败（预算内先由审阅席处置；升级后 HUMAN）</td><td>采纳建议 / 指令批示 / <b>重置计数继续</b> / 取消工作包</td></tr>
+              <tr><td><code>EXECUTION_ANOMALY</code></td><td><b>ARCHITECT</b>：DSH 报错或超 25 分钟无心跳（预算内）；<b>HUMAN（永远直达）</b>：卡在审批/提问弹窗</td><td>采纳建议 / 指令批示 / <b>重置计数继续</b> / 取消工作包</td></tr>
+              <tr><td><code>HIGH_RISK</code></td><td><b>HUMAN（永远直达）</b>：工作包被标记为高风险变更</td><td><b>放行高风险</b> / 取消工作包</td></tr>
             </tbody>
           </table>
         </div>
+        <p style="margin-top:10px">审阅席处置技术项只能调用 <code>hub_handle_technical_decision(decision_id, action="retry_with_guidance"|"escalate_to_human", ...)</code>；<code>review_rejection</code>、<code>execution_anomaly_blocked</code>、<code>blueprint_boundary</code>、<code>high_risk</code> 与超预算技术项对审阅席路由一律返回 <b>403</b>，<code>POST /api/decisions/:id/resolve</code> 对 <code>mcp-architect</code> 客户端也硬拒绝并返回 <b>403</b>。审阅席主动升级会发 <code>decision_escalated_to_human</code>，看板与悬浮窗实时刷新并置顶到「待主人拍板」。</p>
       </div>
     </div>
 
@@ -733,7 +746,7 @@ Copy-Item -LiteralPath '&lt;仓库根&gt;\skills\hub-tech-lead\SKILL.md' `
       <div class="step-n ok">5</div>
       <div class="step-b">
         <b>最终验收与合入主干（永远掌握在你手里）</b>
-        <p>全部工作包 <code>DONE</code> 后，审阅席调 <code>hub_complete_initiative</code> 把需求单置为 <code>COMPLETED</code> 并自动清理全部残留临时 worktree 与 <code>hub-wp/</code> 临时分支，但<b>绝不自动 <code>git push</code> 或修改你的 <code>main</code> 分支</b>。你自行核对并合入：</p>
+        <p>全部工作包 <code>DONE</code> 后，审阅席先调用 <code>POST /api/usage/sync-architect</code> 同步审阅席 Token（看板「同步审阅席 Token」按钮等价），再调 <code>hub_complete_initiative</code> 把需求单置为 <code>COMPLETED</code> 并自动清理全部残留临时 worktree 与 <code>hub-wp/</code> 临时分支，但<b>绝不自动 <code>git push</code> 或修改你的 <code>main</code> 分支</b>。你自行核对并合入：</p>
         <div class="pre-wrap"><pre><span class="c"># 在你的目标仓库检查最终成果与残留</span>
 git worktree list
 git diff --stat main..hub/REQ-001
@@ -780,7 +793,7 @@ git log --oneline main..hub/REQ-001
 
   <div class="grid2">
     <div class="card">
-      <h3>审阅席：11 个 MCP 工具 <span class="pill acc">Antigravity</span></h3>
+      <h3>审阅席：12 个 MCP 工具 <span class="pill acc">Antigravity</span></h3>
       <div class="table-scroll">
         <table>
           <thead><tr><th>工具名</th><th>作用</th></tr></thead>
@@ -793,8 +806,9 @@ git log --oneline main..hub/REQ-001
             <tr><td><code>hub_get_work_package</code></td><td>读取单个工作包元数据</td></tr>
             <tr><td><code>hub_get_work_package_timeline</code></td><td>取 <code>latest_submission</code> 证据 + 最近 N 条事件</td></tr>
             <tr><td><code>hub_review_work_package</code></td><td><code>approve</code>（自动合入）或 <code>reject</code></td></tr>
-            <tr><td><code>hub_create_decision</code></td><td>发起蓝图越界 / 异常 / 高风险裁决单</td></tr>
-            <tr><td><code>hub_list_decisions</code></td><td>查询裁决单（可按 <code>status=OPEN</code> 过滤）</td></tr>
+            <tr><td><code>hub_create_decision</code></td><td>发起蓝图越界 / 执行异常 / 高风险裁决单</td></tr>
+            <tr><td><code>hub_list_decisions</code></td><td>查询裁决单（可按 <code>status=OPEN</code>、<code>owner_tier=HUMAN|ARCHITECT</code> 过滤）</td></tr>
+            <tr><td><code>hub_handle_technical_decision</code></td><td>处置 <code>ARCHITECT</code> 技术裁决：<code>retry_with_guidance</code>（需非空 <code>comment</code>）或 <code>escalate_to_human</code>（人话摘要升级主人）</td></tr>
             <tr><td><code>hub_complete_initiative</code></td><td>全局复核后收口并兜底清理</td></tr>
           </tbody>
         </table>
@@ -815,7 +829,7 @@ git log --oneline main..hub/REQ-001
         </table>
       </div>
       <div class="callout info" style="margin-top:12px">
-        <b>防混用：</b>这 4 个工具不接收 <code>work_package_id</code>，由 DSH 插件自动反查当前会话绑定；审阅席的 11 个 MCP 工具只给审阅席调用。
+        <b>防混用：</b>这 4 个工具不接收 <code>work_package_id</code>，由 DSH 插件自动反查当前会话绑定；审阅席的 12 个 MCP 工具只给审阅席调用。审阅席禁止直调 <code>POST /api/decisions/:id/resolve</code>（主人路由，<code>mcp-architect</code> 客户端必 403），技术裁决只走 <code>hub_handle_technical_decision</code>。
       </div>
     </div>
   </div>
@@ -841,21 +855,71 @@ git log --oneline main..hub/REQ-001
   </div>
 
   <div class="card">
-    <h3>8 项默认运行阈值（全部配置化，避让 DSH 550,464 自动压缩线）</h3>
+    <h3>v0.5.0 新增 / 变更 API（本地 http://127.0.0.1:7788）</h3>
+    <div class="table-scroll">
+      <table>
+        <thead><tr><th style="width:320px">接口</th><th>用途</th></tr></thead>
+        <tbody>
+          <tr><td><code>GET /api/harness/status</code></td><td>只读探测 5 个执行端；<code>seats</code> 返回 <code>architect</code>、<code>tech_leads</code> 数组与兼容镜像 <code>tech_lead</code>、<code>dsh_home</code>、<code>pi_agent_dir</code>；Pi Agent 返回 <code>extension{dir,installed,files,released}</code></td></tr>
+          <tr><td><code>PUT /api/harness/seats</code></td><td>保存审阅席单选与交付席执行池（<code>tech_leads</code> 去重保序、至少 1 项；仅传旧 <code>tech_lead</code> 时降为单元素池）；写操作需桌面令牌 + 同源校验</td></tr>
+          <tr><td><code>POST /api/harness/preview</code> · <code>apply</code> · <code>uninstall</code></td><td>预览 / 装配 / 卸载；Pi Agent 交付席会释放 10 个内嵌 <code>pi-hub-bridge</code> 运行期文件、逐文件增量校验，卸载先备份扩展目录与 Skill</td></tr>
+          <tr><td><code>GET /api/events?client=pi_bridge</code></td><td>Pi Agent Worker 的 SSE 连接；<code>/api/status</code> 的 <code>sse_subscribers_by_client</code> 新增 <code>pi_bridge</code> 维度</td></tr>
+          <tr><td><code>POST /api/work-packages/:id/claim</code></td><td>可选请求体 <code>{"harness":"pi_agent"}</code>；写入 <code>claimed_harness</code> 防止跨端抢占，空 body 仍兼容</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>v0.4.0 新增 API（本地 http://127.0.0.1:7788）</h3>
+    <div class="table-scroll">
+      <table>
+        <thead><tr><th style="width:320px">接口</th><th>用途</th></tr></thead>
+        <tbody>
+          <tr><td><code>GET /api/config</code> · <code>PATCH /api/config</code></td><td>读取 / 运行期更新并持久化 <code>handoff_token_threshold</code> 与 <code>handoff_round_threshold</code>（正整数校验，立即刷新 <code>should_rotate</code>）</td></tr>
+          <tr><td><code>POST /api/decisions/:id/architect-resolve</code></td><td>审阅席受限路由（硬编码 <code>Actor::Architect</code>，仅 <code>ARCHITECT</code> 层级 + 动作白名单 + 非空 comment + 原子预算检查）</td></tr>
+          <tr><td><code>POST /api/decisions/:id/escalate</code></td><td>审阅席原地升级 <code>ARCHITECT → HUMAN</code>，写入人话摘要并发出 <code>decision_escalated_to_human</code></td></tr>
+          <tr><td><code>POST /api/usage/report</code></td><td>幂等上报精确 4 桶 Token、峰值上下文、轮数、模型与来源</td></tr>
+          <tr><td><code>GET /api/initiatives/:id/usage</code></td><td>聚合需求单总计、<code>by_seat</code>、<code>by_model</code>、<code>by_work_package</code>、<code>initiative_overhead</code> 与缓存命中率</td></tr>
+          <tr><td><code>POST /api/usage/sync-architect</code></td><td>只读解析 Antigravity transcript，同步审阅席 Token（找不到日志诚实返回 <code>collected:false</code>）</td></tr>
+          <tr><td><code>GET /api/decisions?owner_tier=ARCHITECT</code></td><td>按层级过滤裁决单；<code>GET /api/status</code> 返回 <code>open_human</code> / <code>open_architect</code></td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>9 项默认运行阈值（全部配置化，避让 DSH 550,464 自动压缩线）</h3>
     <div class="grid4" style="margin-top:10px">
       <div class="mini"><div class="k">并行工作包上限</div><div class="v">3</div><div class="d"><code>max_concurrency</code></div></div>
       <div class="mini"><div class="k">审阅打回熔断</div><div class="v">3 轮</div><div class="d"><code>max_review_rounds</code></div></div>
       <div class="mini"><div class="k">机械门禁连败熔断</div><div class="v">3 次</div><div class="d"><code>max_gate_retries</code></div></div>
       <div class="mini"><div class="k">合入冲突自解上限</div><div class="v">1 轮</div><div class="d"><code>max_conflict_retries</code></div></div>
-      <div class="mini"><div class="k">轮转 Token 水位</div><div class="v">400,000</div><div class="d">早于 DSH 550,464 自动压缩</div></div>
+      <div class="mini"><div class="k">审阅席技术干预预算</div><div class="v">2 次</div><div class="d"><code>max_architect_interventions</code></div></div>
+      <div class="mini"><div class="k">轮转 Token 水位</div><div class="v">400,000</div><div class="d"><code>handoff_token_threshold</code> · <code>/api/config</code> 单一来源</div></div>
       <div class="mini"><div class="k">轮转轮数上限</div><div class="v">3 轮</div><div class="d"><code>handoff_round_threshold</code></div></div>
       <div class="mini"><div class="k">心跳失联超时</div><div class="v">25 分钟</div><div class="d"><code>stall_timeout_minutes</code></div></div>
-      <div class="mini"><div class="k">审阅席换班提醒</div><div class="v">10 轮</div><div class="d">当前由 Skill 自计数提示</div></div>
+      <div class="mini"><div class="k">审阅席换班提醒</div><div class="v">10 轮</div><div class="d"><code>architect_rotate_hint_rounds</code>（中台累计）</div></div>
     </div>
+    <p style="margin-top:10px">以上均由 CLI / 环境变量 / 配置文件 / 默认值合并校验（必须为正整数）；其中 <code>handoff_token_threshold</code> 与 <code>handoff_round_threshold</code> 可运行期通过 <code>PATCH /api/config</code> 更新并持久化，DSH 设置页保存时同步该接口，消除 400,000 vs 600,000 两套阈值。DSH 设置页与 <code>should_rotate</code> 都读同一份中台配置。</p>
   </div>
 
   <!-- ═══════ 6 排障 FAQ ═══════ -->
   <h2 class="sec" id="s6">6 · 常见排障 FAQ <small>点击展开</small></h2>
+
+  <details>
+    <summary>审阅席为什么收到技术裁决？为什么直调 /api/decisions/:id/resolve 会 403？</summary>
+    <div class="d-body">
+      <p>v0.4.0 采用两级裁决：门禁连败、合入冲突、执行异常/超时等技术项在每工作包预算内（默认 2 次）先路由到 <code>owner_tier=ARCHITECT</code>，由审阅席用 <code>hub_handle_technical_decision</code> 给指引重试或升级主人；审阅打回熔断、弹窗阻塞、蓝图越界、高风险与超预算技术项永远直达 <code>owner_tier=HUMAN</code>。审阅席禁止用 shell 直调 <code>POST /api/decisions/:id/resolve</code>，该路由是主人路由，请求头带 <code>X-Agent-Hub-Client: mcp-architect</code> 会被硬拒绝并返回 403；对 <code>HUMAN</code> 层级项调用 <code>architect-resolve</code> 同样返回 403。审阅席主动升级后发出 <code>decision_escalated_to_human</code>，看板与悬浮窗实时刷新并把该卡置顶到「待主人拍板」，下方「审阅席处置中」不再显示它。</p>
+    </div>
+  </details>
+
+  <details>
+    <summary>为什么 DSH 设置页、看板与 <code>should_rotate</code> 的 Token 阈值不一致？Token 累计和当前上下文水位有什么区别？</summary>
+    <div class="d-body">
+      <p>v0.4.0 已统一：阈值以中台 <code>GET/PATCH /api/config</code> 与持久化在 <code>hub_control</code> 的 <code>handoff_token_threshold</code> / <code>handoff_round_threshold</code> 为单一事实来源，DSH 设置页保存时同步 <code>PATCH /api/config</code> 并镜像返回，不再取 <code>min(server, local)</code>，默认值统一为 <code>400000 / 3</code>。若设置页提示中台离线或旧版本不支持 <code>/api/config</code>，会保留本地值并给出明确提示；此时以看板 <code>GET /api/config</code> 与 <code>should_rotate</code> 为准。看板上的「双席 Token 账本」展示的是<b>累计消耗</b>（4 桶 Token 合计，按需求单 → 工作包 → 席位 → 模型拆分，缓存命中率与公共开销分列），而会话链里的 <code>token_used</code> 三段水位是<b>当前上下文水位</b>，两者口径不同，不要混用。</p>
+    </div>
+  </details>
 
   <details>
     <summary>7788 端口被占用，或者想改用别的端口怎么办？</summary>
@@ -921,11 +985,11 @@ Get-Content "$env:LOCALAPPDATA\agent-hub\desktop.log" -Tail 40</pre></div>
   </details>
 
   <details>
-    <summary>「执行端装配」后 DSH Desktop 卡片显示插件未安装、未启用或桥接离线怎么办？</summary>
+    <summary>「执行端装配」后 DSH Desktop 行显示插件未安装、未启用或桥接离线怎么办？</summary>
     <div class="d-body">
       <ul>
-        <li><b>先看卡片徽标与提示</b>：卡片会显示「插件已安装」「插件未启用」「开发态已保护」「桥接在线 / 离线 / 未知」徽标，以及官方 CLI 探测路径与当前插件来源（<code>plugin_spec</code>）。点「重新探测」可刷新状态。</li>
-        <li><b>插件已安装但未启用</b>：重启 DSH Desktop，在 <b>Plugins</b> 页面启用 <code>dsh-hub-bridge</code>；启用后主看板与装配弹窗的桥接徽标会实时变为在线。</li>
+        <li><b>先看行内徽标与详情提示</b>：点 DSH 行的「详情 ▾」，行内与详情会显示「插件已安装」「插件未启用」「开发态已保护」「DSH 桥接在线 / 离线 / 未知」徽标，以及官方 CLI 探测路径与当前插件来源（<code>plugin_spec</code>）。详情里的「重新探测」可刷新状态。</li>
+        <li><b>插件已安装但未启用</b>：重启 DSH Desktop，在 <b>Plugins</b> 页面启用 <code>dsh-hub-bridge</code>；启用后主看板、悬浮窗与装配弹窗的桥接徽标会实时变为在线。</li>
         <li><b>未探测到官方 CLI 或安装失败（降级）</b>：装配结果会保留已释放的桥接目录与 Skill，并给出手动安装步骤；在 <b>Plugins → Add plugin</b> 选择 <code>%LOCALAPPDATA%\agent-hub\dsh-hub-bridge</code>，或复制 <code>plugin_manager(action="install_bundle", target="...")</code> 指令安装启用。</li>
         <li><b>开发态已保护</b>：检测到 <code>is_dev_link</code> 时不会覆盖本机开发源码链接；请重启 DSH Desktop 并在 Plugins 页面确认插件已启用，或按开发态流程手动重新启用/recomposition。</li>
         <li><b>官方 CLI 路径</b>：由注册表只读探测 DSH Desktop 安装目录下的 <code>resources\runtime\cli\bin\dsh.cmd</code>；不要用全局 npm 的 <code>dsh.cmd</code> 替代（它会拒绝 <code>--profile desktop</code>）。</li>

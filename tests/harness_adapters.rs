@@ -5,12 +5,14 @@ use agent_hub::harness::assets::{
     BRIDGE_RUNTIME_FILE_COUNT, EmbeddedBridge, EmbeddedSkills, bridge_files, render_bridge_patch,
     skill_source,
 };
+use agent_hub::harness::adapters::ExtensionStatus;
 use agent_hub::harness::env::parse_dsh_install_location;
 use agent_hub::harness::{
     ChangeAction, HarnessEnv, HarnessError, HarnessId, SeatPrefs, SeatRole, apply, load_prefs,
     local_timestamp, plan_apply, plan_uninstall, probe, probe_all, save_prefs, uninstall,
     validate_dsh_home,
 };
+use agent_hub::harness::adapters::validate_pi_agent_dir;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -70,6 +72,7 @@ fn mcp_config_path(env: &HarnessEnv, id: HarnessId) -> PathBuf {
         HarnessId::ClaudeCode => env.home_dir.join(".claude.json"),
         HarnessId::CodexCli => env.home_dir.join(".codex").join("config.toml"),
         HarnessId::DshDesktop => panic!("DSH Desktop has no MCP config file"),
+        HarnessId::PiAgent => panic!("Pi Agent has no MCP config file"),
     }
 }
 
@@ -82,6 +85,7 @@ fn skill_root(env: &HarnessEnv, id: HarnessId) -> PathBuf {
             .effective_dsh_home(None)
             .expect("test DSH env has dsh_home")
             .join("skills"),
+        HarnessId::PiAgent => env.pi_agent_dir.join("skills"),
     }
 }
 
@@ -189,6 +193,7 @@ fn model_ids_seats_and_prefs_round_trip() {
             HarnessId::DshDesktop,
             HarnessId::ClaudeCode,
             HarnessId::CodexCli,
+            HarnessId::PiAgent,
         ]
     );
     let expected = [
@@ -196,6 +201,7 @@ fn model_ids_seats_and_prefs_round_trip() {
         (HarnessId::DshDesktop, "dsh_desktop", "DSH Desktop"),
         (HarnessId::ClaudeCode, "claude_code", "Claude Code"),
         (HarnessId::CodexCli, "codex_cli", "Codex CLI"),
+        (HarnessId::PiAgent, "pi_agent", "Pi Agent"),
     ];
     for (id, text, label) in expected {
         assert_eq!(id.as_str(), text);
@@ -232,7 +238,30 @@ fn model_ids_seats_and_prefs_round_trip() {
     let defaults = SeatPrefs::default();
     assert_eq!(defaults.architect, HarnessId::Antigravity);
     assert_eq!(defaults.tech_lead, HarnessId::DshDesktop);
+    assert_eq!(defaults.tech_leads, vec![HarnessId::DshDesktop]);
     assert_eq!(defaults.dsh_home, None);
+    assert_eq!(defaults.pi_agent_dir, None);
+
+    let pooled = SeatPrefs::with_tech_leads(
+        HarnessId::Antigravity,
+        vec![
+            HarnessId::DshDesktop,
+            HarnessId::PiAgent,
+            HarnessId::DshDesktop,
+        ],
+        None,
+        Some(PathBuf::from(r"D:\pi-agent")),
+    )
+    .expect("valid delivery pool");
+    assert_eq!(pooled.tech_lead, HarnessId::DshDesktop);
+    assert_eq!(
+        pooled.tech_leads,
+        vec![HarnessId::DshDesktop, HarnessId::PiAgent],
+        "duplicates are dropped while preserving order"
+    );
+    assert!(
+        SeatPrefs::with_tech_leads(HarnessId::Antigravity, Vec::new(), None, None).is_err()
+    );
 }
 
 #[test]
@@ -324,6 +353,8 @@ fn env_for_smoke_and_prefs_path() {
     assert_eq!(env.prefs_path, HarnessEnv::prefs_path_for(&db_path));
     assert_eq!(env.hub_url, HUB_URL);
     assert!(env.dsh_cli_path.is_none());
+    assert_eq!(env.pi_agent_dir, root.join("home").join(".pi").join("agent"));
+    assert!(env.pi_cli_path.is_none());
     assert!(env.home_dir.starts_with(&root));
     assert!(env.local_appdata.starts_with(&root));
     assert!(env.cli_path.starts_with(&root));
@@ -347,6 +378,48 @@ fn env_for_smoke_and_prefs_path() {
 }
 
 #[test]
+fn env_resolve_pi_agent_dir_and_pi_cli_path() {
+    let home = Path::new(r"C:\Users\someone");
+    assert_eq!(
+        HarnessEnv::resolve_pi_agent_dir(
+            Some(PathBuf::from(r"D:\prefs-pi")),
+            Some("D:\\env-pi".into()),
+            home,
+        ),
+        PathBuf::from(r"D:\prefs-pi"),
+        "explicit pref wins over PI_CODING_AGENT_DIR"
+    );
+    assert_eq!(
+        HarnessEnv::resolve_pi_agent_dir(None, Some("D:\\env-pi".into()), home),
+        PathBuf::from(r"D:\env-pi")
+    );
+    assert_eq!(
+        HarnessEnv::resolve_pi_agent_dir(None, Some("".into()), home),
+        home.join(".pi").join("agent")
+    );
+    assert_eq!(
+        HarnessEnv::resolve_pi_agent_dir(None, None, home),
+        home.join(".pi").join("agent")
+    );
+
+    let first_dir = Path::new(r"D:\tools-a");
+    let second_dir = Path::new(r"D:\tools-b");
+    let path_value: std::ffi::OsString = std::env::join_paths([first_dir, second_dir]).unwrap();
+    let pi_name = if cfg!(windows) { "pi.cmd" } else { "pi" };
+    let expected = second_dir.join(pi_name);
+    let found = HarnessEnv::resolve_pi_cli_path(Some(path_value.clone()), &|path| {
+        path == expected.as_path()
+    });
+    assert_eq!(found, Some(expected));
+    assert_eq!(
+        HarnessEnv::resolve_pi_cli_path(Some(path_value.clone()), &|_| false),
+        None
+    );
+    assert_eq!(HarnessEnv::resolve_pi_cli_path(None, &|_| true), None);
+    assert_eq!(HarnessEnv::resolve_pi_cli_path(Some("".into()), &|_| true), None);
+}
+
+#[test]
 fn assets_embed_expected_skills_and_bridge_runtime_files() {
     let mut skill_names: Vec<String> = EmbeddedSkills::iter()
         .map(|name| name.into_owned())
@@ -362,7 +435,7 @@ fn assets_embed_expected_skills_and_bridge_runtime_files() {
         .map(|name| name.into_owned())
         .collect();
     assert_eq!(bridge_names.len(), BRIDGE_RUNTIME_FILE_COUNT);
-    assert_eq!(bridge_names.len(), 16);
+    assert_eq!(bridge_names.len(), 17);
     for name in &bridge_names {
         assert!(!name.starts_with("test/"), "unexpected test asset {name}");
         assert!(
@@ -372,7 +445,7 @@ fn assets_embed_expected_skills_and_bridge_runtime_files() {
     }
 
     let files = bridge_files().expect("bridge files");
-    assert_eq!(files.len(), 16);
+    assert_eq!(files.len(), 17);
     let paths: Vec<&str> = files.iter().map(|(path, _)| path.as_str()).collect();
     let mut sorted = paths.clone();
     sorted.sort_unstable();
@@ -383,6 +456,7 @@ fn assets_embed_expected_skills_and_bridge_runtime_files() {
     assert!(paths.contains(&"package.json"));
     assert!(paths.contains(&"client.js"));
     assert!(paths.contains(&"lib/settings-api.js"));
+    assert!(paths.contains(&"lib/usage.js"));
     assert!(paths.iter().all(|path| !path.starts_with("test/")));
     assert!(paths.iter().all(|path| !path.starts_with("test-kit/")));
 
@@ -1439,23 +1513,29 @@ fn empty_or_whitespace_json_configs_behave_like_empty_objects() {
 fn prefs_round_trip_corrupt_fallback_and_dsh_home_validation() {
     let temp = tempfile::tempdir().expect("tempdir");
     let path = temp.path().join("harness-prefs.json");
-    let prefs = SeatPrefs {
-        architect: HarnessId::ClaudeCode,
-        tech_lead: HarnessId::CodexCli,
-        dsh_home: Some(PathBuf::from(r"D:\dsh-home")),
-    };
+    let prefs = SeatPrefs::with_tech_leads(
+        HarnessId::ClaudeCode,
+        vec![HarnessId::CodexCli],
+        Some(PathBuf::from(r"D:\dsh-home")),
+        Some(PathBuf::from(r"D:\pi-agent")),
+    )
+    .expect("single-seat pool");
     save_prefs(&path, &prefs).expect("save prefs");
     let text = fs::read_to_string(&path).expect("prefs text");
     assert!(text.ends_with('\n'));
     assert!(text.contains("\n  \"architect\": \"claude_code\","));
     assert!(text.contains("\n  \"tech_lead\": \"codex_cli\","));
+    assert!(text.contains("\n  \"tech_leads\": ["));
     assert!(text.contains("\n  \"dsh_home\": "));
+    assert!(text.contains("\n  \"pi_agent_dir\": "));
     assert_eq!(load_prefs(&path), prefs);
 
     let defaults = SeatPrefs::default();
     save_prefs(&path, &defaults).expect("save default prefs");
     let text = fs::read_to_string(&path).expect("default prefs text");
     assert!(!text.contains("dsh_home"));
+    assert!(!text.contains("pi_agent_dir"));
+    assert!(text.contains("\n  \"tech_leads\": ["));
     assert_eq!(load_prefs(&path), defaults);
 
     fs::write(&path, "not json at all").expect("write corrupt prefs");
@@ -1483,6 +1563,81 @@ fn prefs_round_trip_corrupt_fallback_and_dsh_home_validation() {
         validate_dsh_home(Some(&absolute_text)).expect("absolute path"),
         Some(absolute)
     );
+
+    assert_eq!(validate_pi_agent_dir(None).expect("none"), None);
+    assert_eq!(validate_pi_agent_dir(Some("")).expect("empty"), None);
+    assert_eq!(validate_pi_agent_dir(Some("   ")).expect("blank"), None);
+    assert!(matches!(
+        validate_pi_agent_dir(Some("relative/pi")),
+        Err(HarnessError::Validation(_))
+    ));
+    let absolute_pi = temp.path().join("absolute-pi");
+    let absolute_pi_text = absolute_pi.to_string_lossy().into_owned();
+    assert_eq!(
+        validate_pi_agent_dir(Some(&absolute_pi_text)).expect("absolute path"),
+        Some(absolute_pi)
+    );
+}
+
+#[test]
+fn prefs_tech_leads_and_legacy_tech_lead_are_bidirectionally_compatible() {
+    // A pre-v0.5 prefs file only carries `tech_lead`.
+    let legacy = serde_json::from_str::<SeatPrefs>(
+        r#"{"architect":"antigravity","tech_lead":"codex_cli"}"#,
+    )
+    .expect("legacy prefs parse");
+    assert_eq!(legacy.tech_lead, HarnessId::CodexCli);
+    assert_eq!(legacy.tech_leads, vec![HarnessId::CodexCli]);
+    assert_eq!(legacy.dsh_home, None);
+    assert_eq!(legacy.pi_agent_dir, None);
+    let serialized = serde_json::to_value(&legacy).expect("serialize legacy-loaded prefs");
+    assert_eq!(serialized["tech_lead"], json!("codex_cli"));
+    assert_eq!(serialized["tech_leads"], json!(["codex_cli"]));
+
+    // A new prefs file only carries `tech_leads`; `tech_lead` mirrors the first.
+    let pooled = serde_json::from_str::<SeatPrefs>(
+        r#"{"architect":"dsh_desktop","tech_leads":["dsh_desktop","pi_agent"],"pi_agent_dir":"D:/pi"}"#,
+    )
+    .expect("pooled prefs parse");
+    assert_eq!(pooled.architect, HarnessId::DshDesktop);
+    assert_eq!(pooled.tech_lead, HarnessId::DshDesktop);
+    assert_eq!(
+        pooled.tech_leads,
+        vec![HarnessId::DshDesktop, HarnessId::PiAgent]
+    );
+    assert_eq!(pooled.pi_agent_dir, Some(PathBuf::from("D:/pi")));
+    let serialized = serde_json::to_value(&pooled).expect("serialize pooled prefs");
+    assert_eq!(serialized["tech_lead"], json!("dsh_desktop"));
+    assert_eq!(
+        serialized["tech_leads"],
+        json!(["dsh_desktop", "pi_agent"])
+    );
+    assert_eq!(serialized["pi_agent_dir"], json!("D:/pi"));
+
+    // Both fields present: `tech_leads` wins and `tech_lead` mirrors its first
+    // entry; duplicates are removed.
+    let both = serde_json::from_str::<SeatPrefs>(
+        r#"{"architect":"antigravity","tech_lead":"codex_cli","tech_leads":["pi_agent","pi_agent","dsh_desktop"]}"#,
+    )
+    .expect("both fields parse");
+    assert_eq!(both.tech_leads, vec![HarnessId::PiAgent, HarnessId::DshDesktop]);
+    assert_eq!(both.tech_lead, HarnessId::PiAgent);
+
+    // Empty `tech_leads` is rejected (at least one delivery seat is required);
+    // corrupt files fall back to defaults through `load_prefs`.
+    assert!(serde_json::from_str::<SeatPrefs>(r#"{"architect":"antigravity","tech_leads":[]}"#).is_err());
+    let temp = tempfile::tempdir().expect("tempdir");
+    let path = temp.path().join("harness-prefs.json");
+    fs::write(
+        &path,
+        r#"{"architect":"antigravity","tech_leads":[]}"#,
+    )
+    .expect("write empty pool prefs");
+    assert_eq!(load_prefs(&path), SeatPrefs::default());
+
+    let default_literal = serde_json::from_str::<SeatPrefs>(r#"{"architect":"antigravity","tech_lead":"dsh_desktop"}"#)
+        .expect("minimal legacy prefs");
+    assert_eq!(default_literal.tech_leads, vec![HarnessId::DshDesktop]);
 }
 
 #[test]
@@ -1533,18 +1688,37 @@ fn end_to_end_apply_probe_uninstall_all_harnesses() {
             .expect("tech lead status");
         assert!(tech_lead.installed);
         assert!(tech_lead.matches_embedded);
-        if status.harness == HarnessId::DshDesktop {
-            assert!(status.mcp.is_none());
-            assert_eq!(
-                status.bridge.as_ref().map(|bridge| bridge.released),
-                Some(true)
-            );
-        } else {
-            let mcp = status.mcp.as_ref().expect("MCP status");
-            assert!(mcp.configured);
-            assert_eq!(mcp.configured_url.as_deref(), Some(HUB_URL));
-            assert!(!mcp.url_mismatch);
-            assert_eq!(status.bridge, None);
+        match status.harness {
+            HarnessId::DshDesktop => {
+                assert!(status.mcp.is_none());
+                assert_eq!(
+                    status.bridge.as_ref().map(|bridge| bridge.released),
+                    Some(true)
+                );
+                assert!(status.extension.is_none());
+            }
+            HarnessId::PiAgent => {
+                assert!(status.mcp.is_none(), "Pi Agent has no MCP configuration file");
+                assert_eq!(status.bridge, None);
+                assert!(status.cli_path.is_none());
+                let extension = status.extension.as_ref().expect("extension status");
+                assert_eq!(
+                    extension.dir,
+                    env.pi_agent_dir.join("extensions").join("pi-hub-bridge")
+                );
+                assert!(extension.installed);
+                assert_eq!(extension.files, 10, "Pi Agent releases 10 runtime files");
+                assert!(extension.released, "embedded pi-hub-bridge matches the release");
+            }
+            _ => {
+                let mcp = status.mcp.as_ref().expect("MCP status");
+                assert!(mcp.configured);
+                assert_eq!(mcp.configured_url.as_deref(), Some(HUB_URL));
+                assert!(!mcp.url_mismatch);
+                assert_eq!(status.bridge, None);
+                assert!(status.extension.is_none());
+                assert!(status.cli_path.is_none());
+            }
         }
     }
 
@@ -1552,16 +1726,41 @@ fn end_to_end_apply_probe_uninstall_all_harnesses() {
         let outcome = uninstall(&env, id, None, None).expect("uninstall all");
         assert!(!outcome.removed.is_empty());
         assert!(!outcome.backups.is_empty());
-        if id == HarnessId::DshDesktop {
-            assert_eq!(outcome.manual_steps.len(), 1);
-        } else {
-            assert!(outcome.manual_steps.is_empty());
-            assert!(
-                outcome
-                    .removed
-                    .iter()
-                    .any(|change| change.action == ChangeAction::Update)
-            );
+        match id {
+            HarnessId::DshDesktop => assert_eq!(outcome.manual_steps.len(), 1),
+            HarnessId::PiAgent => {
+                assert!(
+                    outcome
+                        .manual_steps
+                        .iter()
+                        .any(|step| step.contains("pi-hub-bridge")),
+                    "Pi Agent uninstall explains the extension removal: {:?}",
+                    outcome.manual_steps
+                );
+                assert!(
+                    outcome
+                        .removed
+                        .iter()
+                        .all(|change| change.action == ChangeAction::Delete),
+                    "Pi Agent uninstall removes the seat Skill and extension dir: {:?}",
+                    outcome.removed
+                );
+                assert_eq!(
+                    outcome.removed.len(),
+                    2,
+                    "Pi Agent uninstall removes skill + extension dir: {:?}",
+                    outcome.removed
+                );
+            }
+            _ => {
+                assert!(outcome.manual_steps.is_empty());
+                assert!(
+                    outcome
+                        .removed
+                        .iter()
+                        .any(|change| change.action == ChangeAction::Update)
+                );
+            }
         }
         assert!(
             outcome
@@ -1584,31 +1783,41 @@ fn end_to_end_apply_probe_uninstall_all_harnesses() {
 
     let statuses = probe_all(&env, None).expect("probe all after uninstall");
     for status in &statuses {
-        if status.harness != HarnessId::DshDesktop {
-            let mcp = status.mcp.as_ref().expect("MCP status");
-            assert!(!mcp.configured);
-            assert_eq!(mcp.configured_url, None);
-            let config_path = mcp_config_path(&env, status.harness);
-            match status.harness {
-                HarnessId::CodexCli => {
-                    let text = fs::read_to_string(&config_path).expect("TOML after uninstall");
-                    assert!(!text.contains("agent-hub"));
-                    assert!(!text.contains("mcp_servers"));
-                }
-                _ => {
-                    let json = parse_json(&config_path);
-                    let servers = json
-                        .get("mcpServers")
-                        .and_then(Value::as_object)
-                        .expect("mcpServers object remains");
-                    assert!(!servers.contains_key("agent-hub"));
+        match status.harness {
+            HarnessId::DshDesktop => {
+                assert_eq!(
+                    status.bridge.as_ref().map(|bridge| bridge.released),
+                    Some(true)
+                );
+            }
+            HarnessId::PiAgent => {
+                assert!(status.mcp.is_none());
+                let extension = status.extension.as_ref().expect("extension status");
+                assert!(!extension.installed);
+                assert_eq!(extension.files, 0);
+                assert!(!extension.released);
+            }
+            _ => {
+                let mcp = status.mcp.as_ref().expect("MCP status");
+                assert!(!mcp.configured);
+                assert_eq!(mcp.configured_url, None);
+                let config_path = mcp_config_path(&env, status.harness);
+                match status.harness {
+                    HarnessId::CodexCli => {
+                        let text = fs::read_to_string(&config_path).expect("TOML after uninstall");
+                        assert!(!text.contains("agent-hub"));
+                        assert!(!text.contains("mcp_servers"));
+                    }
+                    _ => {
+                        let json = parse_json(&config_path);
+                        let servers = json
+                            .get("mcpServers")
+                            .and_then(Value::as_object)
+                            .expect("mcpServers object remains");
+                        assert!(!servers.contains_key("agent-hub"));
+                    }
                 }
             }
-        } else {
-            assert_eq!(
-                status.bridge.as_ref().map(|bridge| bridge.released),
-                Some(true)
-            );
         }
         assert!(
             status
@@ -1632,6 +1841,201 @@ fn end_to_end_apply_probe_uninstall_all_harnesses() {
         tmp_residue.is_empty(),
         "temporary files remain: {tmp_residue:?}"
     );
+}
+
+#[test]
+fn pi_agent_probe_apply_uninstall_tracks_skill_cli_and_extension_dir() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+    let pi_dir = root.join("custom-pi-agent");
+    let pi_cli = root.join("bin").join(if cfg!(windows) { "pi.cmd" } else { "pi" });
+    write_file(&pi_cli, "#!/bin/sh\nexit 0\n");
+    let env = test_env(&temp, HUB_URL)
+        .with_pi_agent_dir(Some(pi_dir.clone()))
+        .with_pi_cli_path(Some(pi_cli.clone()));
+
+    let initial = probe(&env, HarnessId::PiAgent, None).expect("probe fresh Pi Agent");
+    assert_eq!(initial.harness, HarnessId::PiAgent);
+    assert_eq!(initial.label, "Pi Agent");
+    assert!(initial.client_detected, "pi CLI present counts as detected");
+    assert_eq!(initial.config_path, None);
+    assert!(!initial.config_exists);
+    assert_eq!(initial.mcp, None, "Pi Agent has no MCP configuration file");
+    assert_eq!(initial.bridge, None);
+    assert_eq!(initial.cli_path.as_deref(), Some(pi_cli.as_path()));
+    let extension = initial.extension.as_ref().expect("extension status");
+    let extension_dir = pi_dir.join("extensions").join("pi-hub-bridge");
+    assert_eq!(extension.dir, extension_dir);
+    assert!(!extension.installed);
+    assert_eq!(extension.files, 0);
+    assert!(!extension.released);
+    assert!(initial.skills.iter().all(|skill| !skill.installed));
+    assert!(!pi_dir.exists(), "probing must not create the Pi Agent dir");
+
+    // Files placed under the extension directory are counted recursively and
+    // mark the extension installed; an incomplete directory is not "released".
+    write_file(&extension_dir.join("package.json"), "{}\n");
+    write_file(&extension_dir.join("README.md"), "stale\n");
+    let with_extension = probe(&env, HarnessId::PiAgent, None).expect("probe extension");
+    let extension = with_extension.extension.as_ref().expect("extension status");
+    assert!(extension.installed);
+    assert_eq!(extension.files, 2);
+    assert!(
+        !extension.released,
+        "embedded pi-hub-bridge release is wired in WP-V05-04"
+    );
+
+    // The delivery-seat Skill and the embedded pi-hub-bridge extension are assembled;
+    // no MCP config is written.
+    let plan = plan_apply(&env, HarnessId::PiAgent, SeatRole::TechLead, None)
+        .expect("plan Pi Agent apply");
+    assert_eq!(
+        plan.changes.len(),
+        2,
+        "Pi Agent apply installs the Skill and releases the extension"
+    );
+    let skill_path = pi_dir.join("skills").join("hub-tech-lead").join("SKILL.md");
+    assert_eq!(plan.changes[0].path, skill_path);
+    assert_eq!(plan.changes[0].action, ChangeAction::Create);
+    assert!(plan.changes[0].content.is_some());
+    assert_eq!(plan.changes[1].path, extension_dir);
+    assert_eq!(plan.changes[1].action, ChangeAction::Release);
+    assert_eq!(
+        plan.changes[1].files.as_ref().map(Vec::len),
+        Some(10),
+        "extension release lists 10 runtime files"
+    );
+    assert!(
+        plan.manual_steps
+            .iter()
+            .any(|step| step.contains("hub-tech-lead") && step.contains("pi-hub-bridge")),
+        "{:?}",
+        plan.manual_steps
+    );
+    assert!(
+        !pi_dir.join("skills").exists(),
+        "planning must not write the Skill"
+    );
+
+    let outcome = apply(&env, HarnessId::PiAgent, SeatRole::TechLead, None)
+        .expect("apply Pi Agent TechLead");
+    assert_eq!(outcome.applied.len(), 2);
+    assert!(outcome.applied[0].changed);
+    assert_eq!(outcome.applied[0].path, skill_path);
+    assert!(outcome.applied[1].changed);
+    assert_eq!(outcome.applied[1].path, extension_dir);
+    assert_eq!(outcome.backups.len(), 0, "new files create no backups");
+    assert!(outcome.manual_steps.iter().any(|step| step.contains("hub-tech-lead")));
+    assert!(
+        outcome
+            .manual_steps
+            .iter()
+            .any(|step| step.contains("worker.mjs") && step.contains(HUB_URL)),
+        "apply prints the Worker start command: {:?}",
+        outcome.manual_steps
+    );
+    let written = fs::read_to_string(&skill_path).expect("read assembled skill");
+    let embedded = skill_source(SeatRole::TechLead).expect("embedded tech lead skill");
+    assert_eq!(written.replace("\r\n", "\n"), embedded.replace("\r\n", "\n"));
+    assert_eq!(
+        collect_files(&extension_dir).len(),
+        10,
+        "apply releases exactly the embedded runtime files"
+    );
+    assert!(!pi_dir.join("skills").join("hub-architect").exists());
+
+    let after = probe(&env, HarnessId::PiAgent, None).expect("probe after apply");
+    let tech_lead = after
+        .skills
+        .iter()
+        .find(|skill| skill.seat == SeatRole::TechLead)
+        .expect("tech lead skill status");
+    assert!(tech_lead.installed);
+    assert!(tech_lead.matches_embedded);
+    let released_extension = after.extension.as_ref().expect("extension status after apply");
+    assert!(released_extension.installed);
+    assert_eq!(released_extension.files, 10);
+    assert!(released_extension.released);
+    let architect = after
+        .skills
+        .iter()
+        .find(|skill| skill.seat == SeatRole::Architect)
+        .expect("architect skill status");
+    assert!(!architect.installed);
+
+    let reapply = apply(&env, HarnessId::PiAgent, SeatRole::TechLead, None)
+        .expect("idempotent reapply");
+    assert!(!reapply.applied[0].changed);
+    assert!(
+        reapply.applied.iter().all(|change| !change.changed),
+        "reapply must not rewrite unchanged extension files: {:?}",
+        reapply.applied
+    );
+    assert_eq!(reapply.backups.len(), 0);
+
+    // Incremental verification: tampering with one runtime file marks the
+    // extension as not released and the next apply repairs it.
+    let worker_file = extension_dir.join("worker.mjs");
+    let mut tampered = fs::read_to_string(&worker_file).expect("read worker");
+    tampered.push_str("\n// tampered\n");
+    fs::write(&worker_file, tampered).expect("tamper worker");
+    let tampered_probe = probe(&env, HarnessId::PiAgent, None).expect("probe tampered extension");
+    let extension = tampered_probe.extension.as_ref().expect("extension status");
+    assert!(extension.installed);
+    assert!(!extension.released, "one changed byte must fail verification");
+    let repair = apply(&env, HarnessId::PiAgent, SeatRole::TechLead, None)
+        .expect("repair Pi Agent extension");
+    assert!(repair.applied[0].changed == false, "skill stays unchanged");
+    assert!(repair.applied[1].changed, "extension is rewritten after tampering");
+    let repaired = probe(&env, HarnessId::PiAgent, None).expect("probe repaired extension");
+    assert!(repaired.extension.as_ref().expect("extension status").released);
+
+    let uninstall_plan = plan_uninstall(&env, HarnessId::PiAgent, Some(SeatRole::TechLead), None)
+        .expect("plan Pi Agent uninstall");
+    assert_eq!(uninstall_plan.changes.len(), 2);
+    assert_eq!(uninstall_plan.changes[0].action, ChangeAction::Delete);
+    assert_eq!(uninstall_plan.changes[1].path, extension_dir);
+    assert_eq!(uninstall_plan.changes[1].action, ChangeAction::Delete);
+    let removed = uninstall(&env, HarnessId::PiAgent, Some(SeatRole::TechLead), None)
+        .expect("uninstall Pi Agent");
+    assert_eq!(removed.removed.len(), 2);
+    assert!(removed.removed.iter().all(|change| change.action == ChangeAction::Delete));
+    assert_eq!(removed.backups.len(), 2);
+    assert!(!removed.manual_steps.is_empty());
+    assert!(!pi_dir.join("skills").join("hub-tech-lead").exists());
+    assert!(!extension_dir.exists(), "uninstall removes the extension directory");
+    let backup_root = env
+        .local_appdata
+        .join("agent-hub")
+        .join("backups")
+        .join("skills")
+        .join("pi_agent");
+    assert_eq!(collect_files(&backup_root).len(), 1);
+    let extension_backup_root = env
+        .local_appdata
+        .join("agent-hub")
+        .join("backups")
+        .join("extensions")
+        .join("pi_agent");
+    assert_eq!(
+        collect_files(&extension_backup_root).len(),
+        10,
+        "extension backup preserves all 10 runtime files"
+    );
+
+    // Without a Pi CLI and without an existing agent directory nothing is
+    // reported as detected.
+    let bare_temp = tempfile::tempdir().expect("bare tempdir");
+    let bare_env = test_env(&bare_temp, HUB_URL);
+    let undetected = probe(&bare_env, HarnessId::PiAgent, None).expect("probe bare Pi Agent");
+    assert!(!undetected.client_detected);
+    assert_eq!(undetected.cli_path, None);
+    let extension: &ExtensionStatus = undetected.extension.as_ref().expect("extension status");
+    assert_eq!(
+        extension.dir,
+        bare_env.pi_agent_dir.join("extensions").join("pi-hub-bridge")
+    );
+    assert!(!extension.installed);
 }
 
 fn profile_package_json(plugin_spec: Option<&str>, bundles: &[&str]) -> String {

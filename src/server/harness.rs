@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use url::form_urlencoded;
 
 use super::{ApiError, AppState, ServerOptions, input::parse_body, state::SseSubscribersByClient};
+use crate::harness::adapters::validate_pi_agent_dir;
 use crate::harness::{
     ApplyOutcome, ChangePlan, HarnessEnv, HarnessError, HarnessId, HarnessStatus, SeatPrefs,
     SeatRole, UninstallOutcome, apply as apply_harness, load_prefs, plan_apply, probe, save_prefs,
@@ -53,9 +54,16 @@ impl UninstallRequest {
 #[derive(Debug, Deserialize)]
 struct SeatsRequest {
     architect: HarnessId,
-    tech_lead: HarnessId,
+    /// Legacy single delivery-seat field; kept for older clients.
+    #[serde(default)]
+    tech_lead: Option<HarnessId>,
+    /// New delivery-seat pool (at least one harness). Wins over `tech_lead`.
+    #[serde(default)]
+    tech_leads: Option<Vec<HarnessId>>,
     #[serde(default)]
     dsh_home: Option<String>,
+    #[serde(default)]
+    pi_agent_dir: Option<String>,
 }
 
 impl SeatsRequest {
@@ -67,8 +75,11 @@ impl SeatsRequest {
 #[derive(Debug, Serialize)]
 pub(crate) struct HarnessSeatsPayload {
     architect: HarnessId,
+    /// Mirror of `tech_leads[0]` for older clients.
     tech_lead: HarnessId,
+    tech_leads: Vec<HarnessId>,
     dsh_home: Option<PathBuf>,
+    pi_agent_dir: Option<PathBuf>,
 }
 
 /// One entry of the harness status list. Healthy entries keep the exact
@@ -146,19 +157,28 @@ struct ResolvedRequestEnv {
     cli_exists: bool,
     prefs: SeatPrefs,
     effective_dsh_home: Option<PathBuf>,
+    effective_pi_agent_dir: PathBuf,
 }
 
 fn resolve_request_env(state: &AppState, explicit_dsh_home: Option<PathBuf>) -> ResolvedRequestEnv {
-    let (env, cli_exists) = state.harness_env(explicit_dsh_home.clone());
+    let (mut env, cli_exists) = state.harness_env(explicit_dsh_home.clone());
     let prefs = load_prefs(&env.prefs_path);
     let effective_dsh_home = explicit_dsh_home
         .or_else(|| prefs.dsh_home.clone())
         .or_else(|| env.dsh_home.clone());
+    // Explicit `pi_agent_dir` preference wins over PI_CODING_AGENT_DIR and the
+    // `<home>/.pi/agent` fallback already resolved into the environment.
+    let effective_pi_agent_dir = prefs
+        .pi_agent_dir
+        .clone()
+        .unwrap_or_else(|| env.pi_agent_dir.clone());
+    env.pi_agent_dir = effective_pi_agent_dir.clone();
     ResolvedRequestEnv {
         env,
         cli_exists,
         prefs,
         effective_dsh_home,
+        effective_pi_agent_dir,
     }
 }
 
@@ -168,6 +188,11 @@ fn build_status(
     effective_dsh_home: Option<&Path>,
 ) -> HarnessStatusPayload {
     let harnesses = probe_all_isolated(&resolved.env, effective_dsh_home);
+    let tech_leads = resolved.prefs.effective_tech_leads();
+    let tech_lead = tech_leads
+        .first()
+        .copied()
+        .unwrap_or(resolved.prefs.tech_lead);
     HarnessStatusPayload {
         write_enabled: state.options().desktop_write_token.is_some(),
         hub_url: resolved.env.hub_url.clone(),
@@ -177,8 +202,10 @@ fn build_status(
         sse_subscribers_by_client: state.sse_subscribers_by_client(),
         seats: HarnessSeatsPayload {
             architect: resolved.prefs.architect,
-            tech_lead: resolved.prefs.tech_lead,
+            tech_lead,
+            tech_leads,
             dsh_home: effective_dsh_home.map(Path::to_path_buf),
+            pi_agent_dir: Some(resolved.effective_pi_agent_dir.clone()),
         },
         harnesses,
     }
@@ -260,21 +287,35 @@ pub(crate) async fn save_seats(
     check_write_gate(state.options(), &headers)?;
     let request = SeatsRequest::parse(&body)?;
     let dsh_home = validate_dsh_home(request.dsh_home.as_deref()).map_err(harness_error)?;
+    let pi_agent_dir =
+        validate_pi_agent_dir(request.pi_agent_dir.as_deref()).map_err(harness_error)?;
     let architect = request.architect;
-    let tech_lead = request.tech_lead;
+    // `tech_leads` (new array) wins over the legacy single `tech_lead`; when
+    // only the legacy field is sent it becomes a one-element pool. At least
+    // one delivery seat is mandatory.
+    let tech_leads = match request.tech_leads {
+        Some(leads) => leads,
+        None => match request.tech_lead {
+            Some(legacy) => vec![legacy],
+            None => {
+                return Err(ApiError::bad_request(
+                    "tech_leads must contain at least one harness",
+                ));
+            }
+        },
+    };
+    let prefs = SeatPrefs::with_tech_leads(architect, tech_leads, dsh_home, pi_agent_dir)
+        .map_err(ApiError::bad_request)?;
     let payload = tokio::task::spawn_blocking(move || -> Result<SaveSeatsPayload, ApiError> {
         let (env, _) = state.harness_env(None);
-        let prefs = SeatPrefs {
-            architect,
-            tech_lead,
-            dsh_home,
-        };
         save_prefs(&env.prefs_path, &prefs).map_err(harness_error)?;
         Ok(SaveSeatsPayload {
             seats: HarnessSeatsPayload {
                 architect: prefs.architect,
                 tech_lead: prefs.tech_lead,
+                tech_leads: prefs.tech_leads.clone(),
                 dsh_home: prefs.dsh_home,
+                pi_agent_dir: prefs.pi_agent_dir,
             },
             prefs_path: env.prefs_path,
         })

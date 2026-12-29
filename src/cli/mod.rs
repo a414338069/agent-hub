@@ -88,6 +88,8 @@ pub struct ThresholdArgs {
     #[arg(long)]
     pub max_conflict_retries: Option<u32>,
     #[arg(long)]
+    pub max_architect_interventions: Option<u32>,
+    #[arg(long)]
     pub handoff_token_threshold: Option<u64>,
     #[arg(long)]
     pub handoff_round_threshold: Option<u32>,
@@ -104,6 +106,7 @@ impl ThresholdArgs {
             max_review_rounds: self.max_review_rounds,
             max_gate_retries: self.max_gate_retries,
             max_conflict_retries: self.max_conflict_retries,
+            max_architect_interventions: self.max_architect_interventions,
             handoff_token_threshold: self.handoff_token_threshold,
             handoff_round_threshold: self.handoff_round_threshold,
             stall_timeout_minutes: self.stall_timeout_minutes,

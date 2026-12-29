@@ -149,7 +149,9 @@ CREATE UNIQUE INDEX idx_decisions_one_open_per_work_package
 const MIGRATION_2: &str = r#"
 CREATE TABLE hub_control (
     id INTEGER PRIMARY KEY CHECK (id = 1),
-    globally_paused INTEGER NOT NULL DEFAULT 0 CHECK (globally_paused IN (0, 1))
+    globally_paused INTEGER NOT NULL DEFAULT 0 CHECK (globally_paused IN (0, 1)),
+    handoff_token_threshold INTEGER CHECK (handoff_token_threshold IS NULL OR handoff_token_threshold > 0),
+    handoff_round_threshold INTEGER CHECK (handoff_round_threshold IS NULL OR handoff_round_threshold > 0)
 );
 INSERT INTO hub_control (id, globally_paused) VALUES (1, 0);
 "#;
@@ -210,11 +212,126 @@ BEGIN
 END;
 "#;
 
+// v5 adds the two-tier decision columns, the per-package architect
+// intervention budget, the persisted runtime config thresholds and the token
+// usage ledger. Every ALTER is guarded by `column_exists` because SQLite has
+// no `ADD COLUMN IF NOT EXISTS`; replaying a partially applied v5 (for
+// example after a crash between DDL and the migration marker) must converge.
+const MIGRATION_5_TABLES: &str = r#"
+CREATE TABLE IF NOT EXISTS token_usage_ledger (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    initiative_id INTEGER NOT NULL,
+    work_package_id INTEGER,
+    seat TEXT NOT NULL CHECK (seat IN ('architect', 'lead')),
+    session_id TEXT NOT NULL,
+    harness TEXT NOT NULL,
+    model TEXT NOT NULL,
+    input_tokens INTEGER NOT NULL DEFAULT 0 CHECK (input_tokens >= 0),
+    output_tokens INTEGER NOT NULL DEFAULT 0 CHECK (output_tokens >= 0),
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0 CHECK (cache_read_tokens >= 0),
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0 CHECK (cache_write_tokens >= 0),
+    context_peak_tokens INTEGER NOT NULL DEFAULT 0 CHECK (context_peak_tokens >= 0),
+    turns_count INTEGER NOT NULL DEFAULT 0 CHECK (turns_count >= 0),
+    source TEXT NOT NULL DEFAULT 'exact_events',
+    updated_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_token_usage_ledger_unique
+    ON token_usage_ledger(
+        initiative_id,
+        COALESCE(work_package_id, 0),
+        seat,
+        session_id,
+        model
+    );
+CREATE INDEX IF NOT EXISTS idx_token_usage_ledger_initiative
+    ON token_usage_ledger(initiative_id, work_package_id);
+CREATE INDEX IF NOT EXISTS idx_decisions_owner_tier_status
+    ON decisions(owner_tier, status, id);
+"#;
+
+/// Column additions for v5: `(table, column, column DDL)`.
+const MIGRATION_5_COLUMNS: &[(&str, &str, &str)] = &[
+    (
+        "decisions",
+        "owner_tier",
+        "owner_tier TEXT NOT NULL DEFAULT 'HUMAN' CHECK (owner_tier IN ('ARCHITECT', 'HUMAN'))",
+    ),
+    ("decisions", "trigger_source", "trigger_source TEXT"),
+    (
+        "decisions",
+        "resolved_by",
+        "resolved_by TEXT CHECK (resolved_by IS NULL OR resolved_by IN ('owner', 'architect', 'system'))",
+    ),
+    (
+        "decisions",
+        "escalated_from_tier",
+        "escalated_from_tier TEXT CHECK (escalated_from_tier IS NULL OR escalated_from_tier IN ('ARCHITECT'))",
+    ),
+    ("decisions", "escalated_at", "escalated_at INTEGER"),
+    ("decisions", "human_brief", "human_brief TEXT"),
+    ("decisions", "raw_evidence", "raw_evidence TEXT"),
+    (
+        "work_packages",
+        "architect_interventions",
+        "architect_interventions INTEGER NOT NULL DEFAULT 0 CHECK (architect_interventions >= 0)",
+    ),
+    (
+        "hub_control",
+        "handoff_token_threshold",
+        "handoff_token_threshold INTEGER CHECK (handoff_token_threshold IS NULL OR handoff_token_threshold > 0)",
+    ),
+    (
+        "hub_control",
+        "handoff_round_threshold",
+        "handoff_round_threshold INTEGER CHECK (handoff_round_threshold IS NULL OR handoff_round_threshold > 0)",
+    ),
+];
+
+// v6 adds the nullable `work_packages.claimed_harness` attribution column and
+// makes `token_usage_ledger.harness` nullable so reports may omit the harness.
+// v5 already created `token_usage_ledger.harness` as `TEXT NOT NULL`; SQLite
+// cannot drop a NOT NULL constraint in place, so the ledger is rebuilt inside
+// the migration transaction when the column is still NOT NULL. Every step is
+// guarded (column existence / nullability) so replaying a partially applied v6
+// converges without a duplicate ALTER or a double rebuild.
+const MIGRATION_6_LEDGER_DDL: &str = r#"
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    initiative_id INTEGER NOT NULL,
+    work_package_id INTEGER,
+    seat TEXT NOT NULL CHECK (seat IN ('architect', 'lead')),
+    session_id TEXT NOT NULL,
+    harness TEXT,
+    model TEXT NOT NULL,
+    input_tokens INTEGER NOT NULL DEFAULT 0 CHECK (input_tokens >= 0),
+    output_tokens INTEGER NOT NULL DEFAULT 0 CHECK (output_tokens >= 0),
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0 CHECK (cache_read_tokens >= 0),
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0 CHECK (cache_write_tokens >= 0),
+    context_peak_tokens INTEGER NOT NULL DEFAULT 0 CHECK (context_peak_tokens >= 0),
+    turns_count INTEGER NOT NULL DEFAULT 0 CHECK (turns_count >= 0),
+    source TEXT NOT NULL DEFAULT 'exact_events',
+    updated_at INTEGER NOT NULL
+"#;
+
+const MIGRATION_6_LEDGER_INDEXES: &str = r#"
+CREATE UNIQUE INDEX IF NOT EXISTS idx_token_usage_ledger_unique
+    ON token_usage_ledger(
+        initiative_id,
+        COALESCE(work_package_id, 0),
+        seat,
+        session_id,
+        model
+    );
+CREATE INDEX IF NOT EXISTS idx_token_usage_ledger_initiative
+    ON token_usage_ledger(initiative_id, work_package_id);
+"#;
+
 const MIGRATIONS: &[(i64, &str, &str)] = &[
     (1, "initial_schema", MIGRATION_1),
     (2, "global_pause_control", MIGRATION_2),
     (3, "decision_recommended_action", MIGRATION_3),
     (4, "performance_engine", MIGRATION_4),
+    (5, "two_tier_decisions_and_usage_ledger", MIGRATION_5_TABLES),
+    (6, "claimed_harness_and_nullable_usage_harness", ""),
 ];
 
 fn configure(conn: &Connection, require_wal: bool) -> Result<(), HubError> {
@@ -254,10 +371,15 @@ fn migrate(conn: &mut Connection) -> Result<(), HubError> {
             continue;
         }
         let tx = conn.transaction()?;
-        // MIGRATION_3 is also safe when the nullable column already exists
-        // (for example after an interrupted/retried deploy or manual backfill):
-        // only the missing schema piece is applied, never a second ALTER.
-        if *version == 3 && column_exists(&tx, "decisions", "recommended_action")? {
+        // MIGRATION_5 uses per-column guards; MIGRATION_3 is also safe when
+        // the nullable column already exists (for example after an
+        // interrupted/retried deploy or manual backfill): only the missing
+        // schema piece is applied, never a second ALTER.
+        if *version == 5 {
+            apply_migration_5(&tx)?;
+        } else if *version == 6 {
+            apply_migration_6(&tx)?;
+        } else if *version == 3 && column_exists(&tx, "decisions", "recommended_action")? {
             // Column already present; just record the version below.
         } else {
             tx.execute_batch(sql)?;
@@ -269,6 +391,83 @@ fn migrate(conn: &mut Connection) -> Result<(), HubError> {
         tx.commit()?;
     }
     Ok(())
+}
+
+fn apply_migration_5(conn: &Connection) -> Result<(), HubError> {
+    for (table, column, ddl) in MIGRATION_5_COLUMNS {
+        if !column_exists(conn, table, column)? {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {ddl};"))?;
+        }
+    }
+    conn.execute_batch(MIGRATION_5_TABLES)?;
+    Ok(())
+}
+
+fn apply_migration_6(conn: &Connection) -> Result<(), HubError> {
+    if !column_exists(conn, "work_packages", "claimed_harness")? {
+        conn.execute_batch("ALTER TABLE work_packages ADD COLUMN claimed_harness TEXT;")?;
+    }
+
+    match column_not_null(conn, "token_usage_ledger", "harness")? {
+        // Nullable already: nothing to rebuild.
+        Some(false) => {}
+        // Column (or table) missing: create/add the nullable column and ensure
+        // the indexes exist.
+        None => {
+            if table_exists(conn, "token_usage_ledger")? {
+                conn.execute_batch("ALTER TABLE token_usage_ledger ADD COLUMN harness TEXT;")?;
+            } else {
+                conn.execute_batch(&format!(
+                    "CREATE TABLE token_usage_ledger ({MIGRATION_6_LEDGER_DDL});"
+                ))?;
+            }
+            conn.execute_batch(MIGRATION_6_LEDGER_INDEXES)?;
+        }
+        // v5 declared the column NOT NULL: rebuild the table in-place inside
+        // the migration transaction so historical rows survive unchanged.
+        Some(true) => {
+            conn.execute_batch("DROP TABLE IF EXISTS token_usage_ledger_v6;")?;
+            conn.execute_batch(&format!(
+                "CREATE TABLE token_usage_ledger_v6 ({MIGRATION_6_LEDGER_DDL});
+                 INSERT INTO token_usage_ledger_v6
+                     (id, initiative_id, work_package_id, seat, session_id, harness, model,
+                      input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+                      context_peak_tokens, turns_count, source, updated_at)
+                 SELECT id, initiative_id, work_package_id, seat, session_id, harness, model,
+                        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+                        context_peak_tokens, turns_count, source, updated_at
+                   FROM token_usage_ledger;
+                 DROP TABLE token_usage_ledger;
+                 ALTER TABLE token_usage_ledger_v6 RENAME TO token_usage_ledger;"
+            ))?;
+            conn.execute_batch(MIGRATION_6_LEDGER_INDEXES)?;
+        }
+    }
+    Ok(())
+}
+
+fn table_exists(conn: &Connection, table: &str) -> Result<bool, HubError> {
+    let exists: i64 = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        rusqlite::params![table],
+        |row| row.get(0),
+    )?;
+    Ok(exists != 0)
+}
+
+/// `Some(true)` when the column exists and is declared NOT NULL, `Some(false)`
+/// when it exists and is nullable, `None` when the table or column is absent.
+fn column_not_null(conn: &Connection, table: &str, column: &str) -> Result<Option<bool>, HubError> {
+    let mut statement = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            let not_null: i64 = row.get(3)?;
+            return Ok(Some(not_null != 0));
+        }
+    }
+    Ok(None)
 }
 
 fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool, HubError> {

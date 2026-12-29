@@ -1,7 +1,7 @@
 use rusqlite::{TransactionBehavior, params};
 use serde_json::json;
 
-use super::decisions::open_decision_tx;
+use super::decisions::{open_decision_tx, routed_meta};
 use super::wbs::unlock_eligible_dependents;
 use super::{
     Hub, active_session_id, count_delivery_slots, ensure_initiative_active, load_initiative,
@@ -34,6 +34,19 @@ impl Hub {
     /// Delivery-seat claim. The package must be READY_FOR_DEV, the initiative
     /// ACTIVE, and the initiative must have a free delivery slot.
     pub fn claim_work_package(&mut self, work_package_id: i64) -> Result<WorkPackage, HubError> {
+        self.claim_work_package_with_harness(work_package_id, None)
+    }
+
+    /// Delivery-seat claim with an optional claiming harness attribution
+    /// (`dsh_desktop`, `pi_agent`, ...). The attribution is written together
+    /// with the IN_DEV transition in the same transaction; a blank value is
+    /// treated as no attribution so `claimed_harness` stays NULL.
+    pub fn claim_work_package_with_harness(
+        &mut self,
+        work_package_id: i64,
+        harness: Option<&str>,
+    ) -> Result<WorkPackage, HubError> {
+        let claimed_harness = harness.map(str::trim).filter(|value| !value.is_empty());
         let mut events = Vec::new();
         let tx = self
             .conn
@@ -57,9 +70,14 @@ impl Hub {
         let now = now_millis();
         tx.execute(
             "UPDATE work_packages
-             SET status = ?1, last_heartbeat_at = ?2, updated_at = ?2
-             WHERE id = ?3",
-            params![WorkPackageStatus::InDev.as_str(), now, work_package_id],
+             SET status = ?1, claimed_harness = ?2, last_heartbeat_at = ?3, updated_at = ?3
+             WHERE id = ?4",
+            params![
+                WorkPackageStatus::InDev.as_str(),
+                claimed_harness,
+                now,
+                work_package_id
+            ],
         )?;
         let session_id = active_session_id(&tx, work_package_id, Seat::Lead)?;
         events.push(record_event(
@@ -74,6 +92,7 @@ impl Hub {
                 "to": WorkPackageStatus::InDev.as_str(),
                 "active_slots": occupied + 1,
                 "max_concurrency": initiative.max_concurrency,
+                "harness": claimed_harness,
             }),
         )?);
         let updated = load_work_package(&tx, work_package_id)?;
@@ -209,6 +228,12 @@ impl Hub {
                 rework_advice(),
                 Some(ResolutionActionKind::ResetRetriesAndContinue),
                 Actor::System,
+                routed_meta(
+                    DecisionTriggerSource::GateFailure,
+                    package.architect_interventions,
+                    self.config.max_architect_interventions,
+                ),
+                Some(evidence.to_owned()),
                 &mut events,
             )?;
         } else {
@@ -378,6 +403,12 @@ impl Hub {
                 rework_advice(),
                 Some(ResolutionActionKind::ResetRetriesAndContinue),
                 Actor::System,
+                routed_meta(
+                    DecisionTriggerSource::ReviewRejection,
+                    package.architect_interventions,
+                    self.config.max_architect_interventions,
+                ),
+                Some(evidence.to_owned()),
                 &mut events,
             )?;
         } else {
@@ -482,6 +513,12 @@ impl Hub {
                     .to_owned(),
                 None,
                 Actor::Architect,
+                routed_meta(
+                    DecisionTriggerSource::HighRisk,
+                    package.architect_interventions,
+                    self.config.max_architect_interventions,
+                ),
+                Some(comment.to_owned()).filter(|text| !text.trim().is_empty()),
                 &mut events,
             )?;
         } else {
@@ -628,6 +665,12 @@ impl Hub {
                     .to_owned(),
                 Some(ResolutionActionKind::ResetRetriesAndContinue),
                 Actor::System,
+                routed_meta(
+                    DecisionTriggerSource::MergeConflict,
+                    package.architect_interventions,
+                    self.config.max_architect_interventions,
+                ),
+                Some(evidence.to_owned()),
                 &mut events,
             )?;
         } else {

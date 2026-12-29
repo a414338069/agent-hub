@@ -18,12 +18,17 @@ const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(250);
 struct WaitTarget {
     states: HashSet<String>,
     events: HashSet<String>,
+    /// Virtual target: match a work package that currently has an OPEN
+    /// ARCHITECT-tier decision. There is no dedicated work package status for
+    /// this (non-goal), so snapshots consult `/api/decisions`.
+    architect_blocked: bool,
 }
 
 impl WaitTarget {
     fn parse(raw: &[String]) -> Result<Self, String> {
         let mut states = HashSet::new();
         let mut events = HashSet::new();
+        let mut architect_blocked = false;
         for entry in raw {
             for token in entry.split(',') {
                 let token = token.trim();
@@ -31,6 +36,10 @@ impl WaitTarget {
                     return Err("--until contains an empty target".into());
                 }
                 let upper = token.to_ascii_uppercase();
+                if upper == "BLOCKED_ON_ARCHITECT" {
+                    architect_blocked = true;
+                    continue;
+                }
                 if WorkPackageStatus::parse(&upper).is_ok()
                     || InitiativeStatus::parse(&upper).is_ok()
                 {
@@ -46,10 +55,14 @@ impl WaitTarget {
                 events.insert(event_type.as_str().to_owned());
             }
         }
-        if states.is_empty() && events.is_empty() {
+        if states.is_empty() && events.is_empty() && !architect_blocked {
             return Err("--until must contain at least one target".into());
         }
-        Ok(Self { states, events })
+        Ok(Self {
+            states,
+            events,
+            architect_blocked,
+        })
     }
 
     fn matches_event(&self, event: &Value) -> bool {
@@ -58,6 +71,15 @@ impl WaitTarget {
             .and_then(Value::as_str)
             .unwrap_or("");
         if self.events.contains(event_type) {
+            return true;
+        }
+        if self.architect_blocked
+            && event_type == "decision_created"
+            && event
+                .pointer("/payload/owner_tier")
+                .and_then(Value::as_str)
+                == Some("ARCHITECT")
+        {
             return true;
         }
         event
@@ -97,12 +119,25 @@ impl SnapshotHit {
     }
 }
 
-fn maybe_package_hit(package: &Value, target: &WaitTarget) -> Option<SnapshotHit> {
-    package
+fn maybe_package_hit(
+    package: &Value,
+    target: &WaitTarget,
+    architect_blocked_ids: &HashSet<i64>,
+) -> Option<SnapshotHit> {
+    let status_hit = package
         .get("status")
         .and_then(Value::as_str)
-        .filter(|status| target.states.contains(*status))?;
-    Some(SnapshotHit::WorkPackage(package.clone()))
+        .is_some_and(|status| target.states.contains(status));
+    let architect_hit = target.architect_blocked
+        && package
+            .get("id")
+            .and_then(Value::as_i64)
+            .is_some_and(|id| architect_blocked_ids.contains(&id));
+    if status_hit || architect_hit {
+        Some(SnapshotHit::WorkPackage(package.clone()))
+    } else {
+        None
+    }
 }
 
 fn maybe_initiative_hit(initiative: &Value, target: &WaitTarget) -> Option<SnapshotHit> {
@@ -118,8 +153,22 @@ async fn find_snapshot_hit(
     args: &WaitArgs,
     target: &WaitTarget,
 ) -> Result<Option<SnapshotHit>, ClientError> {
-    if target.states.is_empty() {
+    if target.states.is_empty() && !target.architect_blocked {
         return Ok(None);
+    }
+    let mut architect_blocked_ids: HashSet<i64> = HashSet::new();
+    if target.architect_blocked {
+        let decisions = client
+            .get("/api/decisions?status=OPEN&owner_tier=ARCHITECT")
+            .await?;
+        if let Some(items) = decisions.as_array() {
+            for decision in items {
+                if let Some(work_package_id) = decision.get("work_package_id").and_then(Value::as_i64)
+                {
+                    architect_blocked_ids.insert(work_package_id);
+                }
+            }
+        }
     }
     if let Some(work_package_id) = args.work_package {
         let package = client
@@ -130,7 +179,7 @@ async fn find_snapshot_hit(
         }) {
             return Ok(None);
         }
-        if let Some(hit) = maybe_package_hit(&package, target) {
+        if let Some(hit) = maybe_package_hit(&package, target, &architect_blocked_ids) {
             return Ok(Some(hit));
         }
         if let Some(initiative_id) = package.get("initiative_id").and_then(Value::as_i64) {
@@ -155,7 +204,7 @@ async fn find_snapshot_hit(
             .await?;
         if let Some(items) = packages.as_array() {
             for package in items {
-                if let Some(hit) = maybe_package_hit(package, target) {
+                if let Some(hit) = maybe_package_hit(package, target, &architect_blocked_ids) {
                     return Ok(Some(hit));
                 }
             }
@@ -165,7 +214,7 @@ async fn find_snapshot_hit(
     let packages = client.get("/api/work-packages").await?;
     if let Some(items) = packages.as_array() {
         for package in items {
-            if let Some(hit) = maybe_package_hit(package, target) {
+            if let Some(hit) = maybe_package_hit(package, target, &architect_blocked_ids) {
                 return Ok(Some(hit));
             }
         }
@@ -333,6 +382,70 @@ mod tests {
         assert!(path.starts_with("/api/events?after_id=42"), "{path}");
         assert!(path.contains("initiative=7"), "{path}");
         assert!(path.contains("work_package=9"), "{path}");
+    }
+
+    #[test]
+    fn wait_accepts_virtual_blocked_on_architect_target() {
+        let cli = Cli::try_parse_from([
+            "agent-hub",
+            "wait",
+            "--until",
+            "BLOCKED_ON_ARCHITECT",
+        ])
+        .expect("parse virtual target");
+        let Command::Wait(args) = cli.command else {
+            panic!("wait command expected");
+        };
+        let target = super::WaitTarget::parse(&args.until).expect("parse wait target");
+        assert!(target.architect_blocked);
+        assert!(target.states.is_empty());
+
+        let created_architect = serde_json::json!({
+            "id": 1,
+            "event_type": "decision_created",
+            "work_package_id": 9,
+            "payload": {"decision_id": 3, "owner_tier": "ARCHITECT"}
+        });
+        assert!(target.matches_event(&created_architect));
+        let created_human = serde_json::json!({
+            "id": 2,
+            "event_type": "decision_created",
+            "work_package_id": 9,
+            "payload": {"decision_id": 4, "owner_tier": "HUMAN"}
+        });
+        assert!(!target.matches_event(&created_human));
+        let escalated = serde_json::json!({
+            "id": 3,
+            "event_type": "decision_escalated_to_human",
+            "work_package_id": 9,
+            "payload": {"decision_id": 3, "owner_tier": "HUMAN"}
+        });
+        assert!(!target.matches_event(&escalated));
+    }
+
+    #[test]
+    fn wait_keeps_blocked_on_human_and_combines_targets() {
+        let cli = Cli::try_parse_from([
+            "agent-hub",
+            "wait",
+            "--until",
+            "BLOCKED_ON_HUMAN,BLOCKED_ON_ARCHITECT",
+        ])
+        .expect("parse combined targets");
+        let Command::Wait(args) = cli.command else {
+            panic!("wait command expected");
+        };
+        let target = super::WaitTarget::parse(&args.until).expect("parse wait target");
+        assert!(target.states.contains("BLOCKED_ON_HUMAN"));
+        assert!(target.architect_blocked);
+        let state_event = serde_json::json!({
+            "event_type": "work_package_state_changed",
+            "payload": {"to": "BLOCKED_ON_HUMAN"}
+        });
+        assert!(target.matches_event(&state_event));
+        let empty = super::WaitTarget::parse(&["blocked_on_architect, ".to_owned()])
+            .expect_err("empty token must be rejected");
+        assert!(empty.contains("empty"), "{empty}");
     }
 }
 

@@ -3,7 +3,7 @@
 ; output directory. Manual ISCC runs still default to the packaged Program dir.
 
 #define MyAppName "Agent Hub"
-#define MyAppVersion "0.3.0"
+#define MyAppVersion "0.5.0"
 #define MyAppPublisher "Agent Hub"
 #define MyAppExeName "agent-hub-desktop.exe"
 #define MyAppIcon "..\assets\agent-hub.ico"

@@ -591,7 +591,7 @@ fn autostart_enabled() -> bool {
 fn icon_state_for(snapshot: RuntimeSnapshot) -> IconState {
     if snapshot.globally_paused {
         IconState::Paused
-    } else if snapshot.open_decisions > 0 {
+    } else if snapshot.open_human_decisions > 0 {
         IconState::Alert
     } else {
         IconState::Normal
@@ -601,8 +601,21 @@ fn icon_state_for(snapshot: RuntimeSnapshot) -> IconState {
 fn tooltip_for(snapshot: RuntimeSnapshot) -> String {
     if snapshot.globally_paused {
         "Agent Hub — 已全局急停".to_owned()
-    } else if snapshot.open_decisions > 0 {
-        format!("Agent Hub — {} 个待裁决单", snapshot.open_decisions)
+    } else if snapshot.open_human_decisions > 0 && snapshot.open_architect_decisions > 0 {
+        format!(
+            "Agent Hub — 待主人拍板 {} 个 · 审阅席处置中 {} 个",
+            snapshot.open_human_decisions, snapshot.open_architect_decisions
+        )
+    } else if snapshot.open_human_decisions > 0 {
+        format!(
+            "Agent Hub — {} 个待主人拍板",
+            snapshot.open_human_decisions
+        )
+    } else if snapshot.open_architect_decisions > 0 {
+        format!(
+            "Agent Hub — 运行中 · 审阅席处置中 {} 个",
+            snapshot.open_architect_decisions
+        )
     } else {
         "Agent Hub — 运行中".to_owned()
     }
@@ -611,7 +624,8 @@ fn tooltip_for(snapshot: RuntimeSnapshot) -> String {
 fn snapshot_json(snapshot: RuntimeSnapshot) -> Value {
     json!({
         "globally_paused": snapshot.globally_paused,
-        "open_decisions": snapshot.open_decisions,
+        "open_human_decisions": snapshot.open_human_decisions,
+        "open_architect_decisions": snapshot.open_architect_decisions,
     })
 }
 
@@ -628,10 +642,7 @@ impl DesktopApp {
             Event::NewEvents(StartCause::Init) => {
                 if self.tray.is_none() {
                     init_macos_app_menu();
-                    let snapshot = self.snapshot.unwrap_or(RuntimeSnapshot {
-                        globally_paused: false,
-                        open_decisions: 0,
-                    });
+                    let snapshot = self.snapshot.unwrap_or_default();
                     match create_tray(snapshot) {
                         Ok(tray) => {
                             logging::info(
@@ -1310,8 +1321,10 @@ fn show_error(title: &str, message: &str) {
 mod tests {
     use std::path::Path;
 
-    use super::should_prebuild_webviews;
+    use super::{icon_state_for, should_prebuild_webviews, tooltip_for};
     use crate::desktop::config::DesktopConfig;
+    use crate::desktop::icon::IconState;
+    use crate::desktop::runtime::RuntimeSnapshot;
 
     #[test]
     fn hidden_start_defers_webviews_except_for_smoke_checks() {
@@ -1325,5 +1338,50 @@ mod tests {
             "--smoke"
         ])));
         assert!(should_prebuild_webviews(&parse(&[])));
+    }
+
+    #[test]
+    fn tray_alert_only_tracks_owner_facing_decisions_and_tooltip_names_both_tiers() {
+        let architect_only = RuntimeSnapshot {
+            globally_paused: false,
+            open_human_decisions: 0,
+            open_architect_decisions: 3,
+        };
+        assert_eq!(icon_state_for(architect_only), IconState::Normal);
+        assert_eq!(
+            tooltip_for(architect_only),
+            "Agent Hub — 运行中 · 审阅席处置中 3 个"
+        );
+
+        let both = RuntimeSnapshot {
+            globally_paused: false,
+            open_human_decisions: 2,
+            open_architect_decisions: 3,
+        };
+        assert_eq!(icon_state_for(both), IconState::Alert);
+        assert_eq!(
+            tooltip_for(both),
+            "Agent Hub — 待主人拍板 2 个 · 审阅席处置中 3 个"
+        );
+
+        let human_only = RuntimeSnapshot {
+            globally_paused: false,
+            open_human_decisions: 1,
+            open_architect_decisions: 0,
+        };
+        assert_eq!(icon_state_for(human_only), IconState::Alert);
+        assert_eq!(tooltip_for(human_only), "Agent Hub — 1 个待主人拍板");
+
+        let paused = RuntimeSnapshot {
+            globally_paused: true,
+            open_human_decisions: 2,
+            open_architect_decisions: 3,
+        };
+        assert_eq!(icon_state_for(paused), IconState::Paused);
+        assert_eq!(tooltip_for(paused), "Agent Hub — 已全局急停");
+
+        let idle = RuntimeSnapshot::default();
+        assert_eq!(icon_state_for(idle), IconState::Normal);
+        assert_eq!(tooltip_for(idle), "Agent Hub — 运行中");
     }
 }

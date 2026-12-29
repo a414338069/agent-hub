@@ -32,6 +32,21 @@ function oneLine(value, max = 1600) {
   return text.length > max ? `${text.slice(0, max)}…[truncated]` : text
 }
 
+function latestDecisionDirective(events) {
+  if (!Array.isArray(events) || events.length === 0) return null
+  const latest = events.at(-1)
+  if (latest?.event_type !== 'decision_resolved') return null
+  const payload = latest.payload ?? {}
+  const comment = typeof payload.comment === 'string' ? payload.comment.trim() : ''
+  if (comment === '') return null
+  return {
+    comment,
+    code: typeof payload.code === 'string' ? payload.code.trim() : '',
+    action: typeof payload.action === 'string' ? payload.action.trim() : '',
+    status: typeof payload.status === 'string' ? payload.status.trim() : '',
+  }
+}
+
 export function formatFeedback(events) {
   const feedback = selectFeedback(events)
   if (feedback.length === 0) return ''
@@ -60,12 +75,30 @@ export function formatHandoff(handoff) {
 
 export function buildTaskText({ workPackage, initiative, handoff, events, mode = 'initial' }) {
   const feedback = formatFeedback(events)
-  const lines = [
+  const directive = latestDecisionDirective(events)
+  const lines = []
+  if (directive) {
+    // The latest ruling must stay at the very top of the prompt and must never
+    // be truncated inside the JSON feedback digest. Re-delivery is harmless;
+    // losing the human/architect directive entirely is a deadlock.
+    lines.push(
+      '【最新裁决指令（必须优先执行）】',
+      `裁决意见：${directive.comment}`,
+    )
+    const meta = [
+      directive.code ? `裁决单 ${directive.code}` : '',
+      directive.action ? `动作 ${directive.action}` : '',
+      directive.status ? `目标状态 ${directive.status}` : '',
+    ].filter(Boolean)
+    if (meta.length > 0) lines.push(`（${meta.join('；')}）`)
+    lines.push('')
+  }
+  lines.push(
     `你是 Agent Hub 的交付席（seat=lead），现在处理工作包 [${workPackage.code}] ${workPackage.title}。`,
     `当前状态：${workPackage.status}；工作包 id：${workPackage.id}；所属需求单 id：${workPackage.initiative_id}。`,
     `工作目录（独立 Git worktree）：${workPackage.worktree_path}`,
     `临时分支：${workPackage.branch_name}`,
-  ]
+  )
   if (workPackage.description) lines.push(`目标：${workPackage.description}`)
   if (workPackage.scope) lines.push(`改动边界：${workPackage.scope}`)
   if (workPackage.non_goals) lines.push(`禁止触碰：${workPackage.non_goals}`)

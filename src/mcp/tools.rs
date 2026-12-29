@@ -142,6 +142,27 @@ struct ListDecisionsArgs {
     status: Option<String>,
     #[serde(default, alias = "work_package")]
     work_package_id: Option<i64>,
+    #[serde(default)]
+    owner_tier: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HandleTechnicalDecisionArgs {
+    decision_id: i64,
+    action: String,
+    #[serde(default)]
+    comment: Option<String>,
+    #[serde(default)]
+    human_summary: Option<String>,
+    #[serde(default)]
+    impact: Option<String>,
+    #[serde(default)]
+    why_human: Option<String>,
+    #[serde(default)]
+    options: Option<Vec<String>>,
+    #[serde(default)]
+    architect_advice: Option<String>,
 }
 
 fn review_decision(args: &ReviewToolArgs) -> Result<&'static str, ToolError> {
@@ -321,6 +342,9 @@ pub async fn call_tool(
             if let Some(work_package_id) = args.work_package_id {
                 query.append_pair("work_package_id", &work_package_id.to_string());
             }
+            if let Some(owner_tier) = args.owner_tier {
+                query.append_pair("owner_tier", &owner_tier);
+            }
             let query = query.finish();
             let path = if query.is_empty() {
                 "/api/decisions".to_owned()
@@ -328,6 +352,51 @@ pub async fn call_tool(
                 format!("/api/decisions?{query}")
             };
             client.get(&path).await.map_err(backend)
+        }
+        "hub_handle_technical_decision" => {
+            let args: HandleTechnicalDecisionArgs = parse_args(arguments)?;
+            match normalize_token(&args.action).as_str() {
+                "retry_with_guidance" | "reset_retries_and_continue" => {
+                    let comment = args.comment.unwrap_or_default();
+                    if comment.trim().is_empty() {
+                        return Err(invalid(
+                            "comment is required for retry_with_guidance",
+                        ));
+                    }
+                    let body = json!({
+                        "action": "RESET_RETRIES_AND_CONTINUE",
+                        "comment": comment,
+                    });
+                    client
+                        .post(
+                            &format!("/api/decisions/{}/architect-resolve", args.decision_id),
+                            Some(&body),
+                        )
+                        .await
+                        .map_err(backend)
+                }
+                "escalate_to_human" | "escalate" => {
+                    let mut body = Map::new();
+                    insert_optional_string(&mut body, "comment", args.comment);
+                    insert_optional_string(&mut body, "human_summary", args.human_summary);
+                    insert_optional_string(&mut body, "impact", args.impact);
+                    insert_optional_string(&mut body, "why_human", args.why_human);
+                    if let Some(options) = args.options {
+                        body.insert("options".into(), json!(options));
+                    }
+                    insert_optional_string(&mut body, "architect_advice", args.architect_advice);
+                    client
+                        .post(
+                            &format!("/api/decisions/{}/escalate", args.decision_id),
+                            Some(&Value::Object(body)),
+                        )
+                        .await
+                        .map_err(backend)
+                }
+                other => Err(invalid(format!(
+                    "action must be retry_with_guidance or escalate_to_human, got {other:?}"
+                ))),
+            }
         }
         "hub_complete_initiative" => {
             let args: InitiativeIdArgs = parse_args(arguments)?;
@@ -449,11 +518,26 @@ pub fn definitions() -> Vec<Value> {
         }),
         json!({
             "name": "hub_list_decisions",
-            "description": "List decisions, optionally filtered by status or work package.",
+            "description": "List decisions, optionally filtered by status, work package or owner tier.",
             "inputSchema": schema_object(json!({
                 "status": { "type": "string", "enum": ["OPEN", "RESOLVED"] },
-                "work_package_id": { "type": "integer" }
+                "work_package_id": { "type": "integer" },
+                "owner_tier": { "type": "string", "enum": ["HUMAN", "ARCHITECT"] }
             }), &[])
+        }),
+        json!({
+            "name": "hub_handle_technical_decision",
+            "description": "Architect seat handling of an ARCHITECT-tier technical decision: retry the work package with guidance (RESET_RETRIES_AND_CONTINUE, requires comment) or escalate the decision to the owner with a human-friendly brief. Human-only triggers and decisions over the intervention limit are rejected with HTTP 403.",
+            "inputSchema": schema_object(json!({
+                "decision_id": { "type": "integer" },
+                "action": { "type": "string", "enum": ["retry_with_guidance", "escalate_to_human"] },
+                "comment": { "type": "string" },
+                "human_summary": { "type": "string" },
+                "impact": { "type": "string" },
+                "why_human": { "type": "string" },
+                "options": { "type": "array", "items": { "type": "string" } },
+                "architect_advice": { "type": "string" }
+            }), &["decision_id", "action"])
         }),
         json!({
             "name": "hub_complete_initiative",

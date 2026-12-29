@@ -19,6 +19,7 @@ mod initiatives;
 mod lifecycle;
 mod sessions;
 mod status;
+pub(crate) mod usage;
 mod wbs;
 mod worktrees;
 pub(crate) use sessions::TimelineEventJson;
@@ -43,11 +44,12 @@ impl Hub {
 
     pub fn open_with_notifier(
         path: impl AsRef<Path>,
-        config: HubConfig,
+        mut config: HubConfig,
         notifier: Arc<dyn Notifier>,
     ) -> Result<Self, HubError> {
         config.validate()?;
         let conn = db::open(path.as_ref())?;
+        apply_persisted_runtime_config(&conn, &mut config)?;
         Ok(Self {
             conn,
             config,
@@ -61,11 +63,12 @@ impl Hub {
     }
 
     pub fn in_memory_with_notifier(
-        config: HubConfig,
+        mut config: HubConfig,
         notifier: Arc<dyn Notifier>,
     ) -> Result<Self, HubError> {
         config.validate()?;
         let conn = db::open_in_memory()?;
+        apply_persisted_runtime_config(&conn, &mut config)?;
         Ok(Self {
             conn,
             config,
@@ -90,6 +93,37 @@ impl Hub {
 
     pub fn config(&self) -> &HubConfig {
         &self.config
+    }
+
+    /// Persist the runtime-editable handoff thresholds and update the
+    /// in-memory config so `should_rotate_session` sees the change
+    /// immediately. Returns the refreshed effective config.
+    pub fn apply_runtime_config(
+        &mut self,
+        patch: &crate::config::RuntimeConfigPatch,
+    ) -> Result<HubConfig, HubError> {
+        let next = patch.apply(&self.config)?;
+        let token = i64::try_from(next.handoff_token_threshold).map_err(|_| {
+            HubError::Validation("handoff_token_threshold exceeds SQLite INTEGER range".into())
+        })?;
+        let round = i64::from(next.handoff_round_threshold);
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE hub_control
+                SET handoff_token_threshold = ?1, handoff_round_threshold = ?2
+              WHERE id = 1",
+            params![token, round],
+        )?;
+        if changed != 1 {
+            return Err(HubError::CorruptData(
+                "hub_control singleton row is missing".into(),
+            ));
+        }
+        tx.commit()?;
+        self.config = next.clone();
+        Ok(next)
     }
 
     /// Inspect the active SQLite connection pragmas and migration version.
@@ -117,6 +151,53 @@ impl Hub {
             self.notifier.notify(event);
         }
     }
+}
+
+/// Apply thresholds previously persisted through `PATCH /api/config` on top
+/// of the startup-resolved config, so a restart keeps the DSH settings page
+/// and `should_rotate_session` on one source of truth.
+pub(crate) fn apply_persisted_runtime_config(
+    conn: &Connection,
+    config: &mut HubConfig,
+) -> Result<(), HubError> {
+    let row: Option<(Option<i64>, Option<i64>)> = conn
+        .query_row(
+            "SELECT handoff_token_threshold, handoff_round_threshold
+               FROM hub_control WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((token, round)) = row else {
+        return Ok(());
+    };
+    if let Some(token) = token {
+        let token = u64::try_from(token).map_err(|_| {
+            HubError::CorruptData(format!(
+                "persisted handoff_token_threshold is invalid: {token}"
+            ))
+        })?;
+        if token == 0 {
+            return Err(HubError::CorruptData(
+                "persisted handoff_token_threshold must be greater than zero".into(),
+            ));
+        }
+        config.handoff_token_threshold = token;
+    }
+    if let Some(round) = round {
+        let round = u32::try_from(round).map_err(|_| {
+            HubError::CorruptData(format!(
+                "persisted handoff_round_threshold is invalid: {round}"
+            ))
+        })?;
+        if round == 0 {
+            return Err(HubError::CorruptData(
+                "persisted handoff_round_threshold must be greater than zero".into(),
+            ));
+        }
+        config.handoff_round_threshold = round;
+    }
+    Ok(())
 }
 
 pub(crate) fn ensure_initiative_active(initiative: &Initiative) -> Result<(), HubError> {
@@ -227,7 +308,8 @@ pub(crate) fn load_initiative(
 
 const WORK_PACKAGE_COLUMNS: &str = "id, code, initiative_id, title, description, scope, non_goals, \
     verify_cmd, is_high_risk, high_risk_released, status, paused_from, blocked_from, review_round, \
-    gate_failures, conflict_retries, worktree_path, branch_name, last_heartbeat_at, created_at, updated_at";
+    gate_failures, conflict_retries, worktree_path, branch_name, last_heartbeat_at, created_at, updated_at, \
+    architect_interventions, claimed_harness";
 
 pub(crate) fn load_work_package(
     conn: &Connection,
@@ -272,6 +354,11 @@ fn map_work_package_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkPackage
         last_heartbeat_at: row.get(18)?,
         created_at: row.get(19)?,
         updated_at: row.get(20)?,
+        architect_interventions: {
+            let value: i64 = row.get(21)?;
+            value as u32
+        },
+        claimed_harness: row.get(22)?,
         depends_on: Vec::new(),
     })
 }
@@ -351,7 +438,7 @@ pub(crate) fn load_work_packages_for_initiative(
     // without spending a third statement. An existing-but-empty initiative
     // contributes one marker row to the same batch SELECT.
     let null_package_columns = "NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, \
-        NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL";
+        NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL";
     let sql = format!(
         "SELECT {WORK_PACKAGE_COLUMNS}, 0 AS existence_marker
            FROM work_packages WHERE initiative_id = ?1
@@ -366,7 +453,7 @@ pub(crate) fn load_work_packages_for_initiative(
     );
     let mut statement = conn.prepare_cached(&sql)?;
     let rows = statement.query_map(params![initiative_id], |row| {
-        let marker: i64 = row.get(21)?;
+        let marker: i64 = row.get(23)?;
         if marker == 1 {
             Ok(None)
         } else {
@@ -405,7 +492,8 @@ pub(crate) fn load_all_work_packages(conn: &Connection) -> Result<Vec<WorkPackag
 
 const DECISION_COLUMNS: &str = "id, code, work_package_id, kind, background, options, \
     architect_advice, status, resolution_action, resolution_comment, created_at, resolved_at, \
-    recommended_action";
+    recommended_action, owner_tier, trigger_source, resolved_by, escalated_from_tier, escalated_at, \
+    human_brief, raw_evidence";
 
 pub(crate) fn load_decision(conn: &Connection, decision_id: i64) -> Result<Decision, HubError> {
     let sql = format!("SELECT {DECISION_COLUMNS} FROM decisions WHERE id = ?1");
@@ -420,6 +508,11 @@ pub(crate) fn load_decision(conn: &Connection, decision_id: i64) -> Result<Decis
 
 pub(crate) fn map_decision_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Decision> {
     let options_raw: String = row.get(5)?;
+    let human_brief_raw: Option<String> = row.get(18)?;
+    let human_brief = match human_brief_raw {
+        Some(raw) => Some(parse_json_column(18, &raw)?),
+        None => None,
+    };
     Ok(Decision {
         id: row.get(0)?,
         code: row.get(1)?,
@@ -434,6 +527,13 @@ pub(crate) fn map_decision_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Deci
         created_at: row.get(10)?,
         resolved_at: row.get(11)?,
         recommended_action: row.get(12)?,
+        owner_tier: row.get(13)?,
+        trigger_source: row.get(14)?,
+        resolved_by: row.get(15)?,
+        escalated_from_tier: row.get(16)?,
+        escalated_at: row.get(17)?,
+        human_brief,
+        raw_evidence: row.get(19)?,
     })
 }
 

@@ -2,9 +2,10 @@ use axum::{
     Json,
     body::Bytes,
     extract::{Path, RawQuery, State},
+    http::HeaderMap,
 };
 use rusqlite::params;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use url::form_urlencoded;
 
 use crate::hub::TimelineEventJson;
@@ -14,16 +15,19 @@ use super::{
     input::{
         CreateInitiativeRequest, EscalateRequest, Escalation, HandoffRequest,
         ResolveDecisionRequest, ReviewRequest, SessionOperation, SessionRequest, SubmitRequest,
-        UpdateBlueprintRequest, parse_id, parse_seat, parse_work_packages,
+        UpdateBlueprintRequest, parse_body, parse_id, parse_seat, parse_work_packages,
     },
     operations,
     state::SseSubscribersByClient,
 };
 use crate::{
-    CleanupReport, Decision, DecisionStatus, GateEvidence, GateOutcome, Handoff, Hub, HubError,
-    Initiative, MergeCompletion, NewWorkPackage, Seat, SessionRecord, SessionStatus, StatusSummary,
-    WorkPackage, WorkPackageStatus,
+    CLIENT_KIND_HEADER, CleanupReport, Decision, DecisionStatus, GateEvidence, GateOutcome, Handoff,
+    Hub, HubConfig, HubError, HumanEscalationInput, Initiative, InitiativeUsage, MCP_ARCHITECT_CLIENT,
+    MergeCompletion, NewWorkPackage, OwnerTier, Seat, SessionRecord, SessionStatus, StatusSummary,
+    SyncArchitectRequest, SyncArchitectResult, UsageLedgerEntry, UsageReport, WorkPackage,
+    WorkPackageStatus,
 };
+use crate::config::RuntimeConfigPatch;
 
 #[derive(Debug, Serialize)]
 pub(crate) struct HealthResponse {
@@ -247,12 +251,34 @@ pub(crate) async fn get_work_package(
     Ok(Json(package))
 }
 
+/// Optional claim body. An empty body, `{}` or a missing/null `harness` field
+/// all keep the legacy behaviour (`claimed_harness = NULL`).
+#[derive(Debug, Default, Deserialize)]
+struct ClaimRequest {
+    #[serde(default)]
+    harness: Option<String>,
+}
+
+impl ClaimRequest {
+    fn parse(body: &Bytes) -> Result<Self, ApiError> {
+        let request: Self = parse_body(body)?;
+        Ok(Self {
+            harness: request
+                .harness
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty()),
+        })
+    }
+}
+
 pub(crate) async fn claim_work_package(
     State(state): State<AppState>,
     Path(raw_id): Path<String>,
+    body: Bytes,
 ) -> Result<Json<WorkPackage>, ApiError> {
     let id = parse_id(&raw_id)?;
-    let claimed = operations::claim(&state, id).await?;
+    let request = ClaimRequest::parse(&body)?;
+    let claimed = operations::claim(&state, id, request.harness.as_deref()).await?;
     Ok(Json(claimed))
 }
 
@@ -631,6 +657,7 @@ pub(crate) async fn list_decisions(
 ) -> Result<Json<Vec<Decision>>, ApiError> {
     let mut work_package_id = None;
     let mut status = None;
+    let mut owner_tier = None;
     for (key, value) in form_urlencoded::parse(raw_query.as_deref().unwrap_or("").as_bytes()) {
         match key.as_ref() {
             "work_package" | "work_package_id" => work_package_id = Some(parse_id(&value)?),
@@ -640,16 +667,52 @@ pub(crate) async fn list_decisions(
                     ApiError::bad_request(format!("status must be OPEN or RESOLVED, got {value:?}"))
                 })?);
             }
+            "owner_tier" => {
+                let token = value.trim().to_ascii_uppercase();
+                owner_tier = Some(OwnerTier::parse(&token).map_err(|_| {
+                    ApiError::bad_request(format!(
+                        "owner_tier must be HUMAN or ARCHITECT, got {value:?}"
+                    ))
+                })?);
+            }
             _ => {}
         }
     }
     let decisions = state
-        .with_read(move |hub| hub.list_decisions(work_package_id, status))
+        .with_read(move |hub| hub.list_decisions_filtered(work_package_id, status, owner_tier))
         .await?;
     Ok(Json(decisions))
 }
 
+fn is_mcp_architect_client(headers: &HeaderMap) -> bool {
+    headers
+        .get(CLIENT_KIND_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case(MCP_ARCHITECT_CLIENT))
+}
+
 pub(crate) async fn resolve_decision(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Decision>, ApiError> {
+    if is_mcp_architect_client(&headers) {
+        return Err(ApiError::forbidden(
+            "the mcp-architect client may not use the owner decision route; use /api/decisions/{id}/architect-resolve or /api/decisions/{id}/escalate",
+        ));
+    }
+    let id = parse_id(&raw_id)?;
+    let request = ResolveDecisionRequest::parse(&body)?;
+    let action = request.resolution_action()?;
+    let comment = request.comment;
+    let decision = state
+        .with_hub(move |hub| hub.resolve_decision(id, action, comment.as_deref()))
+        .await?;
+    Ok(Json(decision))
+}
+
+pub(crate) async fn architect_resolve_decision(
     State(state): State<AppState>,
     Path(raw_id): Path<String>,
     body: Bytes,
@@ -659,9 +722,121 @@ pub(crate) async fn resolve_decision(
     let action = request.resolution_action()?;
     let comment = request.comment;
     let decision = state
-        .with_hub(move |hub| hub.resolve_decision(id, action, comment.as_deref()))
+        .with_hub(move |hub| hub.architect_resolve_decision(id, action, comment.as_deref()))
         .await?;
     Ok(Json(decision))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct HumanBriefPayload {
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    impact: Option<String>,
+    #[serde(default)]
+    why_human: Option<String>,
+    #[serde(default)]
+    option_effects: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct DecisionEscalateRequest {
+    #[serde(default)]
+    human_brief: Option<HumanBriefPayload>,
+    #[serde(default, alias = "summary")]
+    human_summary: Option<String>,
+    #[serde(default)]
+    impact: Option<String>,
+    #[serde(default)]
+    why_human: Option<String>,
+    #[serde(default)]
+    option_effects: Option<serde_json::Value>,
+    #[serde(default)]
+    options: Option<Vec<String>>,
+    #[serde(default)]
+    architect_advice: Option<String>,
+    #[serde(default)]
+    comment: Option<String>,
+}
+
+impl DecisionEscalateRequest {
+    fn into_input(self) -> HumanEscalationInput {
+        let nested = self.human_brief.unwrap_or_default();
+        HumanEscalationInput {
+            summary: self.human_summary.or(nested.summary),
+            impact: self.impact.or(nested.impact),
+            why_human: self.why_human.or(nested.why_human),
+            option_effects: self.option_effects.or(nested.option_effects),
+            options: self.options,
+            architect_advice: self.architect_advice,
+            comment: self.comment,
+        }
+    }
+}
+
+pub(crate) async fn escalate_decision(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+    body: Bytes,
+) -> Result<Json<Decision>, ApiError> {
+    let id = parse_id(&raw_id)?;
+    let request = parse_body::<DecisionEscalateRequest>(&body)?;
+    let input = request.into_input();
+    let decision = state
+        .with_hub(move |hub| hub.escalate_decision_to_human(id, input))
+        .await?;
+    Ok(Json(decision))
+}
+
+pub(crate) async fn get_config(
+    State(state): State<AppState>,
+) -> Result<Json<HubConfig>, ApiError> {
+    let config = state.with_read(|hub| Ok(hub.config().clone())).await?;
+    Ok(Json(config))
+}
+
+pub(crate) async fn patch_config(
+    State(state): State<AppState>,
+    body: Bytes,
+) -> Result<Json<HubConfig>, ApiError> {
+    let patch = parse_body::<RuntimeConfigPatch>(&body)?;
+    let config = state.update_runtime_config(patch).await?;
+    Ok(Json(config))
+}
+
+pub(crate) async fn report_usage(
+    State(state): State<AppState>,
+    body: Bytes,
+) -> Result<Json<UsageLedgerEntry>, ApiError> {
+    let report = parse_body::<UsageReport>(&body)?;
+    let entry = state
+        .with_hub(move |hub| hub.report_usage(report))
+        .await?;
+    Ok(Json(entry))
+}
+
+pub(crate) async fn initiative_usage(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+) -> Result<Json<InitiativeUsage>, ApiError> {
+    let id = parse_id(&raw_id)?;
+    let usage = state
+        .with_read(move |hub| hub.initiative_usage(id))
+        .await?;
+    Ok(Json(usage))
+}
+
+pub(crate) async fn sync_architect_usage(
+    State(state): State<AppState>,
+    body: Bytes,
+) -> Result<Json<SyncArchitectResult>, ApiError> {
+    let request = parse_body::<SyncArchitectRequest>(&body)?;
+    let result = state
+        .with_hub(move |hub| {
+            hub.sync_architect_usage(request.initiative_id, request.conversation_id.as_deref())
+        })
+        .await?;
+    Ok(Json(result))
 }
 
 #[derive(Debug, Serialize)]

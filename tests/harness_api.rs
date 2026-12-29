@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_hub::LocalGitEngine;
-use agent_hub::harness::HarnessId::{ClaudeCode, CodexCli, DshDesktop};
+use agent_hub::harness::assets::BRIDGE_RUNTIME_FILE_COUNT;
+use agent_hub::harness::HarnessId::{ClaudeCode, CodexCli, DshDesktop, PiAgent};
 use agent_hub::harness::{HarnessEnv, HarnessId, SeatRole};
 use agent_hub::server::{self, ServerOptions, SharedGitEngine};
 use reqwest::{Method, StatusCode};
@@ -228,6 +229,11 @@ fn assert_harness_unconfigured(item: &Value) {
         assert!(bridge["plugin_spec"].is_null(), "{item}");
         assert_eq!(bridge["is_dev_link"], json!(false), "{item}");
     }
+    if let Some(extension) = item.get("extension").filter(|value| !value.is_null()) {
+        assert_eq!(extension["installed"], json!(false), "{item}");
+        assert_eq!(extension["files"], json!(0), "{item}");
+        assert_eq!(extension["released"], json!(false), "{item}");
+    }
 }
 
 fn assert_entry_has_hub_url(entry: &Value, hub_url: &str) {
@@ -379,6 +385,16 @@ async fn harness_full_flow_probe_preview_apply_and_uninstall() {
     assert_eq!(initial["sse_subscribers"], json!(0));
     assert_eq!(initial["seats"]["architect"], json!("antigravity"));
     assert_eq!(initial["seats"]["tech_lead"], json!("dsh_desktop"));
+    assert_eq!(initial["seats"]["tech_leads"], json!(["dsh_desktop"]));
+    assert_eq!(
+        initial["seats"]["pi_agent_dir"],
+        json!(root
+            .join("home")
+            .join(".pi")
+            .join("agent")
+            .to_string_lossy()
+            .into_owned())
+    );
     assert_eq!(
         initial["seats"]["dsh_home"],
         json!(dsh_home.to_string_lossy().into_owned())
@@ -390,7 +406,13 @@ async fn harness_full_flow_probe_preview_apply_and_uninstall() {
         .collect();
     assert_eq!(
         order,
-        vec!["antigravity", "dsh_desktop", "claude_code", "codex_cli"]
+        vec![
+            "antigravity",
+            "dsh_desktop",
+            "claude_code",
+            "codex_cli",
+            "pi_agent"
+        ]
     );
     for item in harnesses {
         assert_harness_unconfigured(item);
@@ -476,7 +498,7 @@ async fn harness_full_flow_probe_preview_apply_and_uninstall() {
         let manual_steps = applied["manual_steps"]
             .as_array()
             .expect("manual_steps array");
-        if id == DshDesktop {
+        if id == DshDesktop || id == PiAgent {
             assert!(!manual_steps.is_empty(), "{id:?}: {applied}");
         } else {
             assert!(manual_steps.is_empty(), "{id:?}: {applied}");
@@ -503,7 +525,7 @@ async fn harness_full_flow_probe_preview_apply_and_uninstall() {
                 .as_array()
                 .expect("status harnesses")
                 .len(),
-            4
+            5
         );
     }
 
@@ -549,7 +571,11 @@ async fn harness_full_flow_probe_preview_apply_and_uninstall() {
 
     let bridge_dir = root.join("local").join("agent-hub").join("dsh-hub-bridge");
     let bridge_files: Vec<String> = directory_snapshot(&bridge_dir).into_keys().collect();
-    assert_eq!(bridge_files.len(), 16, "{bridge_files:?}");
+    assert_eq!(bridge_files.len(), 17, "{bridge_files:?}");
+    assert!(
+        bridge_files.iter().any(|path| path == "lib/usage.js"),
+        "expected lib/usage.js in released runtime files: {bridge_files:?}"
+    );
     for relative in &bridge_files {
         assert!(
             !relative
@@ -576,6 +602,12 @@ async fn harness_full_flow_probe_preview_apply_and_uninstall() {
         if id == DshDesktop {
             assert!(item["mcp"].is_null(), "{item}");
             assert_eq!(item["bridge"]["released"], json!(true), "{item}");
+        } else if id == PiAgent {
+            assert!(item["mcp"].is_null(), "{item}");
+            assert!(item["bridge"].is_null(), "{item}");
+            assert_eq!(item["extension"]["installed"], json!(true), "{item}");
+            assert_eq!(item["extension"]["files"], json!(10), "{item}");
+            assert_eq!(item["extension"]["released"], json!(true), "{item}");
         } else {
             let mcp = &item["mcp"];
             assert_eq!(mcp["configured"], json!(true), "{id:?}: {item}");
@@ -613,7 +645,7 @@ async fn harness_full_flow_probe_preview_apply_and_uninstall() {
                 .as_array()
                 .expect("status harnesses")
                 .len(),
-            4
+            5
         );
     }
 
@@ -663,6 +695,11 @@ async fn harness_full_flow_probe_preview_apply_and_uninstall() {
             .join("skills")
             .join("hub-tech-lead"),
         dsh_home.join("skills").join("hub-tech-lead"),
+        root.join("home")
+            .join(".pi")
+            .join("agent")
+            .join("skills")
+            .join("hub-tech-lead"),
     ] {
         assert!(
             !skill_dir.exists(),
@@ -686,7 +723,10 @@ async fn harness_full_flow_probe_preview_apply_and_uninstall() {
                 .all(|skill| skill["installed"] == json!(false)),
             "{id:?}: {item}"
         );
-        if id != DshDesktop {
+        if id == PiAgent {
+            assert!(item["mcp"].is_null(), "{id:?}: {item}");
+            assert_eq!(item["extension"]["installed"], json!(false), "{item}");
+        } else if id != DshDesktop {
             assert_eq!(item["mcp"]["configured"], json!(false), "{id:?}: {item}");
         }
     }
@@ -697,6 +737,7 @@ async fn harness_status_reports_sse_subscribers_by_client() {
     let server = Fixture::start(None).await;
     let kinds = [
         "dsh_bridge",
+        "pi_bridge",
         "dashboard",
         "panel",
         "wait",
@@ -710,7 +751,7 @@ async fn harness_status_reports_sse_subscribers_by_client() {
     let counts = initial["sse_subscribers_by_client"]
         .as_object()
         .expect("harness status by-client object");
-    assert_eq!(counts.len(), 6);
+    assert_eq!(counts.len(), 7);
     for kind in kinds {
         assert_eq!(counts.get(kind), Some(&json!(0)), "{kind} must start at 0");
     }
@@ -765,7 +806,9 @@ async fn seats_are_persisted_and_status_reflects_them() {
     assert_eq!(status_code, StatusCode::OK, "{saved}");
     assert_eq!(saved["seats"]["architect"], json!("codex_cli"));
     assert_eq!(saved["seats"]["tech_lead"], json!("claude_code"));
+    assert_eq!(saved["seats"]["tech_leads"], json!(["claude_code"]));
     assert_eq!(saved["seats"]["dsh_home"], json!(dsh_text));
+    assert!(saved["seats"]["pi_agent_dir"].is_null());
     assert_eq!(
         saved["prefs_path"],
         json!(server.harness_env.prefs_path.to_string_lossy().into_owned())
@@ -775,13 +818,27 @@ async fn seats_are_persisted_and_status_reflects_them() {
     let prefs_on_disk = read_json(&prefs_path);
     assert_eq!(prefs_on_disk["architect"], json!("codex_cli"));
     assert_eq!(prefs_on_disk["tech_lead"], json!("claude_code"));
+    assert_eq!(prefs_on_disk["tech_leads"], json!(["claude_code"]));
     assert_eq!(prefs_on_disk["dsh_home"], json!(dsh_text));
+    assert!(prefs_on_disk.get("pi_agent_dir").is_none());
 
     let (status_code, status) = server.get("/api/harness/status").await;
     assert_eq!(status_code, StatusCode::OK, "{status}");
     assert_eq!(status["seats"]["architect"], json!("codex_cli"));
     assert_eq!(status["seats"]["tech_lead"], json!("claude_code"));
+    assert_eq!(status["seats"]["tech_leads"], json!(["claude_code"]));
     assert_eq!(status["seats"]["dsh_home"], json!(dsh_text));
+    assert_eq!(
+        status["seats"]["pi_agent_dir"],
+        json!(server
+            .root()
+            .join("home")
+            .join(".pi")
+            .join("agent")
+            .to_string_lossy()
+            .into_owned()),
+        "without a preference the effective PI_CODING_AGENT_DIR fallback is shown"
+    );
 
     let invalid = json!({
         "architect": "antigravity",
@@ -796,6 +853,152 @@ async fn seats_are_persisted_and_status_reflects_them() {
     let unchanged = read_json(&prefs_path);
     assert_eq!(unchanged["architect"], json!("codex_cli"));
     assert_eq!(unchanged["tech_lead"], json!("claude_code"));
+}
+
+#[tokio::test]
+async fn seats_accept_tech_leads_pool_and_pi_agent_dir_with_validation() {
+    let server = Fixture::start(Some(TOKEN)).await;
+    let pi_dir = server.root().join("custom-pi-agent");
+    let pi_text = pi_dir.to_string_lossy().into_owned();
+    let body = json!({
+        "architect": "antigravity",
+        "tech_leads": ["dsh_desktop", "pi_agent", "dsh_desktop"],
+        "pi_agent_dir": pi_text,
+    });
+    let (status_code, saved) = server.write(Method::PUT, "/api/harness/seats", body).await;
+    assert_eq!(status_code, StatusCode::OK, "{saved}");
+    assert_eq!(saved["seats"]["architect"], json!("antigravity"));
+    assert_eq!(
+        saved["seats"]["tech_leads"],
+        json!(["dsh_desktop", "pi_agent"]),
+        "duplicates are removed preserving order"
+    );
+    assert_eq!(
+        saved["seats"]["tech_lead"],
+        json!("dsh_desktop"),
+        "tech_lead mirrors tech_leads[0]"
+    );
+    assert_eq!(saved["seats"]["pi_agent_dir"], json!(pi_text));
+
+    let prefs_on_disk = read_json(&server.harness_env.prefs_path);
+    assert_eq!(
+        prefs_on_disk["tech_leads"],
+        json!(["dsh_desktop", "pi_agent"])
+    );
+    assert_eq!(prefs_on_disk["tech_lead"], json!("dsh_desktop"));
+    assert_eq!(prefs_on_disk["pi_agent_dir"], json!(pi_text));
+
+    let (status_code, status) = server.get("/api/harness/status").await;
+    assert_eq!(status_code, StatusCode::OK, "{status}");
+    assert_eq!(
+        status["seats"]["tech_leads"],
+        json!(["dsh_desktop", "pi_agent"])
+    );
+    assert_eq!(status["seats"]["tech_lead"], json!("dsh_desktop"));
+    assert_eq!(status["seats"]["pi_agent_dir"], json!(pi_text));
+    let pi_agent = find_harness(&status, "pi_agent");
+    assert_eq!(
+        pi_agent["extension"]["dir"],
+        json!(pi_dir
+            .join("extensions")
+            .join("pi-hub-bridge")
+            .to_string_lossy()
+            .into_owned()),
+        "status probes the configured pi_agent_dir preference"
+    );
+    assert_eq!(pi_agent["extension"]["installed"], json!(false));
+
+    // Previewing/apply for Pi Agent uses the persisted pi_agent_dir too.
+    let (status_code, preview) = server
+        .request(
+            Method::POST,
+            "/api/harness/preview",
+            Some(json!({"harness": "pi_agent", "seat": "tech_lead", "dsh_home": null})),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status_code, StatusCode::OK, "{preview}");
+    assert_eq!(
+        preview["changes"][0]["path"],
+        json!(pi_dir
+            .join("skills")
+            .join("hub-tech-lead")
+            .join("SKILL.md")
+            .to_string_lossy()
+            .into_owned())
+    );
+    assert!(
+        manual_steps_text(&preview).contains("hub-tech-lead"),
+        "{preview}"
+    );
+    assert!(!pi_dir.exists(), "preview must not write to the Pi Agent dir");
+
+    // Legacy body (only `tech_lead`) keeps working and clears the pool down to
+    // the single legacy seat while preserving the saved pi_agent_dir.
+    let (status_code, legacy) = server
+        .write(
+            Method::PUT,
+            "/api/harness/seats",
+            json!({
+                "architect": "antigravity",
+                "tech_lead": "pi_agent",
+                "pi_agent_dir": pi_text,
+            }),
+        )
+        .await;
+    assert_eq!(status_code, StatusCode::OK, "{legacy}");
+    assert_eq!(legacy["seats"]["tech_leads"], json!(["pi_agent"]));
+    assert_eq!(legacy["seats"]["tech_lead"], json!("pi_agent"));
+
+    // An empty pool is rejected; the stored prefs stay unchanged.
+    let (status_code, error) = server
+        .write(
+            Method::PUT,
+            "/api/harness/seats",
+            json!({
+                "architect": "antigravity",
+                "tech_leads": [],
+                "pi_agent_dir": pi_text,
+            }),
+        )
+        .await;
+    assert_eq!(status_code, StatusCode::BAD_REQUEST, "{error}");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("tech_leads")),
+        "{error}"
+    );
+
+    // Missing both tech_leads and legacy tech_lead is rejected.
+    let (status_code, error) = server
+        .write(
+            Method::PUT,
+            "/api/harness/seats",
+            json!({"architect": "antigravity"}),
+        )
+        .await;
+    assert_eq!(status_code, StatusCode::BAD_REQUEST, "{error}");
+
+    // Relative pi_agent_dir is rejected; stored prefs stay unchanged.
+    let (status_code, error) = server
+        .write(
+            Method::PUT,
+            "/api/harness/seats",
+            json!({
+                "architect": "antigravity",
+                "tech_leads": ["pi_agent"],
+                "pi_agent_dir": "relative/pi",
+            }),
+        )
+        .await;
+    assert_eq!(status_code, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(error["error"]["code"], json!("validation_error"), "{error}");
+    let unchanged = read_json(&server.harness_env.prefs_path);
+    assert_eq!(unchanged["tech_leads"], json!(["pi_agent"]));
+    assert_eq!(unchanged["tech_lead"], json!("pi_agent"));
+    assert_eq!(unchanged["pi_agent_dir"], json!(pi_text));
 }
 
 #[tokio::test]
@@ -867,14 +1070,20 @@ async fn harness_status_isolates_unreadable_endpoint_errors() {
     let (status_code, body) = server.get("/api/harness/status").await;
     assert_eq!(status_code, StatusCode::OK, "{body}");
     let harnesses = body["harnesses"].as_array().expect("harnesses array");
-    assert_eq!(harnesses.len(), 4, "{body}");
+    assert_eq!(harnesses.len(), 5, "{body}");
     let order: Vec<&str> = harnesses
         .iter()
         .map(|item| item["harness"].as_str().expect("harness id"))
         .collect();
     assert_eq!(
         order,
-        vec!["antigravity", "dsh_desktop", "claude_code", "codex_cli"]
+        vec![
+            "antigravity",
+            "dsh_desktop",
+            "claude_code",
+            "codex_cli",
+            "pi_agent"
+        ]
     );
 
     let broken = harnesses
@@ -1169,7 +1378,7 @@ async fn harness_dsh_official_cli_one_click_install_and_uninstall() {
         log_text.contains(&format!("DSH_HOME {}", dsh_home.display())),
         "{log_text}"
     );
-    assert_eq!(directory_snapshot(&bridge_dir).len(), 16);
+    assert_eq!(directory_snapshot(&bridge_dir).len(), BRIDGE_RUNTIME_FILE_COUNT);
     assert!(
         dsh_home
             .join("skills")
@@ -1256,7 +1465,7 @@ async fn harness_dsh_cli_failure_degrades_without_losing_bridge_files() {
         steps.contains("plugin_manager(action=\"install_bundle\""),
         "{steps}"
     );
-    assert_eq!(directory_snapshot(&bridge_dir).len(), 16);
+    assert_eq!(directory_snapshot(&bridge_dir).len(), BRIDGE_RUNTIME_FILE_COUNT);
     assert!(
         dsh_home
             .join("skills")
@@ -1285,6 +1494,6 @@ async fn harness_dsh_cli_failure_degrades_without_losing_bridge_files() {
         ),
         "{steps}"
     );
-    assert_eq!(directory_snapshot(&bridge_dir).len(), 16);
+    assert_eq!(directory_snapshot(&bridge_dir).len(), BRIDGE_RUNTIME_FILE_COUNT);
     assert!(!dsh_home.join("skills").join("hub-tech-lead").exists());
 }

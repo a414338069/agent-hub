@@ -49,6 +49,10 @@ pub fn router(state: AppState) -> Router {
             get(handlers::initiative_timeline),
         )
         .route(
+            "/api/initiatives/{id}/usage",
+            get(handlers::initiative_usage),
+        )
+        .route(
             "/api/initiatives/{id}/complete",
             post(handlers::complete_initiative),
         )
@@ -123,6 +127,23 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/decisions/{id}/resolve",
             post(handlers::resolve_decision),
+        )
+        .route(
+            "/api/decisions/{id}/architect-resolve",
+            post(handlers::architect_resolve_decision),
+        )
+        .route(
+            "/api/decisions/{id}/escalate",
+            post(handlers::escalate_decision),
+        )
+        .route(
+            "/api/config",
+            get(handlers::get_config).patch(handlers::patch_config),
+        )
+        .route("/api/usage/report", post(handlers::report_usage))
+        .route(
+            "/api/usage/sync-architect",
+            post(handlers::sync_architect_usage),
         )
         .route("/api/control/pause", post(handlers::pause_all))
         .route("/api/control/resume", post(handlers::resume_all))

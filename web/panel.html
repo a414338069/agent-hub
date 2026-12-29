@@ -85,14 +85,14 @@
             <div class="stat-note" id="stat-slots-note">占用槽位 / 并发上限</div>
           </div>
           <div class="stat-card stat-card--decisions">
-            <span class="stat-label">待裁决 OPEN</span>
+            <span class="stat-label">待主人拍板 HUMAN</span>
             <div class="stat-value" id="stat-decisions">—</div>
-            <div class="stat-note">待主人批复的 OPEN 裁决单</div>
+            <div class="stat-note" id="stat-decisions-note">待主人拍板 · 审阅席处置中</div>
           </div>
           <div class="stat-card stat-card--attention">
             <span class="stat-label">需要关注</span>
             <div class="stat-value" id="stat-attention">—</div>
-            <div class="stat-note" id="stat-attention-note">待裁决 + Token ≥75% 临近轮转</div>
+            <div class="stat-note" id="stat-attention-note">待主人拍板 + Token ≥75% 临近轮转</div>
           </div>
         </div>
         <div class="list-head">
@@ -104,7 +104,7 @@
 
       <section id="tab-decisions" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-decisions" tabindex="0" hidden>
         <div class="list-head">
-          <h2 class="list-title">待裁决单</h2>
+          <h2 class="list-title">裁决收件箱</h2>
           <span class="list-meta" id="decisions-meta">—</span>
         </div>
         <div id="decisions-list" class="card-list"></div>

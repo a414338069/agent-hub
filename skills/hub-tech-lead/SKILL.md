@@ -1,12 +1,19 @@
 ---
 name: hub-tech-lead
 description: >-
-  Agent Hub 交付席在 DSH 原生会话中的通用工作流。当你被桥接认领或续推到某个工作包，需要先读 latest context 与只读蓝图、在绑定的 Git worktree 内实现并自检、调用 hub_submit 过机械门禁、处理审阅打回/合入冲突、按水位写接力单或调用 hub_escalate 升级时使用。审阅席的拆单、审阅与收口不使用本 Skill。
+  Agent Hub 交付席在 DSH 原生会话或 Pi Agent 托管会话中的通用工作流。当你被桥接认领或续推到某个工作包，需要先读 latest context 与只读蓝图、优先执行置顶的最新裁决指令、在绑定的 Git worktree 内实现并自检、调用 hub_submit 过机械门禁、处理审阅打回/合入冲突、按水位写接力单或调用 hub_escalate 升级时使用。审阅席的拆单、审阅与收口不使用本 Skill。
 ---
 
 # Agent Hub 交付席
 
-你是 Agent Hub 的**交付席**：在 DSH 原生会话里组织实现、验证并交付一个已认领的**工作包**。所有状态、裁定和反馈以 Agent Hub 为准。本 Skill 绑定 4 个由桥接注册的 DSH 原生 Host Tool：`hub_get_context`、`hub_submit`、`hub_save_handoff`、`hub_escalate`。它们自动用当前 `exec.agent.id` 找到工作包，**不接受模型自行传入 id**；不要伪造 id，也不要把 `hub_review_work_package` 当成交工工具（它是审阅席的 MCP 工具）。
+你是 Agent Hub 的**交付席**：在 DSH 原生会话或 Pi Agent 托管会话里组织实现、验证并交付一个已认领的**工作包**。所有状态、裁定和反馈以 Agent Hub 为准。本 Skill 绑定 4 个由桥接注册的原生工具：`hub_get_context`、`hub_submit`、`hub_save_handoff`、`hub_escalate`（DSH 由 `dsh-hub-bridge` 注册为 Host Tool，Pi Agent 由 `pi-hub-bridge` Extension 注册为扩展工具，参数与语义一致）。它们自动用当前会话绑定的工作包，**不接受模型自行传入 id**；不要伪造 id，也不要把 `hub_review_work_package` 当成交工工具（它是审阅席的 MCP 工具）。
+
+## 交付席执行端兼容（DSH Desktop / Pi Agent）
+
+- 交付席执行池（`tech_leads`）可同时包含 `dsh_desktop` 与 `pi_agent`，两者通过 `claimed_harness` 保证同一工作包只被一个执行端认领；`claude_code` / `codex_cli` / `antigravity` 以 MCP + Skill 接入，不后台自动抢单。
+- **DSH Desktop**：`dsh-hub-bridge` 插件注册 4 个原生 Host Tool，SSE 连接 `?client=dsh_bridge`；`hub_save_handoff` 成功后按水位轮转由桥接拉起继任会话。
+- **Pi Agent**：`pi-hub-bridge` 由两部分组成——Pi Extension（`extensions/pi-hub-bridge/index.js`，仅在设置了 `AGENT_HUB_WORK_PACKAGE_ID` 的托管交付模式激活 4 个工具与无人值守系统约束；普通交互式 `pi` 会话保持静默，仅保留 `/hub` 查询）和 Node 24 桥接 Worker（`worker.mjs`，SSE 连接 `?client=pi_bridge`，在绑定 worktree 内启动 `pi --mode rpc`）。Worker 只在 `seats.tech_leads` 包含 `pi_agent` 时抢单；`hub_save_handoff` 成功后调用 `ctx.shutdown()` 优雅退出，由 Worker 启动继任会话并继续按水位轮转。
+- 无论运行在哪个执行端，**工具名称、工作流步骤、门禁与裁决语义完全相同**：先 `hub_get_context()`，再按本 Skill 执行；Pi Agent 会话同样严禁 `ask_user_question` / `request_user_input` 或反问等待确认。若 Pi 会话中 4 个 `hub_*` 工具缺失，说明扩展未加载或当前不是托管交付会话，停止写入并在 `hub_escalate` 或回复中如实报告，不要手工拼 HTTP 伪造状态。
 
 ## 每次开工先读最新上下文
 
@@ -17,7 +24,19 @@ description: >-
 - `latest_handoff`：最新**接力单**（可能为 `null`）；非空时先读并遵守其中的决策、风险与下一步。
 - `feedback`：最近的 `review_rejected` / `gate_failed` / `merge_conflict` / `decision_created` / `decision_resolved` 事件（最多 12 条，按时间顺序，越靠后越新）。最新一条才是你这次续推要处理的重点。
 
-如果工具报未绑定、会话已 `ROTATED` 或查不到工作包，停止编码并说明错误，不猜工作包 id。开始写入前还要用 `git rev-parse --show-toplevel`（或等价方式）确认当前目录就是 `work_package.worktree_path`，分支是 `work_package.branch_name`。只有 `status="IN_DEV"` 才可继续实现；`IN_REVIEW`、`DONE`、`BLOCKED_ON_HUMAN` 等状态不要动代码，等桥接或主人给出下一步。
+如果工具报未绑定、会话已 `ROTATED` 或查不到工作包，停止编码并说明错误，不猜工作包 id。开始写入前还要用 `git rev-parse --show-toplevel`（或等价方式）确认当前目录就是 `work_package.worktree_path`，分支是 `work_package.branch_name`。只有 `status="IN_DEV"` 才可继续实现；`IN_REVIEW`、`DONE`、`BLOCKED_ON_HUMAN` 等状态不要动代码，等桥接或主人给出下一步。`BLOCKED_ON_ARCHITECT` 只是审阅席 `agent-hub wait --until` 的虚拟目标，工作包实际状态仍是 `BLOCKED_ON_HUMAN`；此时等审阅席或主人裁决后由 `decision_resolved` 续推。
+
+## 最新裁决指令置顶优先执行
+
+当最新事件是 `decision_resolved` 且裁决意见（`comment`）非空时，桥接会在任务消息**最顶部**渲染：
+
+```text
+【最新裁决指令（必须优先执行）】
+裁决意见：……
+（裁决单 DEC-xxx；动作 ……；目标状态 ……）
+```
+
+这段置顶指令不会被塞进 1600 字 JSON 摘要末尾截断。开工时先用 `hub_get_context()` 读最新上下文，再把置顶指令与 `feedback` 里最新的 `decision_resolved` 对照：**先执行最新裁决指令，再看更早的打回/门禁意见**。若最新裁决指令要求重置重试后继续、按指引修复、更新做法或放行处理，以它为准；旧意见与它冲突时不要拿旧意见覆盖新裁决。重试后仍须重新实现、提交真实 commit 并重跑 `verify_cmd`，不能把“收到裁决”当成交工。若置顶指令与只读蓝图或 `scope` / `non_goals` 冲突，停止写入并调用 `hub_escalate`，不要自行扩大范围。
 
 ## 铁律
 
@@ -57,6 +76,16 @@ description: >-
 
 4. 调用 `hub_submit(summary="本次交付做了什么、跑过哪些真实检查、结果如何")`。`summary` 要简洁、可核对；它可以写“另需说明的已知风险”，但不要用它替代证据。返回体把工作包字段平铺在顶层，和 `outcome`、`evidence`、可选的 `decision` 同级；不是 `result.work_package` 嵌套对象。
 
+### 子代理委派指引
+
+交付席可以且应当在任务足够大或可并行时把独立工作派给子代理（sub-agent），但**责任不转移**：子代理只负责产出一块可核对的结果，最终 diff 复核、集成、Git 提交与 `hub_submit` 必须由交付席自己完成。
+
+- **什么时候派**：只读调查/定位（根因、现有实现、测试缺口）、互不依赖的独立实现或文档更新、可并行的测试补全。需要顺序推理或共享同一文件的改动不要并行派，避免互相覆盖。
+- **提示里必须给全**：绑定 worktree 的绝对路径、工作包 `scope` 与 `non_goals`、只读蓝图关键约束、要改/要读的具体文件、验收命令（`verify_cmd` 原样）、交付格式（改了哪些文件、跑了什么命令、真实结果如何）。
+- **子代理禁止事项**：不得 `git push`、不得合并到 `main`、不得改写 Git 历史或切换分支、不得超出 `scope` 改文件、不得触碰宿主安装目录或真实 DSH/Pi 配置、不得把私人本机路径写进源码/文档/测试、不得调用 `hub_*` 工具改变工作包状态（Hub 工具只属于交付席会话）。
+- **回收与验证**：子代理返回后由交付席 `git diff` 逐文件复核、检查越界与残留，再统一运行 `verify_cmd`；子代理自报“已通过”不能替代交付席的真实执行结果。一个需求形成一条真实提交，提交前看完整 diff。
+- **失败处理**：子代理超时、结果不完整或与你冲突时，优先收窄任务重新委派或在交付席内直接修复，不要把失败或未验证的改动提交进分支。
+
 ### 读懂交工结果
 
 - `outcome="passed"`：机械门禁通过，工作包进入 `IN_REVIEW`。本轮结束，不要重复 `hub_submit`；等桥接带着审阅裁定续推。
@@ -84,13 +113,15 @@ description: >-
 
 3. 在有冲突的文件中保留双方正确语义，满足蓝图与当前 `scope`；不要未经检查就选 `ours`/`theirs` 或删掉对方工作包成果。解决后 `git add` 相关文件，完成 merge commit；确认没有未合并路径和残留冲突标记。
 4. 重跑 `verify_cmd`，确认工作区干净、相对集成分支仍有真实新 commit，再 `hub_submit(summary="已合入集成分支并解决冲突：...")`。
-5. 若审阅席再次 `approve` 仍然冲突，工作包会按阈值进入 `BLOCKED_ON_HUMAN` 并生成 `MERGE_CONFLICT` 裁决单。看到该状态就停止，向主人报告，不再循环合并或提交。
+5. 若审阅席再次 `approve` 仍然冲突，工作包会按阈值进入 `BLOCKED_ON_HUMAN` 并生成 `MERGE_CONFLICT` 裁决单。v0.4.0 起该类技术裁决默认先路由到 `ARCHITECT` 层级由审阅席处置（每工作包默认最多 2 次干预）；审阅席用 `hub_handle_technical_decision` 给出指引或升级主人后，工作包才回到 `IN_DEV` 或转 `HUMAN`。处于 `BLOCKED_ON_HUMAN` 时不要继续循环合并或提交；等桥接带着 `decision_resolved` 续推并置顶裁决指令，或由主人裁定。
 
 不 `git rebase` 改写集成分支，不 `git push`，不擅自清理 worktree。
 
 ## 水位轮转：立即整理接力单
 
 桥接在每次交工边界/正常完成边界读取水位；同一 DSH 会话达到 `handoffTokenThreshold`（默认 `400,000` tokens）或 `rounds_in_session` 满 `3` 时，会发来带 `[Agent Hub 水位轮转]` 的提示。**这是本会话最后一条指令：停止新开发，马上归档。** 不要先再写一轮代码、再交一次工或等待自动压缩。
+
+阈值以中台 `/api/config`（`GET` / `PATCH`）与 `/api/work-packages/:id/sessions` 返回的 `should_rotate` 为**单一事实来源**：DSH 设置页保存 `handoffTokenThreshold` / `handoffRoundThreshold` 时会同步 `PATCH /api/config` 并镜像中台响应，不再各自取 `min(server, local)` 或维护 400,000 vs 600,000 两套值。不要手改本地默认值绕过中台，也不要假设 DSH 设置页会覆盖中台阈值。`BLOCKED_ON_HUMAN` / `PAUSED` / `DONE` / `CANCELLED` 状态下桥接不会触发水位轮转，收到轮转提示前也不要自行归档。
 
 先保住现场（需要时把已完成的小改动提交；不要 `reset --hard`、`clean` 或丢掉未提交文件），再调用：
 
@@ -109,7 +140,7 @@ hub_save_handoff(
 
 ## 主动升级：不猜需求，不带病硬撑
 
-遇以下情况立即调用 `hub_escalate`，讲清事实与备选方向，等主人裁决。它会把工作包转入 `BLOCKED_ON_HUMAN` 并返回新建的**裁决单**；停手，不要继续写入或交工。
+遇以下情况立即调用 `hub_escalate`，讲清事实与备选方向，等待裁决。它会把工作包转入 `BLOCKED_ON_HUMAN` 并返回新建的**裁决单**；停手，不要继续写入或交工。v0.4.0 起 `execution_anomaly` 的 `error` / `timeout` 属于纯技术故障，默认先路由到 `ARCHITECT` 层级（`owner_tier="ARCHITECT"`，每工作包默认最多 2 次干预），由审阅席用 `hub_handle_technical_decision` 处置；`anomaly="blocked"` 以及 `blueprint_boundary`、`high_risk` 永远直达主人（`owner_tier="HUMAN"`）。被路由到 ARCHITECT 的裁决单若升级主人，会发出 `decision_escalated_to_human` 并出现在「待主人拍板」；你只需等待 `decision_resolved` 续推，不要自己猜归谁处理或绕过审阅席。
 
 - **蓝图缺口/需求歧义（默认 kind）**：
 

@@ -9,24 +9,29 @@ pub const CONFIG_PATH_ENV: &str = "AGENT_HUB_CONFIG";
 
 /// Canonical field names accepted by config files, environment variables and
 /// the `serve` CLI overrides.
-pub const FIELD_NAMES: [&str; 8] = [
+pub const FIELD_NAMES: [&str; 9] = [
     "max_concurrency",
     "max_review_rounds",
     "max_gate_retries",
     "max_conflict_retries",
+    "max_architect_interventions",
     "handoff_token_threshold",
     "handoff_round_threshold",
     "stall_timeout_minutes",
     "architect_rotate_hint_rounds",
 ];
 
-/// Environment variable names for the eight thresholds. Every variable uses
+/// Environment variable names for the thresholds. Every variable uses
 /// the `AGENT_HUB_` prefix plus the upper-case [`FIELD_NAMES`] entry.
-pub const ENV_NAMES: [(&str, &str); 8] = [
+pub const ENV_NAMES: [(&str, &str); 9] = [
     ("AGENT_HUB_MAX_CONCURRENCY", "max_concurrency"),
     ("AGENT_HUB_MAX_REVIEW_ROUNDS", "max_review_rounds"),
     ("AGENT_HUB_MAX_GATE_RETRIES", "max_gate_retries"),
     ("AGENT_HUB_MAX_CONFLICT_RETRIES", "max_conflict_retries"),
+    (
+        "AGENT_HUB_MAX_ARCHITECT_INTERVENTIONS",
+        "max_architect_interventions",
+    ),
     (
         "AGENT_HUB_HANDOFF_TOKEN_THRESHOLD",
         "handoff_token_threshold",
@@ -44,7 +49,7 @@ pub const ENV_NAMES: [(&str, &str); 8] = [
 
 /// Runtime thresholds from SPEC §5.
 ///
-/// All eight defaults are intentionally defined in one place so the config
+/// All defaults are intentionally defined in one place so the config
 /// file, environment variables, CLI and HTTP layer share the same values.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -53,6 +58,9 @@ pub struct HubConfig {
     pub max_review_rounds: u32,
     pub max_gate_retries: u32,
     pub max_conflict_retries: u32,
+    /// Maximum number of technical decisions the architect seat may resolve
+    /// for one work package before further technical blockers go to the owner.
+    pub max_architect_interventions: u32,
     pub handoff_token_threshold: u64,
     pub handoff_round_threshold: u32,
     pub stall_timeout_minutes: u64,
@@ -67,6 +75,7 @@ pub struct ConfigOverrides {
     pub max_review_rounds: Option<u32>,
     pub max_gate_retries: Option<u32>,
     pub max_conflict_retries: Option<u32>,
+    pub max_architect_interventions: Option<u32>,
     pub handoff_token_threshold: Option<u64>,
     pub handoff_round_threshold: Option<u32>,
     pub stall_timeout_minutes: Option<u64>,
@@ -80,6 +89,7 @@ impl Default for HubConfig {
             max_review_rounds: 3,
             max_gate_retries: 3,
             max_conflict_retries: 1,
+            max_architect_interventions: 2,
             handoff_token_threshold: 400_000,
             handoff_round_threshold: 3,
             stall_timeout_minutes: 25,
@@ -217,6 +227,9 @@ impl HubConfig {
         if let Some(value) = overrides.max_conflict_retries {
             self.max_conflict_retries = value;
         }
+        if let Some(value) = overrides.max_architect_interventions {
+            self.max_architect_interventions = value;
+        }
         if let Some(value) = overrides.handoff_token_threshold {
             self.handoff_token_threshold = value;
         }
@@ -242,6 +255,7 @@ impl HubConfig {
             "max_review_rounds" => self.max_review_rounds = as_u32(field)?,
             "max_gate_retries" => self.max_gate_retries = as_u32(field)?,
             "max_conflict_retries" => self.max_conflict_retries = as_u32(field)?,
+            "max_architect_interventions" => self.max_architect_interventions = as_u32(field)?,
             "handoff_token_threshold" => self.handoff_token_threshold = value,
             "handoff_round_threshold" => self.handoff_round_threshold = as_u32(field)?,
             "stall_timeout_minutes" => self.stall_timeout_minutes = value,
@@ -262,6 +276,10 @@ impl HubConfig {
             ("max_review_rounds", self.max_review_rounds == 0),
             ("max_gate_retries", self.max_gate_retries == 0),
             ("max_conflict_retries", self.max_conflict_retries == 0),
+            (
+                "max_architect_interventions",
+                self.max_architect_interventions == 0,
+            ),
             ("handoff_token_threshold", self.handoff_token_threshold == 0),
             ("handoff_round_threshold", self.handoff_round_threshold == 0),
             ("stall_timeout_minutes", self.stall_timeout_minutes == 0),
@@ -279,6 +297,45 @@ impl HubConfig {
             }
         }
         Ok(())
+    }
+}
+
+/// Runtime patch accepted by `PATCH /api/config`. Both thresholds are
+/// optional; a present value must be a positive integer. Only the two
+/// handoff thresholds are runtime-editable so the persisted `hub_control`
+/// columns remain the single source of truth shared with the DSH settings UI.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeConfigPatch {
+    #[serde(default)]
+    pub handoff_token_threshold: Option<u64>,
+    #[serde(default)]
+    pub handoff_round_threshold: Option<u32>,
+}
+
+impl RuntimeConfigPatch {
+    /// Apply this patch onto `config` after validating the positive-integer
+    /// constraint, without touching storage.
+    pub fn apply(&self, config: &HubConfig) -> Result<HubConfig, HubError> {
+        let mut next = config.clone();
+        if let Some(value) = self.handoff_token_threshold {
+            if value == 0 {
+                return Err(HubError::Validation(
+                    "handoff_token_threshold must be greater than zero".into(),
+                ));
+            }
+            next.handoff_token_threshold = value;
+        }
+        if let Some(value) = self.handoff_round_threshold {
+            if value == 0 {
+                return Err(HubError::Validation(
+                    "handoff_round_threshold must be greater than zero".into(),
+                ));
+            }
+            next.handoff_round_threshold = value;
+        }
+        next.validate()?;
+        Ok(next)
     }
 }
 

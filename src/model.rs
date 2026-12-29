@@ -9,6 +9,12 @@ use crate::error::HubError;
 
 pub type Timestamp = i64;
 
+/// Request header used by the MCP proxy to identify itself. The owner-only
+/// decision resolution route hard-rejects this marker.
+pub const CLIENT_KIND_HEADER: &str = "x-agent-hub-client";
+/// Client marker sent by the stdio MCP proxy (the architect seat).
+pub const MCP_ARCHITECT_CLIENT: &str = "mcp-architect";
+
 pub(crate) fn now_millis() -> Timestamp {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -248,6 +254,92 @@ pub enum DecisionStatus {
     Resolved,
 }
 
+/// Which seat owns an open decision. `HUMAN` decisions can only be resolved by
+/// the owner route; `ARCHITECT` decisions may be handled in place by the
+/// architect within the per-package intervention budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum OwnerTier {
+    Architect,
+    Human,
+}
+
+impl OwnerTier {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Architect => "ARCHITECT",
+            Self::Human => "HUMAN",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, HubError> {
+        match value {
+            "ARCHITECT" => Ok(Self::Architect),
+            "HUMAN" => Ok(Self::Human),
+            other => Err(HubError::CorruptData(format!(
+                "unknown owner tier: {other}"
+            ))),
+        }
+    }
+}
+
+/// Why a decision was opened. Persisted as a stable snake_case token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionTriggerSource {
+    GateFailure,
+    ReviewRejection,
+    MergeConflict,
+    ExecutionAnomalyError,
+    ExecutionAnomalyBlocked,
+    ExecutionAnomalyTimeout,
+    BlueprintBoundary,
+    HighRisk,
+}
+
+impl DecisionTriggerSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::GateFailure => "gate_failure",
+            Self::ReviewRejection => "review_rejection",
+            Self::MergeConflict => "merge_conflict",
+            Self::ExecutionAnomalyError => "execution_anomaly_error",
+            Self::ExecutionAnomalyBlocked => "execution_anomaly_blocked",
+            Self::ExecutionAnomalyTimeout => "execution_anomaly_timeout",
+            Self::BlueprintBoundary => "blueprint_boundary",
+            Self::HighRisk => "high_risk",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, HubError> {
+        match value {
+            "gate_failure" => Ok(Self::GateFailure),
+            "review_rejection" => Ok(Self::ReviewRejection),
+            "merge_conflict" => Ok(Self::MergeConflict),
+            "execution_anomaly_error" => Ok(Self::ExecutionAnomalyError),
+            "execution_anomaly_blocked" => Ok(Self::ExecutionAnomalyBlocked),
+            "execution_anomaly_timeout" => Ok(Self::ExecutionAnomalyTimeout),
+            "blueprint_boundary" => Ok(Self::BlueprintBoundary),
+            "high_risk" => Ok(Self::HighRisk),
+            other => Err(HubError::CorruptData(format!(
+                "unknown decision trigger source: {other}"
+            ))),
+        }
+    }
+
+    /// Pure technical/environment failures that the architect seat may handle
+    /// directly while it still has intervention budget.
+    pub const fn is_architect_routable(self) -> bool {
+        matches!(
+            self,
+            Self::GateFailure
+                | Self::MergeConflict
+                | Self::ExecutionAnomalyError
+                | Self::ExecutionAnomalyTimeout
+        )
+    }
+}
+
 impl DecisionStatus {
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -368,6 +460,7 @@ pub enum TimelineEventType {
     HandoffSaved,
     DecisionCreated,
     DecisionResolved,
+    DecisionEscalatedToHuman,
     SessionRegistered,
     SessionRotated,
     WorkPackagePaused,
@@ -398,6 +491,7 @@ impl TimelineEventType {
             Self::HandoffSaved => "handoff_saved",
             Self::DecisionCreated => "decision_created",
             Self::DecisionResolved => "decision_resolved",
+            Self::DecisionEscalatedToHuman => "decision_escalated_to_human",
             Self::SessionRegistered => "session_registered",
             Self::SessionRotated => "session_rotated",
             Self::WorkPackagePaused => "work_package_paused",
@@ -428,6 +522,7 @@ impl TimelineEventType {
             "handoff_saved" => Ok(Self::HandoffSaved),
             "decision_created" => Ok(Self::DecisionCreated),
             "decision_resolved" => Ok(Self::DecisionResolved),
+            "decision_escalated_to_human" => Ok(Self::DecisionEscalatedToHuman),
             "session_registered" => Ok(Self::SessionRegistered),
             "session_rotated" => Ok(Self::SessionRotated),
             "work_package_paused" => Ok(Self::WorkPackagePaused),
@@ -468,6 +563,8 @@ impl_sql_from_text!(
     DecisionStatus,
     ResolutionActionKind,
     TimelineEventType,
+    OwnerTier,
+    DecisionTriggerSource,
 );
 
 macro_rules! impl_display_from_as_str {
@@ -492,6 +589,8 @@ impl_display_from_as_str!(
     DecisionStatus,
     ResolutionActionKind,
     TimelineEventType,
+    OwnerTier,
+    DecisionTriggerSource,
 );
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -565,6 +664,13 @@ pub struct WorkPackage {
     pub gate_failures: u32,
     /// Merge-conflict retry attempts; reset only by an owner resolution.
     pub conflict_retries: u32,
+    /// How many times the architect seat has resolved a technical decision for
+    /// this package. Reset to zero by an owner reset/blueprint update.
+    pub architect_interventions: u32,
+    /// Harness that originally claimed the package (`dsh_desktop`, `pi_agent`,
+    /// ...); `None` for packages claimed without an attribution or before v6.
+    #[serde(default)]
+    pub claimed_harness: Option<String>,
     pub worktree_path: Option<String>,
     pub branch_name: Option<String>,
     pub last_heartbeat_at: Option<Timestamp>,
@@ -624,8 +730,42 @@ pub struct Decision {
     pub recommended_action: Option<ResolutionActionKind>,
     pub resolution_action: Option<ResolutionActionKind>,
     pub resolution_comment: Option<String>,
+    /// Which seat is allowed to resolve this decision.
+    pub owner_tier: OwnerTier,
+    /// Why the decision was opened; `None` only for historical rows.
+    pub trigger_source: Option<DecisionTriggerSource>,
+    /// Which actor ultimately resolved the decision (`owner` / `architect`).
+    pub resolved_by: Option<Actor>,
+    /// Set when an ARCHITECT-tier decision was escalated (in place or at
+    /// creation because the intervention budget was exhausted).
+    pub escalated_from_tier: Option<OwnerTier>,
+    pub escalated_at: Option<Timestamp>,
+    /// Human-friendly view of the decision: `{ summary, impact, why_human, option_effects? }`.
+    pub human_brief: Option<Value>,
+    /// Raw error/log evidence, folded by default in the UI.
+    pub raw_evidence: Option<String>,
     pub created_at: Timestamp,
     pub resolved_at: Option<Timestamp>,
+}
+
+/// Human-facing explanation supplied when the architect escalates a technical
+/// decision to the owner.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct HumanEscalationInput {
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub impact: Option<String>,
+    #[serde(default)]
+    pub why_human: Option<String>,
+    #[serde(default)]
+    pub option_effects: Option<Value>,
+    #[serde(default)]
+    pub options: Option<Vec<String>>,
+    #[serde(default)]
+    pub architect_advice: Option<String>,
+    #[serde(default)]
+    pub comment: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -705,6 +845,168 @@ pub struct WorkPackageCounts {
 pub struct DecisionCounts {
     pub open: u32,
     pub resolved: u32,
+    pub open_human: u32,
+    pub open_architect: u32,
+}
+
+/// Exact four-bucket token totals plus context waterline for one aggregation
+/// scope (initiative, work package, seat or model).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct UsageSummary {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    /// Sum of the four buckets above.
+    pub total_tokens: u64,
+    /// `cache_read_tokens / (input_tokens + cache_read_tokens + cache_write_tokens)`.
+    pub cache_hit_rate: f64,
+    /// Highest observed context waterline in this scope (not a sum).
+    pub context_peak_tokens: u64,
+    pub turns_count: u64,
+    /// Number of ledger rows aggregated into this summary.
+    pub entries: u32,
+}
+
+impl UsageSummary {
+    pub(crate) fn from_rows<'a>(
+        rows: impl IntoIterator<Item = &'a UsageLedgerEntry>,
+    ) -> Self {
+        let mut summary = Self::default();
+        let mut seen = std::collections::HashSet::new();
+        for row in rows {
+            summary.input_tokens = summary.input_tokens.saturating_add(row.input_tokens);
+            summary.output_tokens = summary.output_tokens.saturating_add(row.output_tokens);
+            summary.cache_read_tokens = summary
+                .cache_read_tokens
+                .saturating_add(row.cache_read_tokens);
+            summary.cache_write_tokens = summary
+                .cache_write_tokens
+                .saturating_add(row.cache_write_tokens);
+            summary.context_peak_tokens = summary
+                .context_peak_tokens
+                .max(row.context_peak_tokens);
+            summary.turns_count = summary.turns_count.saturating_add(row.turns_count);
+            seen.insert(row.id);
+        }
+        summary.entries = u32::try_from(seen.len()).unwrap_or(u32::MAX);
+        summary.total_tokens = summary
+            .input_tokens
+            .saturating_add(summary.output_tokens)
+            .saturating_add(summary.cache_read_tokens)
+            .saturating_add(summary.cache_write_tokens);
+        let prompt_tokens = summary
+            .input_tokens
+            .saturating_add(summary.cache_read_tokens)
+            .saturating_add(summary.cache_write_tokens);
+        summary.cache_hit_rate = if prompt_tokens == 0 {
+            0.0
+        } else {
+            summary.cache_read_tokens as f64 / prompt_tokens as f64
+        };
+        summary
+    }
+}
+
+/// One row of the idempotent token usage ledger.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageLedgerEntry {
+    pub id: i64,
+    pub initiative_id: i64,
+    pub work_package_id: Option<i64>,
+    pub seat: Seat,
+    pub session_id: String,
+    /// Optional harness attribution; reports may omit it (`NULL` in storage).
+    #[serde(default)]
+    pub harness: Option<String>,
+    pub model: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub context_peak_tokens: u64,
+    pub turns_count: u64,
+    pub source: String,
+    pub updated_at: Timestamp,
+}
+
+fn default_usage_source() -> String {
+    "exact_events".to_owned()
+}
+
+/// Payload of `POST /api/usage/report`. Upserted by
+/// `(initiative_id, work_package_id, seat, session_id, model)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageReport {
+    pub initiative_id: i64,
+    #[serde(default)]
+    pub work_package_id: Option<i64>,
+    pub seat: Seat,
+    pub session_id: String,
+    /// Optional harness attribution; missing, `null` or blank is stored as NULL.
+    #[serde(default)]
+    pub harness: Option<String>,
+    pub model: String,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
+    #[serde(default)]
+    pub context_peak_tokens: u64,
+    #[serde(default)]
+    pub turns_count: u64,
+    #[serde(default = "default_usage_source")]
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageByWorkPackage {
+    pub work_package_id: i64,
+    pub work_package_code: String,
+    pub work_package_title: String,
+    pub total: UsageSummary,
+    pub lead: UsageSummary,
+    pub architect: UsageSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InitiativeUsage {
+    pub initiative_id: i64,
+    pub total: UsageSummary,
+    /// Always carries both `architect` and `lead` keys.
+    pub by_seat: BTreeMap<String, UsageSummary>,
+    pub by_model: BTreeMap<String, UsageSummary>,
+    /// Grouped by harness attribution; rows without one are grouped under
+    /// `"unknown"`.
+    pub by_harness: BTreeMap<String, UsageSummary>,
+    pub by_work_package: Vec<UsageByWorkPackage>,
+    /// Rows with `work_package_id IS NULL`.
+    pub initiative_overhead: UsageSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SyncArchitectRequest {
+    pub initiative_id: i64,
+    #[serde(default)]
+    pub conversation_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SyncArchitectResult {
+    /// `false` when no readable transcript could be found; no numbers are
+    /// fabricated in that case.
+    pub collected: bool,
+    pub initiative_id: i64,
+    pub conversations_scanned: u32,
+    pub matched_conversations: Vec<String>,
+    pub entries_written: u32,
+    pub total: UsageSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// Global snapshot used by status clients and by the race-safe `wait` CLI.

@@ -69,19 +69,13 @@ export function createHubToolDefinitions({ bridge }) {
           const binding = await bridge.resolveBinding(exec?.agent?.id, {
             signal: exec?.signal,
           })
-          const result = await bridge.client.post(
-            `/api/work-packages/${binding.workPackageId}/submit`,
-            { summary: args.summary ?? '' },
-            { signal: exec?.signal },
-          )
-          await bridge.afterSubmit({
+          return await bridge.submitWorkPackage({
             workPackageId: binding.workPackageId,
             sessionId: binding.sessionId,
             agent: exec?.agent,
-            result,
+            summary: args.summary ?? '',
             signal: exec?.signal,
           })
-          return result
         } catch (error) {
           throw new Error(`hub_submit failed: ${errorMessage(error)}`, { cause: error })
         }

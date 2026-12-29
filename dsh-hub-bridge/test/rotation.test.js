@@ -42,9 +42,6 @@ test('400,000 tokens triggers exactly one hub_save_handoff prompt; saving the ha
   const fixture = await createClaimedFixture()
   const { server, ctx, bridge, sessionId, agent } = fixture
   try {
-    // Deliberately disable the server-side flag so the local 400K fallback is
-    // what proves the boundary in this test.
-    server.shouldRotate = () => false
     ctx.setTokens(sessionId, 399_999)
     const submit = ctx.tools.get('hub_submit')
     const first = await submit.execute(

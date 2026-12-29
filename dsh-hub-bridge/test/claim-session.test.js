@@ -47,6 +47,8 @@ test('reconcile claims one package under max_concurrency and runs the full nativ
 
     assert.equal(postRequests(server, '/claim').length, 1)
     assert.equal(postRequests(server, '/claim')[0].path, '/api/work-packages/1/claim')
+    assert.deepEqual(postRequests(server, '/claim')[0].body, { harness: 'dsh_desktop' })
+    assert.equal(server.findPackage(1).claimed_harness, 'dsh_desktop')
     assert.equal(server.findPackage(1).status, 'IN_DEV')
     assert.equal(server.findPackage(2).status, 'READY_FOR_DEV')
     assert.equal(ctx.agents.create !== undefined, true)
@@ -709,5 +711,210 @@ test('decision_resolved CANCELLED frees a concurrency slot and claims the queued
     await bridge.stop()
     await server.close()
     await ctx.dispose()
+  }
+})
+
+test('claiming requires dsh_desktop in seats.tech_leads when present, with backward compatibility when absent', async () => {
+  const scenarios = [
+    {
+      name: 'listed with dsh_desktop',
+      harnessStatus: { seats: { tech_leads: ['pi_agent', 'dsh_desktop'] } },
+      expectClaim: true,
+    },
+    {
+      name: 'excluded from tech_leads',
+      harnessStatus: { seats: { tech_leads: ['pi_agent'] } },
+      expectClaim: false,
+    },
+    {
+      name: 'empty tech_leads',
+      harnessStatus: { seats: { tech_leads: [] } },
+      expectClaim: false,
+    },
+    {
+      name: 'status without seats.tech_leads',
+      harnessStatus: { harnesses: ['pi_agent'], seats: { architects: ['dsh_desktop'] } },
+      expectClaim: true,
+    },
+    {
+      name: 'default mock status',
+      harnessStatus: null,
+      expectClaim: true,
+    },
+  ]
+  for (const scenario of scenarios) {
+    const initiative = makeInitiative({ id: 1 })
+    const pkg = makeWorkPackage({ id: 1, code: 'WP-HARNESS-STATUS', initiative_id: 1 })
+    const server = await startMockHub({
+      initiatives: [initiative],
+      packages: [pkg],
+      harnessStatus: scenario.harnessStatus,
+    })
+    const ctx = createFakeCordis()
+    const bridge = createBridge({
+      ctx,
+      config: { baseUrl: server.url, reconnectBaseDelayMs: 5, reconnectMaxDelayMs: 20 },
+      runtime: { logger: silentLogger() },
+    })
+    try {
+      await bridge.reconcile({ initial: true })
+      const claims = postRequests(server, '/claim')
+      assert.ok(
+        server.requests.some((item) => item.method === 'GET' && item.path === '/api/harness/status'),
+        `${scenario.name}: harness status must be consulted before claiming`,
+      )
+      if (scenario.expectClaim) {
+        assert.equal(claims.length, 1, scenario.name)
+        assert.deepEqual(claims[0].body, { harness: 'dsh_desktop' }, scenario.name)
+        assert.equal(server.findPackage(1).status, 'IN_DEV', scenario.name)
+        assert.equal(server.findPackage(1).claimed_harness, 'dsh_desktop', scenario.name)
+        assert.equal(ctx.followups.length, 1, scenario.name)
+      } else {
+        assert.equal(claims.length, 0, scenario.name)
+        assert.equal(server.findPackage(1).status, 'READY_FOR_DEV', scenario.name)
+        assert.equal(ctx.followups.length, 0, scenario.name)
+      }
+    } finally {
+      await bridge.stop()
+      await server.close()
+      await ctx.dispose()
+    }
+  }
+})
+
+test('reconcile skips IN_DEV recovery for packages claimed by another harness', async () => {
+  const initiative = makeInitiative({ id: 1 })
+  const foreign = makeWorkPackage({
+    id: 31,
+    code: 'WP-FOREIGN',
+    initiative_id: 1,
+    status: 'IN_DEV',
+    claimed_harness: 'pi_agent',
+    worktree_path: worktreePathFor(initiative, { id: 31, code: 'WP-FOREIGN' }),
+    branch_name: 'hub-wp/REQ-001/WP-FOREIGN',
+  })
+  const own = makeWorkPackage({
+    id: 32,
+    code: 'WP-OWN',
+    initiative_id: 1,
+    status: 'IN_DEV',
+    claimed_harness: 'dsh_desktop',
+    worktree_path: worktreePathFor(initiative, { id: 32, code: 'WP-OWN' }),
+    branch_name: 'hub-wp/REQ-001/WP-OWN',
+  })
+  const legacy = makeWorkPackage({
+    id: 33,
+    code: 'WP-LEGACY',
+    initiative_id: 1,
+    status: 'IN_DEV',
+    claimed_harness: null,
+    worktree_path: worktreePathFor(initiative, { id: 33, code: 'WP-LEGACY' }),
+    branch_name: 'hub-wp/REQ-001/WP-LEGACY',
+  })
+  const server = await startMockHub({
+    initiatives: [initiative],
+    packages: [foreign, own, legacy],
+  })
+  const ctx = createFakeCordis()
+  const bridge = createBridge({
+    ctx,
+    config: { baseUrl: server.url, reconnectBaseDelayMs: 5, reconnectMaxDelayMs: 20 },
+    runtime: { logger: silentLogger() },
+  })
+  try {
+    await bridge.reconcile({ initial: true })
+    assert.equal(server.sessionList(31).length, 0, 'foreign package must not get a restored session')
+    assert.equal(server.sessionList(32).length, 1, 'own claimed_harness package recovers normally')
+    assert.equal(server.sessionList(33).length, 1, 'null claimed_harness stays backward compatible')
+    assert.equal(ctx.followups.length, 2)
+    assert.ok(ctx.followups.every((item) => !item.sessionId.startsWith('hub-wp-31-')))
+    assert.equal(
+      server.requests.filter(
+        (item) =>
+          item.method === 'GET' && item.path === '/api/work-packages/31/sessions',
+      ).length,
+      0,
+      'foreign packages are skipped before sessions/timeline recovery calls',
+    )
+  } finally {
+    await bridge.stop()
+    await server.close()
+    await ctx.dispose()
+  }
+})
+
+test('SSE wake triggers skip packages claimed by another harness', async () => {
+  const initiative = makeInitiative({ id: 1 })
+  const foreign = makeWorkPackage({
+    id: 41,
+    code: 'WP-SSE-FOREIGN',
+    initiative_id: 1,
+    status: 'IN_DEV',
+    claimed_harness: 'pi_agent',
+    worktree_path: worktreePathFor(initiative, { id: 41, code: 'WP-SSE-FOREIGN' }),
+    branch_name: 'hub-wp/REQ-001/WP-SSE-FOREIGN',
+  })
+  const server = await startMockHub({ initiatives: [initiative], packages: [foreign] })
+  const ctx = createFakeCordis()
+  const bridge = createBridge({
+    ctx,
+    config: { baseUrl: server.url, reconnectBaseDelayMs: 5, reconnectMaxDelayMs: 20 },
+    runtime: { logger: silentLogger() },
+  })
+  try {
+    bridge.start()
+    await waitFor(() => server.sseClients.length === 1)
+    await delay(30)
+    assert.equal(ctx.followups.length, 0)
+
+    server.emit({
+      initiative_id: 1,
+      work_package_id: 41,
+      event_type: 'gate_failed',
+      actor: 'system',
+      payload: { summary: 'gate failed', to: 'IN_DEV' },
+    })
+    server.emit({
+      initiative_id: 1,
+      work_package_id: 41,
+      event_type: 'review_rejected',
+      actor: 'architect',
+      payload: { comment: '打回' },
+    })
+    await waitFor(
+      () =>
+        server.requests.filter(
+          (item) => item.method === 'GET' && item.path === '/api/work-packages/41',
+        ).length >= 2,
+      { message: 'SSE wake triggers must fetch the package before skipping it' },
+    )
+    await delay(40)
+    assert.equal(ctx.followups.length, 0)
+    assert.equal(
+      ctx.calls.filter((call) => call.service === 'agents' && call.method === 'create').length,
+      0,
+    )
+    assert.equal(server.sessionList(41).length, 0)
+  } finally {
+    await bridge.stop()
+    await server.close()
+    await ctx.dispose()
+  }
+})
+
+test('mock hub keeps claimed_harness null when an older client claims with no body', async () => {
+  const initiative = makeInitiative({ id: 1 })
+  const pkg = makeWorkPackage({ id: 51, code: 'WP-OLD-CLIENT', initiative_id: 1 })
+  const server = await startMockHub({ initiatives: [initiative], packages: [pkg] })
+  try {
+    const response = await fetch(`${server.url}/api/work-packages/51/claim`, {
+      method: 'POST',
+    })
+    assert.equal(response.status, 200)
+    const claimed = await response.json()
+    assert.equal(claimed.claimed_harness, null)
+    assert.equal(server.findPackage(51).claimed_harness, null)
+  } finally {
+    await server.close()
   }
 })

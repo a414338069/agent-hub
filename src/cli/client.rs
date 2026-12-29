@@ -1,7 +1,10 @@
 use std::fmt;
 
 use reqwest::Response;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::Value;
+
+use crate::model::{CLIENT_KIND_HEADER, MCP_ARCHITECT_CLIENT};
 
 #[derive(Debug)]
 pub enum ClientError {
@@ -67,8 +70,17 @@ impl ApiClient {
                 "expected an http:// URL with a host".into(),
             ));
         }
+        // The API client is the MCP proxy's transport (and the CLI's thin HTTP
+        // client); every request identifies itself as the architect seat so
+        // the owner-only decision route can hard-reject it with HTTP 403.
+        let mut default_headers = HeaderMap::new();
+        default_headers.insert(
+            HeaderName::from_static(CLIENT_KIND_HEADER),
+            HeaderValue::from_static(MCP_ARCHITECT_CLIENT),
+        );
         let http = reqwest::Client::builder()
             .no_proxy()
+            .default_headers(default_headers)
             .build()
             .map_err(|error| ClientError::Transport(error.to_string()))?;
         Ok(Self {

@@ -9,7 +9,7 @@ use std::time::Duration;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, broadcast, watch};
 
 use super::ApiError;
-use crate::config::ConfigOverrides;
+use crate::config::{ConfigOverrides, RuntimeConfigPatch};
 use crate::harness::HarnessEnv;
 use crate::{Decision, Hub, HubConfig, HubError, Notifier, TimelineEvent, git_ops::GitPhaseEngine};
 
@@ -110,10 +110,11 @@ pub struct EventBus {
 
 /// Client kinds that may open `GET /api/events?client=<kind>`. Missing or
 /// unknown values normalize to `Other`; the per-client status object always
-/// carries all six keys.
+/// carries all seven keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SseClientKind {
     DshBridge,
+    PiBridge,
     Dashboard,
     Panel,
     Wait,
@@ -122,8 +123,9 @@ pub enum SseClientKind {
 }
 
 impl SseClientKind {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::DshBridge,
+        Self::PiBridge,
         Self::Dashboard,
         Self::Panel,
         Self::Wait,
@@ -134,6 +136,7 @@ impl SseClientKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::DshBridge => "dsh_bridge",
+            Self::PiBridge => "pi_bridge",
             Self::Dashboard => "dashboard",
             Self::Panel => "panel",
             Self::Wait => "wait",
@@ -157,6 +160,7 @@ impl SseClientKind {
         };
         match raw.trim().to_ascii_lowercase().as_str() {
             "dsh_bridge" => Self::DshBridge,
+            "pi_bridge" => Self::PiBridge,
             "dashboard" => Self::Dashboard,
             "panel" => Self::Panel,
             "wait" => Self::Wait,
@@ -168,7 +172,7 @@ impl SseClientKind {
 
 #[derive(Debug)]
 struct SseClientCounts {
-    counts: [AtomicUsize; 6],
+    counts: [AtomicUsize; SseClientKind::ALL.len()],
     snapshot: watch::Sender<SubscriberSnapshot>,
 }
 
@@ -208,7 +212,7 @@ impl SseClientCounts {
             .sum()
     }
 
-    /// Recompute the six-kind breakdown, publish it to snapshot watchers and
+    /// Recompute the seven-kind breakdown, publish it to snapshot watchers and
     /// return it. The total is derived from the same read, so
     /// `sse_subscribers` always equals the sum of `sse_subscribers_by_client`.
     fn publish_snapshot(&self) -> SubscriberSnapshot {
@@ -286,14 +290,14 @@ impl EventBus {
         )
     }
 
-    /// Number of live SSE subscribers across all six client kinds. It always
+    /// Number of live SSE subscribers across all seven client kinds. It always
     /// equals the sum of [`Self::subscriber_count_by_client`] and the
     /// `sse_subscribers` field of [`Self::subscribe_snapshot`].
     pub fn subscriber_count(&self) -> usize {
         self.clients.total()
     }
 
-    /// Live SSE subscriber count per normalized client kind. All six keys are
+    /// Live SSE subscriber count per normalized client kind. All seven keys are
     /// always present, including zero counters.
     pub fn subscriber_count_by_client(&self) -> SseSubscribersByClient {
         self.clients.counts_by_client()
@@ -533,6 +537,29 @@ impl AppState {
         &self.inner.options
     }
 
+    /// Persist the runtime-editable handoff thresholds through the writer hub
+    /// and refresh every read-pool connection's in-memory config so
+    /// `GET /api/config` and `should_rotate` observe the change immediately.
+    pub(crate) async fn update_runtime_config(
+        &self,
+        patch: RuntimeConfigPatch,
+    ) -> Result<HubConfig, ApiError> {
+        self.blocking(move |state| {
+            let config = {
+                let mut hub = state.hub()?;
+                hub.apply_runtime_config(&patch).map_err(ApiError::from)?
+            };
+            for read in &state.inner.reads {
+                let mut hub = read
+                    .lock()
+                    .map_err(|_| ApiError::internal("read state lock is poisoned"))?;
+                hub.config = config.clone();
+            }
+            Ok(config)
+        })
+        .await
+    }
+
     pub(crate) fn db_path(&self) -> &Path {
         &self.inner.db_path
     }
@@ -600,8 +627,8 @@ mod tests {
         let empty = bus.subscriber_count_by_client();
         assert_eq!(
             empty.len(),
-            6,
-            "all six client kinds must always be present"
+            7,
+            "all seven client kinds must always be present"
         );
         for kind in SseClientKind::ALL {
             assert_eq!(empty.get(kind.as_str()), Some(&0));
@@ -617,6 +644,11 @@ mod tests {
             SseClientKind::DshBridge
         );
         assert_eq!(
+            SseClientKind::normalize(Some(" PI_BRIDGE ")),
+            SseClientKind::PiBridge
+        );
+        assert_eq!(SseClientKind::PiBridge.as_str(), "pi_bridge");
+        assert_eq!(
             SseClientKind::normalize(Some("mystery-client")),
             SseClientKind::Other
         );
@@ -631,7 +663,7 @@ mod tests {
         assert_eq!(counts["dsh_bridge"], 1);
         assert_eq!(counts["dashboard"], 1);
         assert_eq!(counts["other"], 1);
-        for unused in ["panel", "wait", "desktop"] {
+        for unused in ["panel", "wait", "desktop", "pi_bridge"] {
             assert_eq!(counts[unused], 0, "{unused} must stay zero");
         }
         assert_eq!(counts.values().sum::<usize>(), 3);
@@ -648,8 +680,29 @@ mod tests {
         drop(unknown_receiver);
         assert_eq!(bus.subscriber_count(), 0);
         let after = bus.subscriber_count_by_client();
-        assert_eq!(after.len(), 6);
+        assert_eq!(after.len(), 7);
         assert!(after.values().all(|count| *count == 0), "{after:?}");
+    }
+
+    #[test]
+    fn pi_bridge_client_is_tracked_separately_from_dsh_bridge() {
+        let bus = EventBus::new(8);
+        let (pi_guard, pi_receiver) = bus.subscribe_as(SseClientKind::PiBridge);
+        let counts = bus.subscriber_count_by_client();
+        assert_eq!(counts.len(), 7);
+        assert_eq!(counts["pi_bridge"], 1);
+        assert_eq!(counts["dsh_bridge"], 0);
+        assert_eq!(counts["other"], 0);
+        assert_eq!(bus.subscriber_count(), 1);
+        assert_eq!(
+            SseClientKind::normalize(Some("pi_bridge")),
+            SseClientKind::PiBridge
+        );
+
+        drop(pi_guard);
+        drop(pi_receiver);
+        assert_eq!(bus.subscriber_count(), 0);
+        assert_eq!(bus.subscriber_count_by_client()["pi_bridge"], 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -659,7 +712,7 @@ mod tests {
 
         let initial = snapshots.borrow_and_update().clone();
         assert_eq!(initial.sse_subscribers, 0);
-        assert_eq!(initial.sse_subscribers_by_client.len(), 6);
+        assert_eq!(initial.sse_subscribers_by_client.len(), 7);
         assert!(
             initial
                 .sse_subscribers_by_client
@@ -688,7 +741,14 @@ mod tests {
         let connected = snapshots.borrow_and_update().clone();
         assert_eq!(connected.sse_subscribers, 1);
         assert_eq!(connected.sse_subscribers_by_client["dsh_bridge"], 1);
-        for unused in ["dashboard", "panel", "wait", "desktop", "other"] {
+        for unused in [
+            "pi_bridge",
+            "dashboard",
+            "panel",
+            "wait",
+            "desktop",
+            "other",
+        ] {
             assert_eq!(
                 connected.sse_subscribers_by_client[unused], 0,
                 "{unused} must stay zero"
@@ -766,7 +826,7 @@ mod tests {
             "read waited for the writer lock: {:?}",
             started.elapsed()
         );
-        assert_eq!(summary.storage.schema_version, 4);
+        assert_eq!(summary.storage.schema_version, 6);
         holding_writer
             .await
             .expect("join writer")

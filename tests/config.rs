@@ -11,6 +11,7 @@ fn custom_config() -> HubConfig {
         max_review_rounds: 8,
         max_gate_retries: 9,
         max_conflict_retries: 2,
+        max_architect_interventions: 6,
         handoff_token_threshold: 123_456,
         handoff_round_threshold: 4,
         stall_timeout_minutes: 13,
@@ -24,6 +25,7 @@ fn custom_toml() -> String {
         "max_review_rounds = 8",
         "max_gate_retries = 9",
         "max_conflict_retries = 2",
+        "max_architect_interventions = 6",
         "handoff_token_threshold = 123456",
         "handoff_round_threshold = 4",
         "stall_timeout_minutes = 13",
@@ -38,6 +40,7 @@ fn custom_overrides() -> ConfigOverrides {
         max_review_rounds: Some(8),
         max_gate_retries: Some(9),
         max_conflict_retries: Some(2),
+        max_architect_interventions: Some(6),
         handoff_token_threshold: Some(123_456),
         handoff_round_threshold: Some(4),
         stall_timeout_minutes: Some(13),
@@ -52,6 +55,7 @@ fn defaults_match_spec_and_serde_fills_missing_fields() {
     assert_eq!(config.max_review_rounds, 3);
     assert_eq!(config.max_gate_retries, 3);
     assert_eq!(config.max_conflict_retries, 1);
+    assert_eq!(config.max_architect_interventions, 2);
     assert_eq!(config.handoff_token_threshold, 400_000);
     assert_eq!(config.handoff_round_threshold, 3);
     assert_eq!(config.stall_timeout_minutes, 25);
@@ -62,6 +66,7 @@ fn defaults_match_spec_and_serde_fills_missing_fields() {
         serde_json::from_str(r#"{"max_concurrency": 5}"#).expect("partial serde config");
     assert_eq!(decoded.max_concurrency, 5);
     assert_eq!(decoded.max_review_rounds, 3);
+    assert_eq!(decoded.max_architect_interventions, 2);
     assert_eq!(decoded.handoff_token_threshold, 400_000);
     assert_eq!(decoded.stall_timeout_minutes, 25);
 }
@@ -83,6 +88,10 @@ fn zero_thresholds_are_rejected() {
         },
         HubConfig {
             max_conflict_retries: 0,
+            ..HubConfig::default()
+        },
+        HubConfig {
+            max_architect_interventions: 0,
             ..HubConfig::default()
         },
         HubConfig {
@@ -108,7 +117,7 @@ fn zero_thresholds_are_rejected() {
 }
 
 #[test]
-fn config_file_overrides_all_eight_thresholds_in_toml_and_json() {
+fn config_file_overrides_all_nine_thresholds_in_toml_and_json() {
     let directory = tempfile::tempdir().expect("tempdir");
     let toml_path = directory.path().join("agent-hub.toml");
     std::fs::write(&toml_path, custom_toml()).expect("write toml config");
@@ -124,6 +133,7 @@ fn config_file_overrides_all_eight_thresholds_in_toml_and_json() {
             "max_review_rounds": 8,
             "max_gate_retries": 9,
             "max_conflict_retries": 2,
+            "max_architect_interventions": 6,
             "handoff_token_threshold": 123456,
             "handoff_round_threshold": 4,
             "stall_timeout_minutes": 13,
@@ -150,8 +160,8 @@ fn config_file_overrides_all_eight_thresholds_in_toml_and_json() {
 }
 
 #[test]
-fn environment_overrides_all_eight_thresholds_and_config_path() {
-    let values = [7_u64, 8, 9, 2, 123_456, 4, 13, 5];
+fn environment_overrides_all_nine_thresholds_and_config_path() {
+    let values = [7_u64, 8, 9, 2, 6, 123_456, 4, 13, 5];
     let env: HashMap<String, String> = ENV_NAMES
         .iter()
         .zip(values)
@@ -226,7 +236,7 @@ fn cli_overrides_cover_every_threshold_without_a_file() {
 }
 
 #[test]
-fn serve_cli_flags_cover_all_eight_thresholds() {
+fn serve_cli_flags_cover_all_nine_thresholds() {
     let cli = Cli::try_parse_from([
         "agent-hub",
         "serve",
@@ -240,6 +250,8 @@ fn serve_cli_flags_cover_all_eight_thresholds() {
         "9",
         "--max-conflict-retries",
         "2",
+        "--max-architect-interventions",
+        "6",
         "--handoff-token-threshold",
         "123456",
         "--handoff-round-threshold",

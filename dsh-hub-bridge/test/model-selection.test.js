@@ -139,3 +139,81 @@ test('agent creation still works when the default model service is unavailable',
     await ctx.dispose()
   }
 })
+
+test('top-level reasoningEffort overrides the default selection when model is null for create and resume', async () => {
+  const ctx = createFakeCordis()
+  ctx.agentDefaultModel = { currentSelection: () => SELECTION }
+  const service = new DshSessionService({
+    ctx,
+    config: { model: null, reasoningEffort: 'high' },
+    randomUUID: () => '00000000-0000-4000-8000-000000000004',
+    logger: silentLogger(),
+  })
+  try {
+    await service.createSession({
+      id: 11,
+      code: 'WP-DEFAULT-EFFORT',
+      title: '默认模型覆盖思考深度',
+      worktree_path: 'D:\\tmp\\wt-effort',
+    })
+    const create = ctx.calls.find(
+      (call) => call.service === 'agents' && call.method === 'create',
+    )
+    assert.deepEqual(create.options.agentOptions, {
+      provider: 'magpie',
+      model: 'group/deepseek-flash',
+      reasoningEffort: 'high',
+    })
+
+    await service.resume('hub-wp-11-existing')
+    const resume = ctx.calls.find(
+      (call) => call.service === 'agents' && call.method === 'resume',
+    )
+    assert.deepEqual(resume.agentOptions, {
+      provider: 'magpie',
+      model: 'group/deepseek-flash',
+      reasoningEffort: 'high',
+    })
+
+    // Clearing the override returns to the profile selection's own effort.
+    service.config = { model: null, reasoningEffort: null }
+    await service.resume('hub-wp-11-existing')
+    const fallbackResume = ctx.calls
+      .filter((call) => call.service === 'agents' && call.method === 'resume')
+      .at(-1)
+    assert.deepEqual(fallbackResume.agentOptions, SELECTION)
+  } finally {
+    await ctx.dispose()
+  }
+})
+
+test('explicit model override ignores the top-level reasoningEffort', async () => {
+  const ctx = createFakeCordis()
+  ctx.agentDefaultModel = { currentSelection: () => SELECTION }
+  const service = new DshSessionService({
+    ctx,
+    config: {
+      model: normalizeModel({ provider: 'magpie', model: 'group/deepseek-pro' }),
+      reasoningEffort: 'max',
+    },
+    randomUUID: () => '00000000-0000-4000-8000-000000000005',
+    logger: silentLogger(),
+  })
+  try {
+    await service.createSession({
+      id: 12,
+      code: 'WP-EXPLICIT-MODEL',
+      title: '显式模型忽略顶层覆盖',
+      worktree_path: 'D:\\tmp\\wt-explicit',
+    })
+    const create = ctx.calls.find(
+      (call) => call.service === 'agents' && call.method === 'create',
+    )
+    assert.deepEqual(create.options.agentOptions, {
+      provider: 'magpie',
+      model: 'group/deepseek-pro',
+    })
+  } finally {
+    await ctx.dispose()
+  }
+})

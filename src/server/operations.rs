@@ -79,15 +79,24 @@ async fn repo_path_for_initiative(
         .await
 }
 
-pub(crate) async fn claim(state: &AppState, work_package_id: i64) -> Result<WorkPackage, ApiError> {
+pub(crate) async fn claim(
+    state: &AppState,
+    work_package_id: i64,
+    harness: Option<&str>,
+) -> Result<WorkPackage, ApiError> {
     let repo_path = repo_path_for_package(state, work_package_id).await?;
     let _repo_guard = state.acquire_repo_lock(&repo_path).await;
+    let harness = harness.map(str::to_owned);
     state
-        .blocking(move |state| claim_locked(&state, work_package_id))
+        .blocking(move |state| claim_locked(&state, work_package_id, harness.as_deref()))
         .await
 }
 
-fn claim_locked(state: &AppState, work_package_id: i64) -> Result<WorkPackage, ApiError> {
+fn claim_locked(
+    state: &AppState,
+    work_package_id: i64,
+    harness: Option<&str>,
+) -> Result<WorkPackage, ApiError> {
     let (initiative, package) = {
         let hub = state.hub()?;
         let package = hub.get_work_package(work_package_id)?;
@@ -139,7 +148,7 @@ fn claim_locked(state: &AppState, work_package_id: i64) -> Result<WorkPackage, A
             worktree_path.as_ref(),
             &prepared.branch_name,
         )?;
-        match hub.claim_work_package(work_package_id) {
+        match hub.claim_work_package_with_harness(work_package_id, harness) {
             Ok(claimed) => Ok(claimed),
             Err(error) => {
                 let _ = hub.clear_worktree(work_package_id);

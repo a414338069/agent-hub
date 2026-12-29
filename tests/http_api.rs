@@ -98,6 +98,10 @@ async fn http_lifecycle_wires_real_git_sessions_handoffs_and_completion() {
     assert_eq!(status, StatusCode::OK, "{claimed}");
     assert_eq!(claimed["status"], "IN_DEV");
     assert!(
+        claimed["claimed_harness"].is_null(),
+        "empty claim body keeps claimed_harness NULL: {claimed}"
+    );
+    assert!(
         claimed["branch_name"]
             .as_str()
             .unwrap()
@@ -544,6 +548,7 @@ async fn status_reports_sse_subscribers_by_client_and_releases_slots_on_disconne
     let http = &server.http;
     let kinds = [
         "dsh_bridge",
+        "pi_bridge",
         "dashboard",
         "panel",
         "wait",
@@ -559,8 +564,8 @@ async fn status_reports_sse_subscribers_by_client_and_releases_slots_on_disconne
         .expect("sse_subscribers_by_client object");
     assert_eq!(
         empty.len(),
-        6,
-        "all six client kinds must always be present"
+        7,
+        "all seven client kinds must always be present"
     );
     for kind in kinds {
         assert_eq!(empty.get(kind), Some(&json!(0)), "{kind} must start at 0");
@@ -568,6 +573,7 @@ async fn status_reports_sse_subscribers_by_client_and_releases_slots_on_disconne
 
     // Known kinds, mixed-case spelling, an unknown value and a missing value.
     let bridge = open_sse(http, "/api/events?client=dsh_bridge", None).await;
+    let pi_bridge = open_sse(http, "/api/events?client=pi_bridge", None).await;
     let dashboard = open_sse(http, "/api/events?client=Dashboard", None).await;
     let panel = open_sse(http, "/api/events?client=panel", None).await;
     let wait = open_sse(http, "/api/events?client=wait", None).await;
@@ -578,14 +584,18 @@ async fn status_reports_sse_subscribers_by_client_and_releases_slots_on_disconne
     let (status, connected) = http.get("/api/status").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        connected["sse_subscribers"], 7,
+        connected["sse_subscribers"], 8,
         "total must stay compatible"
     );
     let by_client = connected["sse_subscribers_by_client"]
         .as_object()
         .expect("by-client counts while connected");
-    assert_eq!(by_client.len(), 6);
+    assert_eq!(by_client.len(), 7);
     assert_eq!(by_client["dsh_bridge"], 1);
+    assert_eq!(
+        by_client["pi_bridge"], 1,
+        "pi_bridge is its own SSE client kind"
+    );
     assert_eq!(
         by_client["dashboard"], 1,
         "client kind is normalized case-insensitively"
@@ -602,7 +612,7 @@ async fn status_reports_sse_subscribers_by_client_and_releases_slots_on_disconne
             .values()
             .map(|count| count.as_u64().unwrap())
             .sum::<u64>(),
-        7
+        8
     );
     assert_eq!(
         connected["sse_subscribers"].as_u64(),
@@ -612,10 +622,11 @@ async fn status_reports_sse_subscribers_by_client_and_releases_slots_on_disconne
                 .map(|count| count.as_u64().unwrap())
                 .sum::<u64>()
         ),
-        "sse_subscribers must equal the sum of the six client kinds: {connected}"
+        "sse_subscribers must equal the sum of the seven client kinds: {connected}"
     );
 
     drop(bridge);
+    drop(pi_bridge);
     drop(unknown);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
@@ -623,6 +634,7 @@ async fn status_reports_sse_subscribers_by_client_and_releases_slots_on_disconne
         assert_eq!(status, StatusCode::OK);
         if partial["sse_subscribers"] == 5
             && partial["sse_subscribers_by_client"]["dsh_bridge"] == 0
+            && partial["sse_subscribers_by_client"]["pi_bridge"] == 0
             && partial["sse_subscribers_by_client"]["other"] == 1
         {
             let partial_sum = partial["sse_subscribers_by_client"]
@@ -634,7 +646,7 @@ async fn status_reports_sse_subscribers_by_client_and_releases_slots_on_disconne
             assert_eq!(
                 partial["sse_subscribers"].as_u64(),
                 Some(partial_sum),
-                "sse_subscribers must equal the sum of the six client kinds: {partial}"
+                "sse_subscribers must equal the sum of the seven client kinds: {partial}"
             );
             break;
         }
@@ -658,7 +670,7 @@ async fn status_reports_sse_subscribers_by_client_and_releases_slots_on_disconne
             .as_object()
             .expect("by-client counts after disconnect");
         if after["sse_subscribers"] == 0
-            && counts.len() == 6
+            && counts.len() == 7
             && counts.values().all(|count| count == 0)
         {
             let after_sum = counts
@@ -668,7 +680,7 @@ async fn status_reports_sse_subscribers_by_client_and_releases_slots_on_disconne
             assert_eq!(
                 after["sse_subscribers"].as_u64(),
                 Some(after_sum),
-                "sse_subscribers must equal the sum of the six client kinds: {after}"
+                "sse_subscribers must equal the sum of the seven client kinds: {after}"
             );
             break;
         }
@@ -1377,4 +1389,1182 @@ async fn execution_anomaly_http_marks_error_lead_failed_and_keeps_blocked_lead_a
         .expect("successor session");
     assert_eq!(successor_after["status"], "ACTIVE");
     assert!(successor_after["ended_at"].is_null());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_tier_decision_http_contract_and_mcp_client_isolation() {
+    let repo = GitRepo::new();
+    let server = TestServer::start().await;
+    let http = &server.http;
+    let repo_path = repo.repo.to_string_lossy().into_owned();
+    let initiative = create_locked_initiative(http, &repo_path).await;
+    let initiative_id = initiative["id"].as_i64().unwrap();
+    let package = add_work_package(http, initiative_id, "TIER-HTTP").await;
+    let package_id = package["id"].as_i64().unwrap();
+    let _ = claim_and_commit(http, &repo, &package).await;
+
+    let escalate_path = format!("/api/work-packages/{package_id}/escalate");
+    let (status, human) = http
+        .post(
+            &escalate_path,
+            Some(json!({
+                "kind": "blueprint_boundary",
+                "seat": "lead",
+                "background": "蓝图未覆盖该边界",
+                "options": ["扩展蓝图", "取消工作包"],
+                "architect_advice": "请主人裁定",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{human}");
+    assert_eq!(human["owner_tier"], "HUMAN");
+    assert_eq!(human["trigger_source"], "blueprint_boundary");
+    assert!(human["escalated_from_tier"].is_null());
+    let human_id = human["id"].as_i64().unwrap();
+
+    let (status, listed) = http.get("/api/decisions?owner_tier=HUMAN").await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    let (status, listed_architect) = http.get("/api/decisions?owner_tier=ARCHITECT").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed_architect, json!([]));
+    let (status, invalid) = http.get("/api/decisions?owner_tier=GOD").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+
+    let (status, status_body) = http.get("/api/status").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status_body["decisions"]["open"], 1);
+    assert_eq!(status_body["decisions"]["resolved"], 0);
+    assert_eq!(status_body["decisions"]["open_human"], 1);
+    assert_eq!(status_body["decisions"]["open_architect"], 0);
+
+    // The mcp-architect client is hard-rejected on the owner route.
+    let response = http
+        .client
+        .post(http.url(&format!("/api/decisions/{human_id}/resolve")))
+        .header("X-Agent-Hub-Client", "mcp-architect")
+        .json(&json!({"action": "DIRECTIVE", "comment": "MCP 越权"}))
+        .send()
+        .await
+        .expect("mcp resolve request");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body: Value = response.json().await.expect("error body");
+    assert_eq!(body["error"]["code"], "forbidden");
+    let (_, still_open) = http
+        .get(&format!("/api/work-packages/{package_id}"))
+        .await;
+    assert_eq!(still_open["status"], "BLOCKED_ON_HUMAN");
+
+    // The architect route cannot touch HUMAN-tier decisions.
+    let (status, rejected) = http
+        .post(
+            &format!("/api/decisions/{human_id}/architect-resolve"),
+            Some(json!({"action": "RESET_RETRIES_AND_CONTINUE", "comment": "越权"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{rejected}");
+
+    let (status, resolved) = http
+        .post(
+            &format!("/api/decisions/{human_id}/resolve"),
+            Some(json!({"action": "DIRECTIVE", "comment": "按原方案继续"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{resolved}");
+    assert_eq!(resolved["status"], "RESOLVED");
+    assert_eq!(resolved["resolved_by"], "owner");
+
+    // A technical execution error is routed to the ARCHITECT tier over HTTP.
+    let (status, decision) = http
+        .post(
+            &escalate_path,
+            Some(json!({
+                "kind": "execution_anomaly",
+                "anomaly": "error",
+                "detail": "stream aborted",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{decision}");
+    assert_eq!(decision["owner_tier"], "ARCHITECT");
+    assert_eq!(decision["trigger_source"], "execution_anomaly_error");
+    assert_eq!(decision["raw_evidence"], "stream aborted");
+    let decision_id = decision["id"].as_i64().unwrap();
+
+    let (status, filtered) = http
+        .get("/api/decisions?owner_tier=ARCHITECT&status=OPEN")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{filtered}");
+    assert_eq!(filtered.as_array().unwrap().len(), 1);
+    let (_, status_body) = http.get("/api/status").await;
+    assert_eq!(status_body["decisions"]["open"], 1);
+    assert_eq!(status_body["decisions"]["resolved"], 1);
+    assert_eq!(status_body["decisions"]["open_human"], 0);
+    assert_eq!(status_body["decisions"]["open_architect"], 1);
+
+    // architect-resolve requires a non-empty comment.
+    let (status, bad_comment) = http
+        .post(
+            &format!("/api/decisions/{decision_id}/architect-resolve"),
+            Some(json!({"action": "RESET_RETRIES_AND_CONTINUE", "comment": "   "})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_comment}");
+
+    // The architect route is the allowed channel for the MCP client marker.
+    let response = http
+        .client
+        .post(http.url(&format!(
+            "/api/decisions/{decision_id}/architect-resolve"
+        )))
+        .header("X-Agent-Hub-Client", "mcp-architect")
+        .json(&json!({
+            "action": "RESET_RETRIES_AND_CONTINUE",
+            "comment": "按指引修复后继续",
+        }))
+        .send()
+        .await
+        .expect("architect resolve request");
+    assert_eq!(response.status(), StatusCode::OK);
+    let resolved: Value = response.json().await.expect("resolved decision");
+    assert_eq!(resolved["status"], "RESOLVED");
+    assert_eq!(resolved["resolved_by"], "architect");
+    let (_, package_after) = http
+        .get(&format!("/api/work-packages/{package_id}"))
+        .await;
+    assert_eq!(package_after["status"], "IN_DEV");
+    assert_eq!(package_after["architect_interventions"], 1);
+
+    // Second technical anomaly (timeout) → ARCHITECT; escalate in place to HUMAN.
+    let (status, decision) = http
+        .post(
+            &escalate_path,
+            Some(json!({
+                "kind": "execution_anomaly",
+                "anomaly": "timeout",
+                "detail": "timed out",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{decision}");
+    assert_eq!(decision["owner_tier"], "ARCHITECT");
+    assert_eq!(decision["trigger_source"], "execution_anomaly_timeout");
+    let decision_id = decision["id"].as_i64().unwrap();
+
+    let (status, escalated) = http
+        .post(
+            &format!("/api/decisions/{decision_id}/escalate"),
+            Some(json!({
+                "human_summary": "执行超时需要人工确认",
+                "impact": "工作包保持阻塞",
+                "why_human": "需要主人决定是否继续",
+                "option_effects": {"继续": "重新执行", "取消": "停止交付"},
+                "options": ["继续", "取消"],
+                "architect_advice": "建议继续",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{escalated}");
+    assert_eq!(escalated["status"], "OPEN");
+    assert_eq!(escalated["owner_tier"], "HUMAN");
+    assert_eq!(escalated["escalated_from_tier"], "ARCHITECT");
+    assert!(escalated["escalated_at"].is_number());
+    assert_eq!(escalated["human_brief"]["summary"], "执行超时需要人工确认");
+    assert_eq!(escalated["human_brief"]["impact"], "工作包保持阻塞");
+    assert_eq!(
+        escalated["human_brief"]["why_human"],
+        "需要主人决定是否继续"
+    );
+    assert_eq!(escalated["human_brief"]["option_effects"]["继续"], "重新执行");
+    assert_eq!(escalated["options"], json!(["继续", "取消"]));
+    assert_eq!(escalated["architect_advice"], "建议继续");
+
+    let (status, timeline) = http
+        .get(&format!("/api/work-packages/{package_id}/timeline"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{timeline}");
+    let has_escalation_event = timeline
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| {
+            event["event_type"] == "decision_escalated_to_human"
+                && event["payload"]["decision_id"] == decision_id
+        });
+    assert!(has_escalation_event, "missing escalation event: {timeline}");
+
+    // After escalation the architect route is forbidden.
+    let (status, forbidden) = http
+        .post(
+            &format!("/api/decisions/{decision_id}/architect-resolve"),
+            Some(json!({"action": "DIRECTIVE", "comment": "越权"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{forbidden}");
+    let (status, status_body) = http.get("/api/status").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status_body["decisions"]["open"], 1);
+    assert_eq!(status_body["decisions"]["open_human"], 1);
+    assert_eq!(status_body["decisions"]["open_architect"], 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn config_http_patch_persists_and_refreshes_running_thresholds() {
+    let repo = GitRepo::new();
+    let server = TestServer::start().await;
+    let http = &server.http;
+
+    let (status, initial) = http.get("/api/config").await;
+    assert_eq!(status, StatusCode::OK, "{initial}");
+    assert_eq!(initial["handoff_token_threshold"], 400_000);
+    assert_eq!(initial["handoff_round_threshold"], 3);
+    assert_eq!(initial["max_architect_interventions"], 2);
+    assert_eq!(initial["max_concurrency"], 3);
+
+    let repo_path = repo.repo.to_string_lossy().into_owned();
+    let initiative = create_locked_initiative(http, &repo_path).await;
+    let initiative_id = initiative["id"].as_i64().unwrap();
+    let package = add_work_package(http, initiative_id, "CONFIG-HTTP").await;
+    let package_id = package["id"].as_i64().unwrap();
+    let _ = claim_and_commit(http, &repo, &package).await;
+    let sessions_path = format!("/api/work-packages/{package_id}/sessions");
+    let (status, session) = http
+        .post(
+            &sessions_path,
+            Some(json!({
+                "action": "register",
+                "harness": "dsh",
+                "session_id": "cfg-sess",
+                "seat": "lead",
+                "token_used": 120_000,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{session}");
+    // A passing gate increments rounds_in_session to 1.
+    let _ = submit_for_review(http, package_id).await;
+    let (status, listed) = http.get(&sessions_path).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed["should_rotate"], false);
+
+    let patch = |body: Value| {
+        http.client
+            .request(Method::PATCH, http.url("/api/config"))
+            .json(&body)
+    };
+    let response = patch(json!({
+        "handoff_token_threshold": 100_000,
+        "handoff_round_threshold": 5,
+    }))
+    .send()
+    .await
+    .expect("patch config");
+    assert_eq!(response.status(), StatusCode::OK);
+    let patched: Value = response.json().await.unwrap();
+    assert_eq!(patched["handoff_token_threshold"], 100_000);
+    assert_eq!(patched["handoff_round_threshold"], 5);
+    assert_eq!(patched["max_architect_interventions"], 2);
+
+    let (status, current) = http.get("/api/config").await;
+    assert_eq!(status, StatusCode::OK, "{current}");
+    assert_eq!(current["handoff_token_threshold"], 100_000);
+    assert_eq!(current["handoff_round_threshold"], 5);
+    let (_, listed) = http.get(&sessions_path).await;
+    assert_eq!(
+        listed["should_rotate"], true,
+        "PATCH refreshes the running/read-pool HubConfig immediately"
+    );
+
+    // Raising the token threshold leaves rotation to the round threshold.
+    let response = patch(json!({
+        "handoff_token_threshold": 200_000,
+        "handoff_round_threshold": 1,
+    }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let (_, listed) = http.get(&sessions_path).await;
+    assert_eq!(listed["should_rotate"], true, "round threshold is live too");
+
+    let response = patch(json!({"handoff_round_threshold": 2}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let (_, listed) = http.get(&sessions_path).await;
+    assert_eq!(listed["should_rotate"], false);
+
+    for invalid in [
+        json!({"handoff_token_threshold": 0}),
+        json!({"handoff_round_threshold": 0}),
+        json!({"handoff_token_threshold": -1}),
+        json!({"handoff_round_threshold": "4"}),
+        json!({"max_concurrency": 1}),
+    ] {
+        let response = patch(invalid.clone()).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{invalid}");
+    }
+    let (_, still) = http.get("/api/config").await;
+    assert_eq!(still["handoff_token_threshold"], 200_000);
+    assert_eq!(still["handoff_round_threshold"], 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn usage_report_http_upserts_and_aggregates_by_seat_model_and_work_package() {
+    let repo = GitRepo::new();
+    let server = TestServer::start().await;
+    let http = &server.http;
+    let repo_path = repo.repo.to_string_lossy().into_owned();
+    let initiative = create_locked_initiative(http, &repo_path).await;
+    let initiative_id = initiative["id"].as_i64().unwrap();
+    let package_one = add_work_package(http, initiative_id, "USAGE-HTTP-1").await;
+    let package_two = add_work_package(http, initiative_id, "USAGE-HTTP-2").await;
+    let p1 = package_one["id"].as_i64().unwrap();
+    let p2 = package_two["id"].as_i64().unwrap();
+
+    let report = |work_package_id: Option<i64>,
+                  seat: &str,
+                  session_id: &str,
+                  model: &str,
+                  input: u64,
+                  output: u64,
+                  cache_read: u64,
+                  cache_write: u64,
+                  peak: u64,
+                  turns: u64| {
+        json!({
+            "initiative_id": initiative_id,
+            "work_package_id": work_package_id,
+            "seat": seat,
+            "session_id": session_id,
+            "harness": if seat == "lead" { "dsh" } else { "antigravity" },
+            "model": model,
+            "input_tokens": input,
+            "output_tokens": output,
+            "cache_read_tokens": cache_read,
+            "cache_write_tokens": cache_write,
+            "context_peak_tokens": peak,
+            "turns_count": turns,
+            "source": "exact_events",
+        })
+    };
+
+    let (status, first) = http
+        .post(
+            "/api/usage/report",
+            Some(report(Some(p1), "lead", "s1", "m-a", 100, 20, 80, 10, 200, 2)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["seat"], "lead");
+    let first_id = first["id"].as_i64().unwrap();
+    let (status, replaced) = http
+        .post(
+            "/api/usage/report",
+            Some(report(Some(p1), "lead", "s1", "m-a", 150, 30, 80, 10, 250, 3)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{replaced}");
+    assert_eq!(
+        replaced["id"].as_i64().unwrap(),
+        first_id,
+        "same logical key upserts the same row"
+    );
+    assert_eq!(replaced["input_tokens"], 150);
+    assert_eq!(replaced["turns_count"], 3);
+
+    for body in [
+        report(Some(p1), "architect", "s2", "m-b", 40, 5, 60, 0, 120, 1),
+        report(Some(p2), "lead", "s3", "m-a", 50, 10, 0, 0, 50, 1),
+        report(None, "architect", "s2", "m-b", 10, 1, 0, 0, 10, 1),
+    ] {
+        let (status, body) = http.post("/api/usage/report", Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    let (status, usage) = http
+        .get(&format!("/api/initiatives/{initiative_id}/usage"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{usage}");
+    assert_eq!(usage["initiative_id"], initiative_id);
+    assert_eq!(usage["total"]["entries"], 4);
+    assert_eq!(usage["total"]["input_tokens"], 250);
+    assert_eq!(usage["total"]["output_tokens"], 46);
+    assert_eq!(usage["total"]["cache_read_tokens"], 140);
+    assert_eq!(usage["total"]["cache_write_tokens"], 10);
+    assert_eq!(usage["total"]["total_tokens"], 446);
+    assert_eq!(usage["total"]["turns_count"], 6);
+    assert_eq!(usage["total"]["context_peak_tokens"], 250);
+    assert!((usage["total"]["cache_hit_rate"].as_f64().unwrap() - 0.35).abs() < 1e-9);
+
+    assert_eq!(usage["by_seat"]["lead"]["input_tokens"], 200);
+    assert_eq!(usage["by_seat"]["lead"]["turns_count"], 4);
+    assert_eq!(usage["by_seat"]["lead"]["context_peak_tokens"], 250);
+    assert_eq!(usage["by_seat"]["architect"]["input_tokens"], 50);
+    assert_eq!(usage["by_seat"]["architect"]["output_tokens"], 6);
+    assert_eq!(usage["by_seat"]["architect"]["cache_read_tokens"], 60);
+    assert_eq!(usage["by_seat"]["architect"]["turns_count"], 2);
+    assert_eq!(usage["by_seat"]["architect"]["context_peak_tokens"], 120);
+    assert_eq!(usage["by_model"]["m-a"]["input_tokens"], 200);
+    assert_eq!(usage["by_model"]["m-a"]["entries"], 2);
+    assert_eq!(usage["by_model"]["m-b"]["input_tokens"], 50);
+    assert_eq!(usage["initiative_overhead"]["input_tokens"], 10);
+    assert_eq!(usage["initiative_overhead"]["output_tokens"], 1);
+    assert_eq!(usage["initiative_overhead"]["entries"], 1);
+
+    let by_wp = usage["by_work_package"].as_array().expect("by_work_package");
+    assert_eq!(by_wp.len(), 2);
+    let wp1 = by_wp.iter().find(|item| item["work_package_id"] == p1).unwrap();
+    assert_eq!(wp1["work_package_code"], "USAGE-HTTP-1");
+    assert_eq!(wp1["total"]["input_tokens"], 190);
+    assert_eq!(wp1["total"]["output_tokens"], 35);
+    assert_eq!(wp1["total"]["cache_read_tokens"], 140);
+    assert_eq!(wp1["total"]["cache_write_tokens"], 10);
+    assert_eq!(wp1["total"]["turns_count"], 4);
+    assert_eq!(wp1["total"]["context_peak_tokens"], 250);
+    assert_eq!(wp1["total"]["entries"], 2);
+    assert_eq!(wp1["lead"]["input_tokens"], 150);
+    assert_eq!(wp1["architect"]["input_tokens"], 40);
+    assert_eq!(wp1["architect"]["output_tokens"], 5);
+    let wp2 = by_wp.iter().find(|item| item["work_package_id"] == p2).unwrap();
+    assert_eq!(wp2["total"]["input_tokens"], 50);
+    assert_eq!(wp2["total"]["entries"], 1);
+    assert_eq!(wp2["architect"]["entries"], 0);
+
+    // Validation: missing initiative, cross-initiative work package, bad payloads.
+    let (status, missing) = http
+        .post(
+            "/api/usage/report",
+            Some(report(Some(p1), "lead", "s1", "m-a", 1, 1, 0, 0, 1, 1)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "sanity: valid report first");
+    assert_eq!(missing["initiative_id"], initiative_id);
+    let (status, _not_found) = http
+        .get("/api/initiatives/999999/usage")
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, other) = http
+        .post(
+            "/api/initiatives",
+            Some(json!({
+                "title": "other usage initiative",
+                "repo_path": repo_path,
+                "base_branch": "main",
+                "blueprint_markdown": "# other",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{other}");
+    let other_id = other["id"].as_i64().unwrap();
+    let mut cross = report(Some(p1), "lead", "s1", "m-a", 1, 1, 0, 0, 1, 1);
+    cross["initiative_id"] = json!(other_id);
+    let (status, cross_error) = http.post("/api/usage/report", Some(cross)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{cross_error}");
+
+    let mut missing_initiative = report(None, "lead", "s1", "m-a", 1, 1, 0, 0, 1, 1);
+    missing_initiative["initiative_id"] = json!(999_999);
+    let (status, missing_error) = http
+        .post("/api/usage/report", Some(missing_initiative))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{missing_error}");
+
+    let mut empty_session = report(Some(p1), "lead", "s1", "m-a", 1, 1, 0, 0, 1, 1);
+    empty_session["session_id"] = json!("   ");
+    let (status, empty_error) = http.post("/api/usage/report", Some(empty_session)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{empty_error}");
+
+    let mut negative = report(Some(p1), "lead", "s1", "m-a", 1, 1, 0, 0, 1, 1);
+    negative["input_tokens"] = json!(-5);
+    let (status, negative_error) = http.post("/api/usage/report", Some(negative)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{negative_error}");
+
+    // Missing Antigravity logs are reported honestly over HTTP too.
+    let (status, sync) = http
+        .post(
+            "/api/usage/sync-architect",
+            Some(json!({
+                "initiative_id": initiative_id,
+                "conversation_id": "no-such-conversation-id",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{sync}");
+    assert_eq!(sync["collected"], false);
+    assert_eq!(sync["entries_written"], 0);
+    assert_eq!(sync["matched_conversations"], json!([]));
+    assert_eq!(sync["total"]["total_tokens"], 0);
+    assert!(sync["reason"].as_str().is_some_and(|reason| !reason.is_empty()));
+
+    let (status, traversal) = http
+        .post(
+            "/api/usage/sync-architect",
+            Some(json!({
+                "initiative_id": initiative_id,
+                "conversation_id": "../escape",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{traversal}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_rejection_breaker_is_human_only_and_mcp_owner_route_is_403() {
+    let repo = GitRepo::new();
+    let server = TestServer::start().await;
+    let http = &server.http;
+    let repo_path = repo.repo.to_string_lossy().into_owned();
+    let initiative = create_locked_initiative(http, &repo_path).await;
+    let initiative_id = initiative["id"].as_i64().unwrap();
+    let package = add_work_package(http, initiative_id, "REVIEW-403").await;
+    let package_id = package["id"].as_i64().unwrap();
+    let claimed = claim_and_commit(http, &repo, &package).await;
+    let worktree = worktree_path(&claimed);
+
+    let mut final_review = Value::Null;
+    for round in 1..=3_u32 {
+        if round > 1 {
+            repo.write_file(
+                &worktree,
+                &format!("review-round-{round}.txt"),
+                &format!("review round {round}\n"),
+            );
+            repo.commit_all(&worktree, &format!("address review round {round}"));
+        }
+        let _ = submit_for_review(http, package_id).await;
+        let (status, rejected) = http
+            .post(
+                &format!("/api/work-packages/{package_id}/review"),
+                Some(json!({
+                    "decision": "reject",
+                    "comment": format!("审阅打回 {round}：补充证据"),
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{rejected}");
+        assert_eq!(rejected["action"], "rejected");
+        if round < 3 {
+            assert_eq!(rejected["status"], "IN_DEV", "{rejected}");
+            assert!(rejected["decision"].is_null(), "{rejected}");
+        } else {
+            final_review = rejected;
+        }
+    }
+
+    assert_eq!(final_review["status"], "BLOCKED_ON_HUMAN", "{final_review}");
+    assert_eq!(final_review["review_round"], 3, "{final_review}");
+    let decision = &final_review["decision"];
+    assert_eq!(decision["owner_tier"], "HUMAN", "{decision}");
+    assert_eq!(decision["trigger_source"], "review_rejection", "{decision}");
+    let decision_id = decision["id"].as_i64().expect("breaker decision id");
+
+    let (status, listed) = http
+        .get("/api/decisions?status=OPEN&owner_tier=HUMAN")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(listed[0]["id"], decision_id);
+    let (status, listed_architect) = http
+        .get("/api/decisions?status=OPEN&owner_tier=ARCHITECT")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{listed_architect}");
+    assert_eq!(listed_architect, json!([]));
+
+    // The reviewer route cannot resolve a review-rejection breaker.
+    let (status, forbidden) = http
+        .post(
+            &format!("/api/decisions/{decision_id}/architect-resolve"),
+            Some(json!({
+                "action": "RESET_RETRIES_AND_CONTINUE",
+                "comment": "审阅席越权处理审阅打回",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{forbidden}");
+    assert_eq!(forbidden["error"]["code"], "forbidden");
+
+    // The mcp-architect client marker is hard-rejected on the owner route.
+    let response = http
+        .client
+        .post(http.url(&format!("/api/decisions/{decision_id}/resolve")))
+        .header("X-Agent-Hub-Client", "mcp-architect")
+        .json(&json!({
+            "action": "RESET_RETRIES_AND_CONTINUE",
+            "comment": "MCP 越权批主人裁决",
+        }))
+        .send()
+        .await
+        .expect("mcp owner-route request");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body: Value = response.json().await.expect("forbidden body");
+    assert_eq!(body["error"]["code"], "forbidden");
+
+    let (status, still_blocked) = http
+        .get(&format!("/api/work-packages/{package_id}"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{still_blocked}");
+    assert_eq!(still_blocked["status"], "BLOCKED_ON_HUMAN");
+    assert_eq!(still_blocked["architect_interventions"], 0);
+    let (_, status_body) = http.get("/api/status").await;
+    assert_eq!(status_body["decisions"]["open"], 1);
+    assert_eq!(status_body["decisions"]["open_human"], 1);
+    assert_eq!(status_body["decisions"]["open_architect"], 0);
+
+    // Only the owner route can resolve it; reviewer budget stays untouched.
+    let (status, resolved) = http
+        .post(
+            &format!("/api/decisions/{decision_id}/resolve"),
+            Some(json!({
+                "action": "RESET_RETRIES_AND_CONTINUE",
+                "comment": "主人裁定：按新意见继续推进",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{resolved}");
+    assert_eq!(resolved["status"], "RESOLVED");
+    assert_eq!(resolved["resolved_by"], "owner");
+    assert_eq!(resolved["owner_tier"], "HUMAN");
+    let (_, after) = http
+        .get(&format!("/api/work-packages/{package_id}"))
+        .await;
+    assert_eq!(after["status"], "IN_DEV", "{after}");
+    assert_eq!(after["review_round"], 0, "{after}");
+    assert_eq!(after["architect_interventions"], 0, "{after}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v040_e2e_escalation_sse_threshold_sync_and_dual_seat_usage() {
+    let repo = GitRepo::new();
+    let server = TestServer::start().await;
+    let http = &server.http;
+    let repo_path = repo.repo.to_string_lossy().into_owned();
+    let initiative = create_locked_initiative(http, &repo_path).await;
+    let initiative_id = initiative["id"].as_i64().unwrap();
+    let package = add_work_package(http, initiative_id, "V040-E2E").await;
+    let package_id = package["id"].as_i64().unwrap();
+    let _ = claim_and_commit(http, &repo, &package).await;
+
+    // (1) Unified runtime thresholds: GET defaults, PATCH refreshes should_rotate.
+    let (status, initial_config) = http.get("/api/config").await;
+    assert_eq!(status, StatusCode::OK, "{initial_config}");
+    assert_eq!(initial_config["handoff_token_threshold"], 400_000);
+    assert_eq!(initial_config["handoff_round_threshold"], 3);
+    assert_eq!(initial_config["max_architect_interventions"], 2);
+
+    let sessions_path = format!("/api/work-packages/{package_id}/sessions");
+    let (status, session) = http
+        .post(
+            &sessions_path,
+            Some(json!({
+                "action": "register",
+                "harness": "dsh",
+                "session_id": "v040-e2e-lead",
+                "seat": "lead",
+                "token_used": 120_000,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{session}");
+    let (_, listed) = http.get(&sessions_path).await;
+    assert_eq!(listed["should_rotate"], false, "{listed}");
+
+    let patch = |body: Value| {
+        http.client
+            .request(Method::PATCH, http.url("/api/config"))
+            .json(&body)
+    };
+    let response = patch(json!({
+        "handoff_token_threshold": 100_000,
+        "handoff_round_threshold": 5,
+    }))
+    .send()
+    .await
+    .expect("patch config");
+    assert_eq!(response.status(), StatusCode::OK);
+    let patched: Value = response.json().await.unwrap();
+    assert_eq!(patched["handoff_token_threshold"], 100_000);
+    assert_eq!(patched["handoff_round_threshold"], 5);
+    let (_, listed) = http.get(&sessions_path).await;
+    assert_eq!(
+        listed["should_rotate"], true,
+        "the bridge/shared threshold change must immediately refresh should_rotate: {listed}"
+    );
+    let response = patch(json!({"handoff_token_threshold": 400_000})).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let (_, listed) = http.get(&sessions_path).await;
+    assert_eq!(listed["should_rotate"], false, "{listed}");
+    let response = patch(json!({"handoff_token_threshold": 0})).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    // (2) Dual-seat token ledger: report both seats + overhead, then aggregate.
+    let report = |work_package_id: Option<i64>,
+                  seat: &str,
+                  session_id: &str,
+                  model: &str,
+                  input: u64,
+                  output: u64,
+                  cache_read: u64,
+                  cache_write: u64,
+                  peak: u64,
+                  turns: u64| {
+        json!({
+            "initiative_id": initiative_id,
+            "work_package_id": work_package_id,
+            "seat": seat,
+            "session_id": session_id,
+            "harness": if seat == "lead" { "dsh" } else { "antigravity" },
+            "model": model,
+            "input_tokens": input,
+            "output_tokens": output,
+            "cache_read_tokens": cache_read,
+            "cache_write_tokens": cache_write,
+            "context_peak_tokens": peak,
+            "turns_count": turns,
+            "source": if seat == "lead" { "exact_events" } else { "transcript" },
+        })
+    };
+    for body in [
+        report(
+            Some(package_id),
+            "lead",
+            "v040-e2e-lead",
+            "lead-model",
+            100,
+            20,
+            80,
+            10,
+            200,
+            2,
+        ),
+        report(
+            Some(package_id),
+            "architect",
+            "v040-e2e-arch",
+            "arch-model",
+            40,
+            5,
+            60,
+            0,
+            120,
+            1,
+        ),
+        report(
+            None,
+            "architect",
+            "v040-e2e-arch",
+            "arch-model",
+            10,
+            1,
+            0,
+            0,
+            10,
+            1,
+        ),
+    ] {
+        let (status, entry) = http.post("/api/usage/report", Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{entry}");
+    }
+    let (status, usage) = http
+        .get(&format!("/api/initiatives/{initiative_id}/usage"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{usage}");
+    assert_eq!(usage["total"]["entries"], 3, "{usage}");
+    assert_eq!(usage["total"]["input_tokens"], 150);
+    assert_eq!(usage["total"]["output_tokens"], 26);
+    assert_eq!(usage["total"]["cache_read_tokens"], 140);
+    assert_eq!(usage["total"]["cache_write_tokens"], 10);
+    assert_eq!(usage["total"]["total_tokens"], 326);
+    assert_eq!(usage["total"]["turns_count"], 4);
+    assert_eq!(usage["total"]["context_peak_tokens"], 200);
+    let expected_rate = 140.0 / (150.0 + 140.0 + 10.0);
+    assert!(
+        (usage["total"]["cache_hit_rate"].as_f64().unwrap() - expected_rate).abs() < 1e-9,
+        "{usage}"
+    );
+    assert_eq!(usage["by_seat"]["lead"]["total_tokens"], 210);
+    assert_eq!(usage["by_seat"]["lead"]["turns_count"], 2);
+    assert_eq!(usage["by_seat"]["lead"]["context_peak_tokens"], 200);
+    assert_eq!(usage["by_seat"]["architect"]["total_tokens"], 116);
+    assert_eq!(usage["by_seat"]["architect"]["output_tokens"], 6);
+    assert_eq!(usage["by_seat"]["architect"]["cache_read_tokens"], 60);
+    assert_eq!(usage["by_seat"]["architect"]["context_peak_tokens"], 120);
+    assert_eq!(usage["by_model"]["lead-model"]["total_tokens"], 210);
+    assert_eq!(usage["by_model"]["arch-model"]["total_tokens"], 116);
+    assert_eq!(usage["initiative_overhead"]["total_tokens"], 11);
+    assert_eq!(usage["initiative_overhead"]["entries"], 1);
+    let by_wp = usage["by_work_package"].as_array().expect("by_work_package");
+    assert_eq!(by_wp.len(), 1, "{usage}");
+    assert_eq!(by_wp[0]["work_package_id"], package_id);
+    assert_eq!(by_wp[0]["total"]["input_tokens"], 140);
+    assert_eq!(by_wp[0]["total"]["output_tokens"], 25);
+    assert_eq!(by_wp[0]["lead"]["input_tokens"], 100);
+    assert_eq!(by_wp[0]["architect"]["input_tokens"], 40);
+
+    // Missing Antigravity transcripts are reported honestly, never fabricated.
+    let (status, sync) = http
+        .post(
+            "/api/usage/sync-architect",
+            Some(json!({
+                "initiative_id": initiative_id,
+                "conversation_id": "v040-missing-transcript",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{sync}");
+    assert_eq!(sync["collected"], false);
+    assert_eq!(sync["entries_written"], 0);
+    assert_eq!(sync["total"]["total_tokens"], 0);
+
+    // (3) Technical error -> ARCHITECT tier; in-place escalation refreshes
+    // status counts, tier-filtered lists, and dashboard/panel SSE streams.
+    let (status, decision) = http
+        .post(
+            &format!("/api/work-packages/{package_id}/escalate"),
+            Some(json!({
+                "kind": "execution_anomaly",
+                "anomaly": "error",
+                "detail": "构建环境临时故障",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{decision}");
+    assert_eq!(decision["owner_tier"], "ARCHITECT", "{decision}");
+    assert_eq!(decision["trigger_source"], "execution_anomaly_error");
+    let decision_id = decision["id"].as_i64().unwrap();
+    let (_, before) = http.get("/api/status").await;
+    assert_eq!(before["decisions"]["open_architect"], 1);
+    assert_eq!(before["decisions"]["open_human"], 0);
+    let latest = before["latest_event_id"].as_i64().expect("timeline cursor");
+    let mut dashboard = open_sse(
+        http,
+        &format!("/api/events?client=dashboard&after_id={latest}"),
+        None,
+    )
+    .await;
+    let mut panel = open_sse(
+        http,
+        &format!("/api/events?client=panel&after_id={latest}"),
+        None,
+    )
+    .await;
+
+    let (status, escalated) = http
+        .post(
+            &format!("/api/decisions/{decision_id}/escalate"),
+            Some(json!({
+                "human_summary": "构建环境临时故障，需要主人确认是否继续",
+                "impact": "工作包保持阻塞，修复后才能继续交付",
+                "why_human": "需要主人决定是否修复环境或取消工作包",
+                "options": ["修复环境后继续", "取消工作包"],
+                "architect_advice": "建议修复环境后继续",
+                "option_effects": {
+                    "修复环境后继续": "恢复推进",
+                    "取消工作包": "停止交付",
+                },
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{escalated}");
+    assert_eq!(escalated["status"], "OPEN");
+    assert_eq!(escalated["owner_tier"], "HUMAN");
+    assert_eq!(escalated["escalated_from_tier"], "ARCHITECT");
+    assert_eq!(escalated["human_brief"]["summary"], "构建环境临时故障，需要主人确认是否继续");
+    assert_eq!(escalated["human_brief"]["option_effects"]["修复环境后继续"], "恢复推进");
+
+    for (label, stream) in [("dashboard", &mut dashboard), ("panel", &mut panel)] {
+        let event = loop {
+            let event = stream.next_event(Duration::from_secs(3)).await;
+            if event["event_type"] == "decision_escalated_to_human" {
+                break event;
+            }
+        };
+        assert_eq!(event["work_package_id"], json!(package_id), "{label}: {event}");
+        assert_eq!(event["actor"], "architect", "{label}: {event}");
+        assert_eq!(event["payload"]["decision_id"], json!(decision_id));
+        assert_eq!(event["payload"]["owner_tier"], "HUMAN");
+        assert_eq!(event["payload"]["escalated_from_tier"], "ARCHITECT");
+        assert_eq!(
+            event["payload"]["human_brief"]["summary"],
+            "构建环境临时故障，需要主人确认是否继续"
+        );
+    }
+
+    let (_, after) = http.get("/api/status").await;
+    assert_eq!(after["decisions"]["open"], 1, "{after}");
+    assert_eq!(after["decisions"]["open_human"], 1, "{after}");
+    assert_eq!(after["decisions"]["open_architect"], 0, "{after}");
+    let (status, human_list) = http
+        .get("/api/decisions?status=OPEN&owner_tier=HUMAN")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{human_list}");
+    assert_eq!(human_list.as_array().unwrap().len(), 1);
+    assert_eq!(human_list[0]["id"], decision_id);
+    let (status, architect_list) = http
+        .get("/api/decisions?status=OPEN&owner_tier=ARCHITECT")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{architect_list}");
+    assert_eq!(architect_list, json!([]));
+    let (status, blocked) = http
+        .post(
+            &format!("/api/decisions/{decision_id}/architect-resolve"),
+            Some(json!({
+                "action": "RESET_RETRIES_AND_CONTINUE",
+                "comment": "升级后审阅席不得再处理",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{blocked}");
+}
+
+async fn claimed_event(http: &TestHttp, work_package_id: i64) -> Value {
+    let (status, events) = http
+        .get(&format!("/api/work-packages/{work_package_id}/timeline"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{events}");
+    events
+        .as_array()
+        .expect("timeline array")
+        .iter()
+        .find(|event| event["event_type"] == json!("work_package_claimed"))
+        .unwrap_or_else(|| panic!("missing work_package_claimed event: {events}"))
+        .clone()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claim_accepts_optional_harness_and_records_attribution_in_event_payload() {
+    let repo = GitRepo::new();
+    let server = TestServer::start().await;
+    let http = &server.http;
+    let repo_path = repo.repo.to_string_lossy().into_owned();
+
+    // First initiative: explicit attributions from the two delivery bridges.
+    let initiative = create_locked_initiative(http, &repo_path).await;
+    let initiative_id = initiative["id"].as_i64().unwrap();
+    let pi_pkg = add_work_package(http, initiative_id, "CLAIM-PI").await;
+    let dsh_pkg = add_work_package(http, initiative_id, "CLAIM-DSH").await;
+
+    let pi_id = pi_pkg["id"].as_i64().unwrap();
+    let (status, claimed_pi) = http
+        .post(
+            &format!("/api/work-packages/{pi_id}/claim"),
+            Some(json!({"harness": "  pi_agent  "})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{claimed_pi}");
+    assert_eq!(claimed_pi["status"], "IN_DEV");
+    assert_eq!(
+        claimed_pi["claimed_harness"],
+        json!("pi_agent"),
+        "harness is trimmed and persisted on the work package"
+    );
+    let event = claimed_event(http, pi_id).await;
+    assert_eq!(
+        event["payload"]["harness"],
+        json!("pi_agent"),
+        "work_package_claimed payload records the claiming harness: {event}"
+    );
+    assert_eq!(event["payload"]["from"], json!("READY_FOR_DEV"));
+    assert_eq!(event["payload"]["to"], json!("IN_DEV"));
+    let (status, fetched) = http.get(&format!("/api/work-packages/{pi_id}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fetched["claimed_harness"], json!("pi_agent"));
+
+    let dsh_id = dsh_pkg["id"].as_i64().unwrap();
+    let (status, claimed_dsh) = http
+        .post(
+            &format!("/api/work-packages/{dsh_id}/claim"),
+            Some(json!({"harness": "dsh_desktop"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{claimed_dsh}");
+    assert_eq!(claimed_dsh["claimed_harness"], json!("dsh_desktop"));
+    let event = claimed_event(http, dsh_id).await;
+    assert_eq!(event["payload"]["harness"], json!("dsh_desktop"));
+
+    // Second initiative: backward-compatible bodies without a harness value.
+    let second = create_locked_initiative(http, &repo_path).await;
+    let second_id = second["id"].as_i64().unwrap();
+    let empty_pkg = add_work_package(http, second_id, "CLAIM-NOBODY").await;
+    let null_pkg = add_work_package(http, second_id, "CLAIM-NULL").await;
+    let blank_pkg = add_work_package(http, second_id, "CLAIM-BLANK").await;
+
+    for (package, body, label) in [
+        (&empty_pkg, None, "empty body"),
+        (&null_pkg, Some(json!({"harness": null})), "null harness"),
+        (&blank_pkg, Some(json!({"harness": "   "})), "blank harness"),
+    ] {
+        let package_id = package["id"].as_i64().unwrap();
+        let (status, claimed) = http
+            .post(
+                &format!("/api/work-packages/{package_id}/claim"),
+                body.clone(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{label}: {claimed}");
+        assert_eq!(claimed["status"], "IN_DEV", "{label}: {claimed}");
+        assert!(
+            claimed["claimed_harness"].is_null(),
+            "{label} must leave claimed_harness NULL: {claimed}"
+        );
+        let event = claimed_event(http, package_id).await;
+        assert!(
+            event["payload"]["harness"].is_null(),
+            "{label} must record a null harness in the event payload: {event}"
+        );
+    }
+
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claim_rejects_malformed_json_without_touching_the_work_package() {
+    let repo = GitRepo::new();
+    let server = TestServer::start().await;
+    let http = &server.http;
+    let repo_path = repo.repo.to_string_lossy().into_owned();
+    let initiative = create_locked_initiative(http, &repo_path).await;
+    let initiative_id = initiative["id"].as_i64().unwrap();
+    let package = add_work_package(http, initiative_id, "CLAIM-BAD-JSON").await;
+    let package_id = package["id"].as_i64().unwrap();
+
+    let response = http
+        .client
+        .post(http.url(&format!("/api/work-packages/{package_id}/claim")))
+        .header("content-type", "application/json")
+        .body("{not-json")
+        .send()
+        .await
+        .expect("send malformed claim");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: Value = response.json().await.expect("error body");
+    assert_eq!(body["error"]["code"], json!("validation_error"), "{body}");
+
+    let (status, fetched) = http.get(&format!("/api/work-packages/{package_id}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        fetched["status"], "READY_FOR_DEV",
+        "a malformed claim body must not transition the package: {fetched}"
+    );
+    assert!(fetched["claimed_harness"].is_null());
+    assert!(
+        fetched["worktree_path"].is_null(),
+        "no worktree is allocated for a rejected claim body: {fetched}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn usage_report_accepts_optional_harness_and_groups_by_harness() {
+    let repo = GitRepo::new();
+    let server = TestServer::start().await;
+    let http = &server.http;
+    let repo_path = repo.repo.to_string_lossy().into_owned();
+    let initiative = create_locked_initiative(http, &repo_path).await;
+    let initiative_id = initiative["id"].as_i64().unwrap();
+
+    let base = |session_id: &str, model: &str, input: u64| {
+        json!({
+            "initiative_id": initiative_id,
+            "seat": "lead",
+            "session_id": session_id,
+            "model": model,
+            "input_tokens": input,
+            "output_tokens": 1,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0,
+            "context_peak_tokens": input,
+            "turns_count": 1,
+        })
+    };
+
+    let (status, pi_entry) = http
+        .post(
+            "/api/usage/report",
+            Some(json!({
+                "initiative_id": initiative_id,
+                "seat": "lead",
+                "session_id": "pi-session",
+                "harness": "pi_agent",
+                "model": "m-pi",
+                "input_tokens": 10,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{pi_entry}");
+    assert_eq!(pi_entry["harness"], json!("pi_agent"));
+
+    let (status, omitted) = http
+        .post("/api/usage/report", Some(base("omit-session", "m-omit", 20)))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{omitted}");
+    assert!(
+        omitted["harness"].is_null(),
+        "omitting harness stores NULL: {omitted}"
+    );
+
+    let mut blank = base("blank-session", "m-blank", 30);
+    blank["harness"] = json!("   ");
+    let (status, blank_entry) = http.post("/api/usage/report", Some(blank)).await;
+    assert_eq!(status, StatusCode::OK, "{blank_entry}");
+    assert!(blank_entry["harness"].is_null());
+
+    let mut explicit_null = base("null-session", "m-null", 40);
+    explicit_null["harness"] = Value::Null;
+    let (status, null_entry) = http.post("/api/usage/report", Some(explicit_null)).await;
+    assert_eq!(status, StatusCode::OK, "{null_entry}");
+    assert!(null_entry["harness"].is_null());
+
+    let (status, usage) = http
+        .get(&format!("/api/initiatives/{initiative_id}/usage"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{usage}");
+    assert_eq!(usage["total"]["entries"], 4);
+    assert_eq!(usage["total"]["input_tokens"], 100);
+    assert_eq!(usage["by_harness"]["pi_agent"]["input_tokens"], 10);
+    assert_eq!(usage["by_harness"]["pi_agent"]["entries"], 1);
+    assert_eq!(
+        usage["by_harness"]["unknown"]["input_tokens"], 90,
+        "rows without a harness aggregate under unknown: {usage}"
+    );
+    assert_eq!(usage["by_harness"]["unknown"]["entries"], 3);
+
+    // Same logical key: providing a harness later updates the attribution,
+    // while a follow-up report without one keeps the recorded harness.
+    let (status, attributed) = http
+        .post(
+            "/api/usage/report",
+            Some(json!({
+                "initiative_id": initiative_id,
+                "seat": "lead",
+                "session_id": "omit-session",
+                "harness": "dsh_desktop",
+                "model": "m-omit",
+                "input_tokens": 25,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{attributed}");
+    assert_eq!(attributed["id"], omitted["id"], "same row is upserted");
+    assert_eq!(attributed["harness"], json!("dsh_desktop"));
+
+    let (status, preserved) = http
+        .post("/api/usage/report", Some(base("omit-session", "m-omit", 26)))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{preserved}");
+    assert_eq!(preserved["id"], omitted["id"]);
+    assert_eq!(
+        preserved["harness"],
+        json!("dsh_desktop"),
+        "an omitted harness keeps the previously recorded attribution"
+    );
+    let (status, usage) = http
+        .get(&format!("/api/initiatives/{initiative_id}/usage"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{usage}");
+    assert_eq!(usage["total"]["entries"], 4);
+    assert_eq!(usage["by_harness"]["dsh_desktop"]["input_tokens"], 26);
+    assert_eq!(usage["by_harness"]["dsh_desktop"]["entries"], 1);
+    assert_eq!(usage["by_harness"]["unknown"]["input_tokens"], 70);
+    assert_eq!(usage["by_harness"]["unknown"]["entries"], 2);
+    assert_eq!(usage["by_harness"]["pi_agent"]["entries"], 1);
 }

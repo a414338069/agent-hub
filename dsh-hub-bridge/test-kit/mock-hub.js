@@ -62,6 +62,7 @@ export function makeWorkPackage(overrides = {}) {
     is_high_risk: false,
     high_risk_released: false,
     status: 'READY_FOR_DEV',
+    claimed_harness: null,
     paused_from: null,
     blocked_from: null,
     gate_failures: 0,
@@ -138,6 +139,9 @@ export class MockHub {
     sessions = [],
     handoffs = [],
     globallyPaused = false,
+    config = {},
+    configUnsupported = false,
+    harnessStatus = null,
     trace,
   } = {}) {
     this.initiatives = initiatives.map((item) => ({ ...item }))
@@ -147,6 +151,16 @@ export class MockHub {
     this.handoffs = new Map()
     this.globallyPaused = globallyPaused
     this.forceRotate = new Set()
+    this.config = {
+      handoff_token_threshold: 400_000,
+      handoff_round_threshold: 3,
+      ...config,
+    }
+    this.configUnsupported = configUnsupported
+    this.harnessStatus = harnessStatus
+    this.usageRows = new Map()
+    this.usageSeq = 0
+    this.gateFailure = null
     this.requests = []
     this.sseConnections = []
     this.sseClients = []
@@ -277,8 +291,8 @@ export class MockHub {
     )
     if (!active) return false
     return (
-      Number(active.token_used ?? 0) >= 400_000 ||
-      Number(active.rounds_in_session ?? 0) >= 3
+      Number(active.token_used ?? 0) >= Number(this.config.handoff_token_threshold) ||
+      Number(active.rounds_in_session ?? 0) >= Number(this.config.handoff_round_threshold)
     )
   }
 
@@ -333,6 +347,82 @@ export class MockHub {
       })
       return
     }
+    if (method === 'GET' && path === '/api/harness/status') {
+      json(res, 200, this.harnessStatus ?? { harnesses: [] })
+      return
+    }
+    if (this.configUnsupported && path === '/api/config') {
+      return apiError(res, 404, 'NOT_FOUND', `route not mocked: ${method} ${path}`)
+    }
+    if (method === 'GET' && path === '/api/config') {
+      json(res, 200, { ...this.config })
+      return
+    }
+    if (method === 'PATCH' && path === '/api/config') {
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return apiError(res, 400, 'VALIDATION', 'config patch must be a JSON object')
+      }
+      const allowed = new Set(['handoff_token_threshold', 'handoff_round_threshold'])
+      const unknown = Object.keys(body).filter((key) => !allowed.has(key))
+      if (unknown.length > 0) {
+        return apiError(res, 400, 'VALIDATION', `unknown config field: ${unknown.join(', ')}`)
+      }
+      for (const key of Object.keys(body)) {
+        const value = body[key]
+        if (!Number.isSafeInteger(value) || value <= 0) {
+          return apiError(res, 400, 'VALIDATION', `${key} must be greater than zero`)
+        }
+      }
+      Object.assign(this.config, body)
+      json(res, 200, { ...this.config })
+      return
+    }
+    if (method === 'POST' && path === '/api/usage/report') {
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return apiError(res, 400, 'VALIDATION', 'usage report must be a JSON object')
+      }
+      const initiativeId = Number(body.initiative_id)
+      if (!Number.isSafeInteger(initiativeId) || !this.findInitiative(initiativeId)) {
+        return apiError(res, 404, 'NOT_FOUND', 'initiative not found')
+      }
+      const workPackageId =
+        body.work_package_id === undefined || body.work_package_id === null
+          ? null
+          : Number(body.work_package_id)
+      if (workPackageId !== null && !this.findPackage(workPackageId)) {
+        return apiError(res, 404, 'NOT_FOUND', 'work package not found')
+      }
+      if (!['architect', 'lead'].includes(body.seat)) {
+        return apiError(res, 400, 'VALIDATION', 'seat must be architect or lead')
+      }
+      for (const field of ['session_id', 'harness', 'model']) {
+        if (typeof body[field] !== 'string' || body[field].trim() === '') {
+          return apiError(res, 400, 'VALIDATION', `${field} is required`)
+        }
+      }
+      const key = `${initiativeId}|${workPackageId ?? 0}|${body.seat}|${body.session_id}|${body.model.trim()}`
+      const existing = this.usageRows.get(key)
+      const entry = {
+        id: existing?.id ?? ++this.usageSeq,
+        initiative_id: initiativeId,
+        work_package_id: workPackageId,
+        seat: body.seat,
+        session_id: body.session_id,
+        harness: body.harness,
+        model: body.model.trim(),
+        input_tokens: Number(body.input_tokens ?? 0),
+        output_tokens: Number(body.output_tokens ?? 0),
+        cache_read_tokens: Number(body.cache_read_tokens ?? 0),
+        cache_write_tokens: Number(body.cache_write_tokens ?? 0),
+        context_peak_tokens: Number(body.context_peak_tokens ?? 0),
+        turns_count: Number(body.turns_count ?? 0),
+        source: body.source ?? 'exact_events',
+        updated_at: now(),
+      }
+      this.usageRows.set(key, entry)
+      json(res, 200, entry)
+      return
+    }
     if (method === 'GET' && path === '/api/initiatives') {
       json(res, 200, this.initiatives)
       return
@@ -375,6 +465,10 @@ export class MockHub {
         return apiError(res, 409, 'CONCURRENCY_LIMIT_REACHED', 'concurrency limit reached')
       }
       pkg.status = 'IN_DEV'
+      pkg.claimed_harness =
+        typeof body?.harness === 'string' && body.harness.trim() !== ''
+          ? body.harness.trim()
+          : null
       pkg.worktree_path = worktreePathFor(initiative, pkg)
       pkg.branch_name = tempBranchFor(initiative, pkg)
       pkg.updated_at = now()
@@ -486,6 +580,40 @@ export class MockHub {
         (item) => item.status === 'ACTIVE' && item.seat === 'lead',
       )
       if (active) active.rounds_in_session = Number(active.rounds_in_session ?? 0) + 1
+      if (this.gateFailure) {
+        const summary = String(this.gateFailure)
+        this.gateFailure = null
+        pkg.gate_failures = Number(pkg.gate_failures ?? 0) + 1
+        pkg.status = 'IN_DEV'
+        pkg.updated_at = now()
+        const event = this.emit({
+          initiative_id: pkg.initiative_id,
+          work_package_id: pkg.id,
+          event_type: 'gate_failed',
+          actor: 'system',
+          session_id: active?.session_id ?? null,
+          payload: { summary, failures: pkg.gate_failures, to: 'IN_DEV' },
+        })
+        json(res, 200, {
+          ...pkg,
+          outcome: 'failed',
+          evidence: {
+            passed: false,
+            clean: true,
+            commit_count: 1,
+            diff_stat: '1 file changed, 1 insertion(+)',
+            diff_preview: '+evidence',
+            diff_truncated: false,
+            verify_cmd: null,
+            verify_exit_code: 1,
+            verify_output: summary,
+            failure_reasons: [summary],
+          },
+          decision: null,
+          _event_id: event.id,
+        })
+        return
+      }
       pkg.status = 'IN_REVIEW'
       pkg.review_round = Math.max(1, Number(pkg.review_round ?? 0))
       pkg.gate_failures = 0

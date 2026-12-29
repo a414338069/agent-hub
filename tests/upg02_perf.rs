@@ -12,10 +12,15 @@ use sha2::{Digest, Sha256};
 use support::*;
 use tokio::time::{sleep, timeout};
 
+// Windows spawns several short-lived git processes per claim; the previous
+// 4s/2.5s windows left almost no headroom on loaded machines and made the
+// "claim is not serialized behind verify" assertion flaky. Keep the slow
+// verify comfortably longer than the claim budget so a genuinely blocked
+// claim still fails deterministically.
 #[cfg(windows)]
-const LONG_VERIFY_CMD: &str = "node -e \"setTimeout(() => process.exit(0), 4000)\"";
+const LONG_VERIFY_CMD: &str = "node -e \"setTimeout(() => process.exit(0), 8000)\"";
 #[cfg(not(windows))]
-const LONG_VERIFY_CMD: &str = "sleep 4";
+const LONG_VERIFY_CMD: &str = "sleep 8";
 
 fn client() -> Client {
     Client::builder()
@@ -187,7 +192,7 @@ async fn api_responses_are_compressed_with_gzip_and_brotli() {
         };
         let value: serde_json::Value =
             serde_json::from_slice(&decoded).expect("decompressed API JSON");
-        assert_eq!(value["storage"]["schema_version"], 4);
+        assert_eq!(value["storage"]["schema_version"], 6);
         assert_eq!(value["initiatives"]["total"], 0);
     }
 }
@@ -346,7 +351,7 @@ fn v4_migration_is_replay_safe_and_adds_performance_schema_objects() {
     let directory = tempfile::tempdir().expect("tempdir");
     let path = directory.path().join("migration.sqlite3");
     let hub = Hub::open(&path, HubConfig::default()).expect("open v4 database");
-    assert_eq!(hub.storage_info().unwrap().schema_version, 4);
+    assert_eq!(hub.storage_info().unwrap().schema_version, 6);
     drop(hub);
 
     let conn = Connection::open(&path).expect("raw connection");
@@ -383,7 +388,7 @@ fn v4_migration_is_replay_safe_and_adds_performance_schema_objects() {
     drop(conn);
 
     let reopened = Hub::open(&path, HubConfig::default()).expect("replay v4 migration");
-    assert_eq!(reopened.storage_info().unwrap().schema_version, 4);
+    assert_eq!(reopened.storage_info().unwrap().schema_version, 6);
     let conn = Connection::open(&path).unwrap();
     for index in [
         "idx_decisions_status",
@@ -530,7 +535,7 @@ async fn slow_verify_releases_repo_lock_so_another_package_can_claim() {
 
     let claim_started = Instant::now();
     let (status, fast_claimed) = timeout(
-        Duration::from_millis(2500),
+        Duration::from_millis(5000),
         http.post(
             &format!(
                 "/api/work-packages/{}/claim",
@@ -540,16 +545,20 @@ async fn slow_verify_releases_repo_lock_so_another_package_can_claim() {
         ),
     )
     .await
-    .expect("claim of another package must not wait for the 4s verify_cmd");
+    .expect("claim of another package must not wait for the 8s verify_cmd");
     assert_eq!(status, StatusCode::OK, "{fast_claimed}");
     assert_eq!(fast_claimed["status"], "IN_DEV");
     assert!(
-        claim_started.elapsed() < Duration::from_millis(2500),
+        claim_started.elapsed() < Duration::from_millis(5000),
         "claim was blocked by verify for {:?}",
         claim_started.elapsed()
     );
+    assert!(
+        !submit_task.is_finished(),
+        "claim must finish while the slow verify_cmd is still running"
+    );
 
-    let (submit_status, submit_body) = timeout(Duration::from_secs(10), submit_task)
+    let (submit_status, submit_body) = timeout(Duration::from_secs(20), submit_task)
         .await
         .expect("submit finishes after verify")
         .expect("join submit task");

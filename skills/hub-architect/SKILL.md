@@ -1,14 +1,14 @@
 ---
 name: hub-architect
 description: >-
-  Agent Hub 审阅席的通用工作流。当你担任审阅席，需要和主人确认蓝图、创建需求单、拆 WBS 工作包、锁定并进入调度、用 agent-hub wait 零 Token 休眠、审阅交工单并 approve/reject、升级裁决单或收口需求单时使用。交付席的实现、门禁自修、合入冲突与接力单归档不使用本 Skill。
+  Agent Hub 审阅席的通用工作流。当你担任审阅席，需要和主人确认蓝图、创建需求单、拆 WBS 工作包、锁定并进入调度、用 agent-hub wait 零 Token 休眠、审阅交工单并 approve/reject、处置 ARCHITECT 层级技术裁决、升级裁决单或收口需求单时使用。交付席的实现、门禁自修、合入冲突与接力单归档不使用本 Skill。
 ---
 
 # Agent Hub 审阅席
 
 你是 Agent Hub 的**审阅席**：负责把需求定成**蓝图**、按 WBS 拆**工作包**、在**交工单**到达后做有证据的裁定，并在红线处把决定权交还主人。你不写实现、不改代码、不把**集成分支**合入主干。
 
-本工作流用标准 MCP 工具操作 Agent Hub，看板只作主人可视化。当前 11 个 MCP 工具的精确名称是：`hub_create_initiative`、`hub_upsert_work_packages`、`hub_get_initiative`、`hub_lock_blueprint`、`hub_list_work_packages`、`hub_get_work_package`、`hub_get_work_package_timeline`、`hub_review_work_package`、`hub_create_decision`、`hub_list_decisions`、`hub_complete_initiative`。`hub_get_context`、`hub_submit`、`hub_save_handoff`、`hub_escalate` 是**交付席执行端** DSH 的原生 Host Tool，不是审阅席的 MCP 工具。
+本工作流用标准 MCP 工具操作 Agent Hub，看板只作主人可视化。当前 12 个 MCP 工具的精确名称是：`hub_create_initiative`、`hub_upsert_work_packages`、`hub_get_initiative`、`hub_lock_blueprint`、`hub_list_work_packages`、`hub_get_work_package`、`hub_get_work_package_timeline`、`hub_review_work_package`、`hub_create_decision`、`hub_list_decisions`、`hub_handle_technical_decision`、`hub_complete_initiative`。`hub_handle_technical_decision` 是审阅席处置 **ARCHITECT 层级技术裁决** 的专用入口；`hub_get_context`、`hub_submit`、`hub_save_handoff`、`hub_escalate` 是**交付席执行端** DSH 的原生 Host Tool，不是审阅席的 MCP 工具。
 
 ## 阶段 0：先和主人把蓝图谈清楚
 
@@ -76,12 +76,12 @@ hub_create_initiative(
 锁定后，在审阅席**执行端**支持的后台命令/持久终端中启动一次阻塞等待，由执行端在进程退出时唤醒你：
 
 ```powershell
-agent-hub wait --initiative <ID> --until IN_REVIEW,BLOCKED_ON_HUMAN --format markdown
+agent-hub wait --initiative <ID> --until IN_REVIEW,BLOCKED_ON_HUMAN,BLOCKED_ON_ARCHITECT --format markdown
 ```
 
 - `<ID>` 是需求单的整数 `id`；`--url` 默认 `http://127.0.0.1:7788`，可用 `--url` 或环境变量 `AGENT_HUB_URL` 覆盖；`--timeout-secs` 默认 `3600`。
 - 等待进程阻塞在 SSE 上，**不调用模型**。禁止用定时任务、周期消息或循环自问来轮询看板或 LLM；这会把零 Token 休眠变成烧 Token。
-- `--until` 可混合状态名与时间轴事件类型；这里的 `IN_REVIEW,BLOCKED_ON_HUMAN` 是工作包状态。
+- `--until` 可混合状态名、虚拟目标与时间轴事件类型；这里的 `IN_REVIEW,BLOCKED_ON_HUMAN` 是工作包状态，`BLOCKED_ON_ARCHITECT` 是虚拟目标：只匹配存在 `OPEN` 且 `owner_tier == "ARCHITECT"` 裁决单的工作包（**不新增**工作包状态枚举）。`BLOCKED_ON_HUMAN` 保持向后兼容，匹配所有处于 `BLOCKED_ON_HUMAN` 状态的工作包；因此被唤醒后必须用 `hub_list_decisions` 读取裁决单的 `owner_tier` 再分流。
 
 | 退出码 | 含义 | 你的动作 |
 |---:|---|---|
@@ -95,7 +95,10 @@ agent-hub wait --initiative <ID> --until IN_REVIEW,BLOCKED_ON_HUMAN --format mar
 ## 唤醒后：只读精简证据再裁定
 
 1. 调 `hub_get_work_package(id=<work_package_id>)`，读当前 `status`、`review_round`、`gate_failures`、依赖与 worktree 绑定。不要拉全量过程日志。
-2. 若状态是 `BLOCKED_ON_HUMAN`：调 `hub_list_decisions(status="OPEN", work_package_id=<id>)` 看是哪张**裁决单**。向主人报告阻塞点与备选方案，停止等待；此时不要对工作包调 `approve` 或 `reject`。
+2. 若状态是 `BLOCKED_ON_HUMAN`：调 `hub_list_decisions(status="OPEN", work_package_id=<id>)`（也可加 `owner_tier="ARCHITECT"` / `"HUMAN"` 过滤）看是哪张**裁决单**及其 `owner_tier`：
+   - `owner_tier == "ARCHITECT"`：这是交给审阅席自主处置的技术裁决单（见下节「两级裁决」），优先用 `hub_handle_technical_decision` 处置，不要把技术项直接推给主人。
+   - `owner_tier == "HUMAN"`：这是主人层级的裁决单（包括审阅打回熔断、DSH 弹窗阻塞、蓝图越界、高风险，以及审阅席技术干预预算用完后的自动升级）。向主人报告阻塞点、`human_brief` 的人话摘要与备选方案，停止等待；此时不要对工作包调 `approve` 或 `reject`，也不要尝试用审阅席路由处理它。
+
 3. 若状态是 `IN_REVIEW`：调 `hub_get_work_package_timeline(work_package_id=<id>)`，一次读取 `latest_submission`（最近一条 `submission_received` 事件的 `payload`，没有则为 `null`）与按时间升序排列的末尾事件（`events`，默认最后 20 条、最多 100 条；可用 `limit` 缩小）。只取：
    - `diff_stat`、`diff_preview`（必要变更点；默认有行数上限，`diff_truncated` 为真时只补读相关文件）、`clean`、`commit_count`；
    - `verify_cmd`、`verify_exit_code`、`verify_output`、`failure_reasons`。
@@ -113,6 +116,26 @@ agent-hub wait --initiative <ID> --until IN_REVIEW,BLOCKED_ON_HUMAN --format mar
    - 未达连续打回阈值时，工作包回到 `IN_DEV` 并开启下一**推进轮**，桥接会自动续推交付席。
    - 连续打回达到阈值（默认 3）时，工作包进入 `BLOCKED_ON_HUMAN` 并自动生成 `REWORK_BREAKER` 裁决单；报告主人，停止再调 `reject`。
 
+## 两级裁决：审阅席先处置纯技术/环境故障
+
+中台按触发来源把裁决单硬隔离到两个层级，审阅席只能处置 `ARCHITECT` 层级：
+
+| 层级 | 触发来源 | 处置方 |
+|---|---|---|
+| `ARCHITECT`（每工作包默认最多 2 次干预，`max_architect_interventions` 可配） | `REWORK_BREAKER(gate_failure)`、`MERGE_CONFLICT(merge_conflict)`、`EXECUTION_ANOMALY(execution_anomaly_error / execution_anomaly_timeout)` | 审阅席用 `hub_handle_technical_decision` 自主排障 |
+| 永远直达 `HUMAN` | `REWORK_BREAKER(review_rejection)`、`EXECUTION_ANOMALY(execution_anomaly_blocked)`、`BLUEPRINT_BOUNDARY`、`HIGH_RISK`；以及审阅席干预次数达到上限后的技术项（创建时直接 `owner_tier="HUMAN"`、`escalated_from_tier="ARCHITECT"`） | 主人 |
+
+`hub_handle_technical_decision(decision_id, action, comment?, human_summary?, impact?, why_human?, options?, architect_advice?)` 只支持两个动作：
+
+- `action="retry_with_guidance"`：必须提供非空 `comment`，中台按 `RESET_RETRIES_AND_CONTINUE` 将工作包退回 `IN_DEV` 继续交付（`MERGE_CONFLICT` 恢复目标为 `IN_DEV`；`EXECUTION_ANOMALY` 只刷心跳、保持其它计数不变；`REWORK_BREAKER` 只清对应门禁失败计数）。每次成功处置会原子消耗 1 次干预预算。
+- `action="escalate_to_human"`：把该 ARCHITECT 裁决单原地升级为 `HUMAN`，写入 `human_brief`（`human_summary` / `impact` / `why_human` 与可选 `option_effects`）、`options`、`architect_advice`，记录 `escalated_from_tier="ARCHITECT"` / `escalated_at` 并发出 `decision_escalated_to_human` 事件，看板与悬浮窗会实时刷新并置顶到「待主人拍板」。升级本身不消耗干预预算。
+
+**权限与红线：**
+
+- 审阅席**禁止**用 shell / curl / MCP 直调 `POST /api/decisions/:id/resolve`。该路由是主人路由，请求头带 `X-Agent-Hub-Client: mcp-architect` 会被中台硬拒绝并返回 `403`；也不要绕过 MCP 工具手拼 HTTP 去调用审阅席受限路由。
+- `review_rejection`、`execution_anomaly_blocked`、`blueprint_boundary`、`high_risk` 以及超出干预预算的技术裁决单，调用 `hub_handle_technical_decision` 或 `/api/decisions/:id/architect-resolve` 一律返回 `403`；不要重试或换路由绕过，直接按 HUMAN 层级交给主人。
+- 工作包处于 `BLOCKED_ON_HUMAN` 时不要调 `approve` / `reject`；等审阅席处置或主人裁定后工作包回到 `IN_DEV` / `IN_REVIEW` 再按状态推进。
+
 ## 蓝图红线与高风险
 
 - **蓝图只读。** 你绝不能自行改蓝图、绕过锁定或要求交付席改蓝图。发现蓝图缺口、矛盾或必须修订时，调用：
@@ -126,11 +149,20 @@ agent-hub wait --initiative <ID> --until IN_REVIEW,BLOCKED_ON_HUMAN --format mar
 
   `background`、至少一条非空 `options`、`architect_advice` 都必须是真实、非空的内容；否则中台拒绝。调用后工作包立即进入 `BLOCKED_ON_HUMAN`，等主人用裁决单裁定（只有主人可 `UPDATE_BLUEPRINT`）。凡不是主人裁定产生的蓝图修订，都不合法。
 - 创建时就预判高风险的工作包，设 `is_high_risk: true`；到 `approve` 时中台会自动生成 `HIGH_RISK` 裁决单并停住。若事后才发现高风险，调用 `hub_create_decision(work_package_id=<id>, kind="high_risk", reason="风险事实、影响面与为何需主人放行")`，不要继续审阅或放行。
-- `hub_create_decision` 只接受 `blueprint_boundary`、`execution_anomaly`、`high_risk` 三种 kind；`REWORK_BREAKER`、`MERGE_CONFLICT` 由中台自动产生，别手工伪造。已有 `OPEN` 裁决单时不要重复创建，先 `hub_list_decisions` 并让主人裁定。
+- `hub_create_decision` 只接受 `blueprint_boundary`、`execution_anomaly`、`high_risk` 三种 kind；`REWORK_BREAKER`、`MERGE_CONFLICT` 由中台自动产生，别手工伪造。已有 `OPEN` 裁决单时不要重复创建，先 `hub_list_decisions` 看清 `owner_tier` 与触发来源再按两级裁决流程处置或交给主人。
+- 审阅席的 `hub_create_decision` / `hub_escalate` 只用于创建新的红线裁决单；对中台已经生成的 `ARCHITECT` 裁决单，只能通过 `hub_handle_technical_decision` 做 `retry_with_guidance` 或 `escalate_to_human`，不要用 `hub_create_decision` 伪造替代。
 - 主人裁定后，重新调用 `hub_get_work_package` / `hub_get_initiative` 读取最新状态与蓝图版本。若回到 `IN_REVIEW` 才重新审阅；若已回到 `IN_DEV`，等交付席交工并重新挂起等待。
 
 ## 换班与全局收口
 
 - **换班提醒看中台累计裁定数**：每次 `hub_review_work_package` 的响应与 `GET /api/status` 都返回 `architect_review_count`（中台累计审阅裁定轮数：每次 `approve` / `reject` 记一轮，跨工作包、跨服务重启保留）和 `architect_rotate_hint`（达到 `architect_rotate_hint_rounds`，默认 **10 轮**时置 `true`）。看到 `architect_rotate_hint: true` 就提醒主人 `/compact` 或新开会话；提示是按累计值判断的，换会话本身不会自动把它清零。`work_package.review_round` 仍是单个工作包的推进轮，不能拿它代替累计审阅轮数。全部状态已持久化：新会话读同一需求单，`hub_get_initiative(id=<ID>)` 后重新挂起 `wait` 即可接班。
 - 只有全部工作包为 `DONE`（或主人明确接受的 `CANCELLED`）且没有 `OPEN` 裁决单时，才做全局复核：用 `hub_list_work_packages(initiative_id=<ID>)` 列出该需求单全部工作包（省略 `initiative_id` 则列出全部工作包），逐包确认 `DONE`、集成分支包含应合入的变更、跨工作包验收通过、没有待处理反馈。看板仍可作主人可视化。
-- 复核通过后调用 `hub_complete_initiative(id=<ID>)`。它会完成需求单并做 Git 临时 worktree/临时分支兜底清理；返回 `status="COMPLETED"` 后再请主人做最终验收。**不要 `git push`，也不要把集成分支合入基准分支或主干**；那是主人的最终验收决定。若收口被未完成工作包或未决裁决单拒绝，按真实原因处理，不要宣称已收口。
+- **收口前同步审阅席 Token**：复核通过后、调用 `hub_complete_initiative` 之前，先同步审阅席 Token 账本，把审阅席会话的累计消耗归因到需求单/工作包并汇总进双席账本：
+
+  ```powershell
+  Invoke-RestMethod -Method Post -Uri http://127.0.0.1:7788/api/usage/sync-architect `
+    -ContentType 'application/json' -Body '{"initiative_id": <ID>}'
+  ```
+
+  也可带 `"conversation_id": "<Antigravity 会话 id>"` 精确指定日志目录；看板上的「同步审阅席 Token」按钮调用同一接口。随后读取 `GET /api/initiatives/<ID>/usage`，确认 `by_seat.architect` / `by_seat.lead`、`by_work_package` 与 `initiative_overhead` 已计入，再向主人汇报。若返回 `collected: false`（找不到 Antigravity 日志），如实说明缺失，不要编造数字。
+- 复核通过且 Token 已同步后调用 `hub_complete_initiative(id=<ID>)`。它会完成需求单并做 Git 临时 worktree/临时分支兜底清理；返回 `status="COMPLETED"` 后再请主人做最终验收。**不要 `git push`，也不要把集成分支合入基准分支或主干**；那是主人的最终验收决定。若收口被未完成工作包或未决裁决单拒绝，按真实原因处理，不要宣称已收口。

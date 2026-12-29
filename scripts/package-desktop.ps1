@@ -53,6 +53,20 @@ try {
             Source = $file.FullName
         }
     }
+    $piBridgeRoot = Join-Path $repo 'pi-hub-bridge'
+    foreach ($relative in @('package.json', 'README.md', 'index.js', 'worker.mjs')) {
+        $payload += [pscustomobject]@{
+            RelativePath = Join-Path 'pi-hub-bridge' $relative
+            Source = Join-Path $piBridgeRoot $relative
+        }
+    }
+    $piBridgeLib = Join-Path $piBridgeRoot 'lib'
+    foreach ($file in Get-ChildItem -LiteralPath $piBridgeLib -File -Filter '*.js' | Sort-Object Name) {
+        $payload += [pscustomobject]@{
+            RelativePath = Join-Path 'pi-hub-bridge\lib' $file.Name
+            Source = $file.FullName
+        }
+    }
 
     foreach ($entry in $payload) {
         if (-not (Test-Path -LiteralPath $entry.Source -PathType Leaf)) {
@@ -66,6 +80,10 @@ try {
         $excludedPath = Join-Path $resolvedOutDir "dsh-hub-bridge\$excluded"
         if (Test-Path -LiteralPath $excludedPath) {
             throw "refusing to package into $resolvedOutDir because excluded payload exists at $excludedPath"
+        }
+        $piExcludedPath = Join-Path $resolvedOutDir "pi-hub-bridge\$excluded"
+        if (Test-Path -LiteralPath $piExcludedPath) {
+            throw "refusing to package into $resolvedOutDir because excluded payload exists at $piExcludedPath"
         }
     }
     foreach ($entry in $payload) {
