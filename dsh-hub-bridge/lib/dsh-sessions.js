@@ -399,4 +399,367 @@ export class DshSessionService {
     // liveHandles deliberately stays tracked until dispose(sessionId): a
     // rotated session's handle can still be released on merge/cancel.
   }
+
+  /**
+   * Enumerate DSH sessions managed by Agent Hub and group them by initiative.
+   * Uses Hub session_chain rows as the primary mapping and falls back to the
+   * `[<WP-CODE>] ` title prefix so legacy/orphan sessions from earlier runs
+   * remain manageable.
+   */
+  async listManagedSessions({ initiatives = [], packages = [], hubSessions = [] } = {}) {
+    const workspaceRegistry = this.#optional('workspaceRegistry')
+    const archivedSet = new Set(
+      Array.isArray(workspaceRegistry?.archivedSessionIds)
+        ? workspaceRegistry.archivedSessionIds
+        : [],
+    )
+    const existingHeaders = new Map()
+    const recordHeader = (header, activeInDsh = false) => {
+      if (!header || typeof header !== 'object') return
+      const id = header.id ?? header.sessionId
+      if (typeof id !== 'string' || id.trim() === '') return
+      const prev = existingHeaders.get(id)
+      const title =
+        typeof header.title === 'string' && header.title.trim() !== ''
+          ? header.title
+          : prev?.title ?? ''
+      const updatedAt = header.updatedAt ?? header.updated_at ?? header.createdAt ?? prev?.updatedAt ?? 0
+      existingHeaders.set(id, {
+        id,
+        title,
+        updatedAt: Number(updatedAt) || 0,
+        activeInDsh: Boolean(activeInDsh || prev?.activeInDsh),
+      })
+    }
+
+    if (typeof workspaceRegistry?.listStoredHeaders === 'function') {
+      try {
+        const stored = await workspaceRegistry.listStoredHeaders()
+        if (Array.isArray(stored)) {
+          for (const header of stored) recordHeader(header, false)
+        }
+      } catch (error) {
+        this.logger?.warn?.(
+          `agent-hub: workspaceRegistry.listStoredHeaders failed: ${error?.message ?? error}`,
+        )
+      }
+    }
+
+    const sessionsService = this.#optional('sessions')
+    if (sessionsService && typeof sessionsService.list === 'function') {
+      try {
+        const live = sessionsService.list()
+        if (Array.isArray(live)) {
+          for (const item of live) recordHeader(item?.header ?? item, true)
+        }
+      } catch (error) {
+        this.logger?.warn?.(
+          `agent-hub: sessions.list failed: ${error?.message ?? error}`,
+        )
+      }
+    }
+
+    const isDshHubSession = (row) => {
+      if (!row || typeof row.session_id !== 'string' || row.session_id.trim() === '') return false
+      const harness = typeof row.harness === 'string' ? row.harness.trim().toLowerCase() : ''
+      return harness === 'dsh' || row.session_id.startsWith('hub-wp-')
+    }
+
+    for (const row of Array.isArray(hubSessions) ? hubSessions : []) {
+      if (!isDshHubSession(row)) continue
+      const sid = row.session_id
+      if (!existingHeaders.has(sid) && typeof workspaceRegistry?.sessionKnown === 'function') {
+        try {
+          if (await workspaceRegistry.sessionKnown(sid)) {
+            recordHeader({ id: sid, title: '' }, false)
+          }
+        } catch {
+          // Ignore individual probe errors.
+        }
+      }
+    }
+
+    const initiativeById = new Map()
+    for (const init of Array.isArray(initiatives) ? initiatives : []) {
+      if (init && init.id !== undefined) initiativeById.set(Number(init.id), init)
+    }
+    const packageById = new Map()
+    const packageByCode = new Map()
+    for (const pkg of Array.isArray(packages) ? packages : []) {
+      if (!pkg) continue
+      if (pkg.id !== undefined) packageById.set(Number(pkg.id), pkg)
+      if (typeof pkg.code === 'string' && pkg.code.trim() !== '') {
+        packageByCode.set(pkg.code.trim().toUpperCase(), pkg)
+      }
+    }
+
+    const groupsMap = new Map()
+    const seenSessionIds = new Set()
+    const ensureGroup = (initiative) => {
+      if (initiative) {
+        const key = `init:${initiative.id}`
+        let group = groupsMap.get(key)
+        if (!group) {
+          const status = String(initiative.status ?? 'ACTIVE').toUpperCase()
+          group = {
+            key,
+            initiativeId: Number(initiative.id),
+            code: String(initiative.code ?? `#${initiative.id}`),
+            title: String(initiative.title ?? ''),
+            status,
+            isTerminal: status === 'COMPLETED' || status === 'CANCELLED',
+            updatedAt: Number(initiative.updated_at ?? initiative.created_at ?? 0) || 0,
+            totalCount: 0,
+            visibleCount: 0,
+            archivedCount: 0,
+            sessions: [],
+          }
+          groupsMap.set(key, group)
+        }
+        return group
+      }
+      const key = 'ORPHAN'
+      let group = groupsMap.get(key)
+      if (!group) {
+        group = {
+          key,
+          initiativeId: null,
+          code: 'LEGACY',
+          title: '历史遗留工作包会话（未在当前中台库匹配）',
+          status: 'ORPHAN',
+          isTerminal: true,
+          updatedAt: 0,
+          totalCount: 0,
+          visibleCount: 0,
+          archivedCount: 0,
+          sessions: [],
+        }
+        groupsMap.set(key, group)
+      }
+      return group
+    }
+
+    const pushSession = (group, item) => {
+      group.sessions.push(item)
+      group.totalCount += 1
+      if (item.archived) group.archivedCount += 1
+      else group.visibleCount += 1
+      seenSessionIds.add(item.sessionId)
+    }
+
+    // Primary attribution via Hub session_chain rows.
+    for (const row of Array.isArray(hubSessions) ? hubSessions : []) {
+      if (!isDshHubSession(row)) continue
+      const sid = row.session_id
+      if (seenSessionIds.has(sid)) continue
+      const header = existingHeaders.get(sid)
+      if (!header) continue
+      const pkg = packageById.get(Number(row.work_package_id))
+      const initiative = pkg ? initiativeById.get(Number(pkg.initiative_id)) : null
+      if (!initiative) continue
+      const title =
+        header.title && header.title.trim() !== ''
+          ? header.title
+          : pkg
+            ? `[${pkg.code}] ${pkg.title ?? ''}`.trim()
+            : sid
+      pushSession(ensureGroup(initiative), {
+        sessionId: sid,
+        title,
+        workPackageId: pkg ? Number(pkg.id) : null,
+        workPackageCode: pkg?.code ?? null,
+        workPackageStatus: pkg?.status ?? null,
+        sessionStatus: row.status ?? null,
+        archived: archivedSet.has(sid),
+        activeInDsh: Boolean(header.activeInDsh || this.getAgent(sid)),
+      })
+    }
+
+    // Fallback attribution by `[<WP-CODE>] ` title prefix for legacy/orphan sessions.
+    for (const [sid, header] of existingHeaders.entries()) {
+      if (seenSessionIds.has(sid)) continue
+      const match = /^\[([A-Za-z0-9_-]+)\]\s/.exec(header.title ?? '')
+      if (!match) continue
+      const code = match[1]
+      const pkg = packageByCode.get(code.toUpperCase())
+      if (pkg) {
+        const initiative = initiativeById.get(Number(pkg.initiative_id))
+        if (initiative) {
+          pushSession(ensureGroup(initiative), {
+            sessionId: sid,
+            title: header.title,
+            workPackageId: Number(pkg.id),
+            workPackageCode: pkg.code,
+            workPackageStatus: pkg.status ?? null,
+            sessionStatus: null,
+            archived: archivedSet.has(sid),
+            activeInDsh: Boolean(header.activeInDsh || this.getAgent(sid)),
+          })
+          continue
+        }
+      }
+      if (/^WP-/i.test(code)) {
+        const group = ensureGroup(null)
+        group.updatedAt = Math.max(group.updatedAt, header.updatedAt || 0)
+        pushSession(group, {
+          sessionId: sid,
+          title: header.title,
+          workPackageId: null,
+          workPackageCode: code,
+          workPackageStatus: null,
+          sessionStatus: null,
+          archived: archivedSet.has(sid),
+          activeInDsh: Boolean(header.activeInDsh || this.getAgent(sid)),
+        })
+      }
+    }
+
+    const groups = [...groupsMap.values()].sort((a, b) => {
+      const rank = (g) => {
+        if (g.isTerminal && g.visibleCount > 0) return 0
+        if (g.isTerminal) return 1
+        return 2
+      }
+      const diff = rank(a) - rank(b)
+      if (diff !== 0) return diff
+      return (b.updatedAt || 0) - (a.updatedAt || 0)
+    })
+
+    let sessions = 0
+    let visible = 0
+    let archived = 0
+    for (const group of groups) {
+      sessions += group.totalCount
+      visible += group.visibleCount
+      archived += group.archivedCount
+    }
+
+    return {
+      capabilities: {
+        archive: typeof workspaceRegistry?.archiveSession === 'function',
+        delete: typeof workspaceRegistry?.deleteSession === 'function',
+      },
+      groups,
+      totals: {
+        groups: groups.length,
+        sessions,
+        visible,
+        archived,
+      },
+    }
+  }
+
+  /**
+   * Batch archive or delete DSH sessions. Protected session ids are skipped
+   * before touching handles or registry state.
+   */
+  async cleanupSessions({ action, sessionIds = [], protectedSessionIds = new Set() } = {}) {
+    if (action !== 'archive' && action !== 'delete') {
+      throw new Error(`unsupported cleanup action: ${String(action)}`)
+    }
+    const workspaceRegistry = this.#optional('workspaceRegistry')
+    const protectedSet =
+      protectedSessionIds instanceof Set ? protectedSessionIds : new Set(protectedSessionIds ?? [])
+    const uniqueIds = []
+    const seen = new Set()
+    for (const raw of Array.isArray(sessionIds) ? sessionIds : []) {
+      if (typeof raw !== 'string') continue
+      const id = raw.trim()
+      if (id === '' || seen.has(id)) continue
+      seen.add(id)
+      uniqueIds.push(id)
+    }
+
+    const results = []
+    let succeeded = 0
+    let skipped = 0
+    let failed = 0
+    const isUnknownError = (error) =>
+      error?.name === 'WorkspaceUnknownSessionError' ||
+      /not found|unknown session/i.test(error?.message ?? '')
+    const isActiveError = (error) =>
+      error?.name === 'WorkspaceActiveSessionError' ||
+      /active/i.test(error?.message ?? '')
+
+    for (const sessionId of uniqueIds) {
+      if (protectedSet.has(sessionId)) {
+        skipped += 1
+        results.push({
+          sessionId,
+          status: 'skipped',
+          reason: '所属需求单仍在推进中，已保护跳过',
+        })
+        continue
+      }
+      await this.dispose(sessionId)
+      if (action === 'archive') {
+        if (typeof workspaceRegistry?.archiveSession !== 'function') {
+          failed += 1
+          results.push({ sessionId, status: 'failed', reason: '当前 DSH 未提供归档接口' })
+          continue
+        }
+        if (
+          Array.isArray(workspaceRegistry.archivedSessionIds) &&
+          workspaceRegistry.archivedSessionIds.includes(sessionId)
+        ) {
+          skipped += 1
+          results.push({ sessionId, status: 'skipped', reason: '已归档' })
+          continue
+        }
+        try {
+          await workspaceRegistry.archiveSession(sessionId, { stopActivity: false })
+          succeeded += 1
+          results.push({ sessionId, status: 'succeeded' })
+        } catch (error) {
+          if (isUnknownError(error)) {
+            skipped += 1
+            results.push({ sessionId, status: 'skipped', reason: '会话不存在或已删除' })
+          } else if (isActiveError(error)) {
+            failed += 1
+            results.push({ sessionId, status: 'failed', reason: '会话仍在运行中，已跳过' })
+          } else {
+            failed += 1
+            results.push({
+              sessionId,
+              status: 'failed',
+              reason: error?.message ?? String(error),
+            })
+          }
+        }
+      } else {
+        if (typeof workspaceRegistry?.deleteSession !== 'function') {
+          failed += 1
+          results.push({ sessionId, status: 'failed', reason: '当前 DSH 未提供删除接口' })
+          continue
+        }
+        try {
+          await workspaceRegistry.deleteSession(sessionId)
+          succeeded += 1
+          results.push({ sessionId, status: 'succeeded' })
+        } catch (error) {
+          if (isUnknownError(error)) {
+            skipped += 1
+            results.push({ sessionId, status: 'skipped', reason: '会话不存在或已删除' })
+          } else {
+            failed += 1
+            results.push({
+              sessionId,
+              status: 'failed',
+              reason: error?.message ?? String(error),
+            })
+          }
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      action,
+      requested: uniqueIds.length,
+      succeeded,
+      skipped,
+      failed,
+      results,
+    }
+  }
 }

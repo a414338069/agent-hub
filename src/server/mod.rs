@@ -77,6 +77,10 @@ pub fn router(state: AppState) -> Router {
             post(handlers::cleanup_initiative),
         )
         .route(
+            "/api/initiatives/{id}/dsh-sessions/cleanup",
+            post(handlers::cleanup_dsh_sessions),
+        )
+        .route(
             "/api/initiatives/{id}/work-packages",
             get(handlers::list_work_packages_for_initiative).post(handlers::create_work_packages),
         )

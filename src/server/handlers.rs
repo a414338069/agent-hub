@@ -13,13 +13,13 @@ use crate::hub::TimelineEventJson;
 use super::{
     ApiError, AppState,
     input::{
-        CreateInitiativeRequest, EscalateRequest, Escalation, HandoffRequest,
-        PatchInitiativeRequest, ResolveDecisionRequest, ReviewRequest, SessionOperation,
-        SessionRequest, SubmitRequest, UpdateBlueprintRequest, parse_body, parse_id, parse_seat,
-        parse_work_packages,
+        CreateInitiativeRequest, DshSessionsCleanupRequest, EscalateRequest, Escalation,
+        HandoffRequest, PatchInitiativeRequest, ResolveDecisionRequest, ReviewRequest,
+        SessionOperation, SessionRequest, SubmitRequest, UpdateBlueprintRequest, parse_body,
+        parse_id, parse_seat, parse_work_packages,
     },
     operations,
-    state::SseSubscribersByClient,
+    state::{DshSessionsCleanupCommand, SseSubscribersByClient},
 };
 use crate::{
     CLIENT_KIND_HEADER, CleanupReport, Decision, DecisionStatus, GateEvidence, GateOutcome, Handoff,
@@ -214,6 +214,93 @@ pub(crate) async fn cleanup_initiative(
     let id = parse_id(&raw_id)?;
     let report = operations::cleanup_initiative(&state, id).await?;
     Ok(Json(CleanupResponse::from_report(id, report)))
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct DshSessionsCleanupResponse {
+    dispatched: bool,
+    initiative_id: i64,
+    initiative_code: String,
+    action: String,
+    session_count: usize,
+    work_package_count: usize,
+}
+
+pub(crate) async fn cleanup_dsh_sessions(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+    body: Bytes,
+) -> Result<Json<DshSessionsCleanupResponse>, ApiError> {
+    let id = parse_id(&raw_id)?;
+    let request = DshSessionsCleanupRequest::parse(&body)?;
+    let action = request.action.trim().to_ascii_lowercase();
+    if action != "archive" && action != "delete" {
+        return Err(ApiError::from(HubError::Validation(format!(
+            "action must be archive or delete, got {:?}",
+            request.action
+        ))));
+    }
+    let (initiative, session_ids, work_package_codes) = state
+        .with_read(move |hub| {
+            let initiative = hub.get_initiative(id)?;
+            if !matches!(
+                initiative.status,
+                crate::InitiativeStatus::Completed | crate::InitiativeStatus::Cancelled
+            ) {
+                return Err(HubError::Validation(format!(
+                    "initiative {} must be COMPLETED or CANCELLED before cleaning DSH sessions (current: {})",
+                    initiative.code, initiative.status
+                )));
+            }
+            let packages = hub.list_work_packages(id)?;
+            let mut work_package_codes = Vec::with_capacity(packages.len());
+            let mut session_ids = Vec::new();
+            for package in packages {
+                work_package_codes.push(package.code.clone());
+                for session in hub.list_sessions(package.id)? {
+                    let is_dsh = session.harness.eq_ignore_ascii_case("dsh")
+                        || session.session_id.starts_with("hub-wp-");
+                    if is_dsh && !session_ids.contains(&session.session_id) {
+                        session_ids.push(session.session_id);
+                    }
+                }
+            }
+            Ok((initiative, session_ids, work_package_codes))
+        })
+        .await?;
+
+    let dsh_online = state
+        .sse_subscribers_by_client()
+        .get("dsh_bridge")
+        .copied()
+        .unwrap_or(0);
+    if dsh_online == 0 {
+        return Err(ApiError::new(
+            axum::http::StatusCode::CONFLICT,
+            "dsh_bridge_offline",
+            "DSH 桥接当前离线，请打开 DSH Desktop 后重试，或在 DSH 设置 → Agent Hub 桥接中批量清理",
+        ));
+    }
+
+    let session_count = session_ids.len();
+    let work_package_count = work_package_codes.len();
+    let initiative_code = initiative.code.clone();
+    let command = DshSessionsCleanupCommand {
+        initiative_id: initiative.id,
+        initiative_code: initiative_code.clone(),
+        action: action.clone(),
+        session_ids,
+        work_package_codes,
+    };
+    state.publish_dsh_cleanup(&command);
+    Ok(Json(DshSessionsCleanupResponse {
+        dispatched: true,
+        initiative_id: initiative.id,
+        initiative_code,
+        action,
+        session_count,
+        work_package_count,
+    }))
 }
 
 pub(crate) async fn create_work_packages(

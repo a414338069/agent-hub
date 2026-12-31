@@ -539,3 +539,14 @@ impl PatchInitiativeRequest {
         parse_body(body)
     }
 }
+
+#[derive(Debug, Deserialize, Default)]
+pub struct DshSessionsCleanupRequest {
+    pub action: String,
+}
+
+impl DshSessionsCleanupRequest {
+    pub fn parse(body: &Bytes) -> Result<Self, ApiError> {
+        parse_body(body)
+    }
+}

@@ -327,6 +327,44 @@ impl SseReader {
         Some(value)
     }
 
+    pub async fn next_named_event(&mut self, wait: Duration) -> (String, Value) {
+        loop {
+            if let Some(pair) = self.take_named_event() {
+                return pair;
+            }
+            let chunk = timeout(wait, self.response.chunk())
+                .await
+                .expect("timed out waiting for named SSE event")
+                .expect("read SSE chunk")
+                .expect("SSE stream closed before expected named event");
+            self.buffer.extend_from_slice(&chunk);
+        }
+    }
+
+    fn take_named_event(&mut self) -> Option<(String, Value)> {
+        let position = self
+            .buffer
+            .windows(2)
+            .position(|window| window == b"\n\n")?;
+        let block: Vec<u8> = self.buffer.drain(..position + 2).collect();
+        let text = std::str::from_utf8(&block[..position]).expect("SSE block UTF-8");
+        let mut event_name = String::new();
+        let mut data_lines = Vec::new();
+        for line in text.lines() {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            if let Some(value) = line.strip_prefix("event:") {
+                event_name = value.strip_prefix(' ').unwrap_or(value).to_owned();
+            } else if let Some(value) = line.strip_prefix("data:") {
+                data_lines.push(value.strip_prefix(' ').unwrap_or(value));
+            }
+        }
+        if data_lines.is_empty() {
+            return None;
+        }
+        let value: Value = serde_json::from_str(&data_lines.join("\n")).expect("SSE JSON data");
+        Some((event_name, value))
+    }
+
     pub async fn wait_for_keepalive(&mut self, wait: Duration) -> String {
         let started = tokio::time::Instant::now();
         loop {

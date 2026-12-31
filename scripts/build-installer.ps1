@@ -37,10 +37,15 @@ try {
     if (-not (Test-Path -LiteralPath $stageFull -PathType Container)) {
         throw "packaging did not produce stage directory: $stageFull"
     }
+    $rustcVersion = (& rustc -vV) -join "`n"
+    if ($LASTEXITCODE -ne 0) {
+        throw "rustc -vV failed with exit code $LASTEXITCODE"
+    }
+    $requiresWebView2LoaderDll = ($rustcVersion -match '(?m)^host:\s+\S+-gnu\s*$')
+
     $resolvedStage = (Resolve-Path -LiteralPath $stageFull).Path
     $requiredPayload = @(
         'agent-hub-desktop.exe'
-        'WebView2Loader.dll'
         'agent-hub.exe'
         'skills\hub-architect\SKILL.md'
         'skills\hub-tech-lead\SKILL.md'
@@ -79,6 +84,9 @@ try {
         'claude-hub-bridge\lib\sse.js'
         'claude-hub-bridge\lib\usage.js'
     )
+    if ($requiresWebView2LoaderDll) {
+        $requiredPayload += 'WebView2Loader.dll'
+    }
     foreach ($relative in $requiredPayload) {
         $required = Join-Path $resolvedStage $relative
         if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {

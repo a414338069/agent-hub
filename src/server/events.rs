@@ -23,6 +23,8 @@ enum StreamWake {
     Broadcast(Result<Arc<PublishedEvent>, RecvError>),
     Snapshot(String),
     WatchClosed,
+    DshCleanup(Result<Arc<str>, RecvError>),
+    DshCleanupClosed,
 }
 
 const DEFAULT_REPLAY_LIMIT: usize = 50;
@@ -237,6 +239,9 @@ pub(crate) async fn events(
     let mut subscriber_rx = matches!(client_kind, SseClientKind::Dashboard | SseClientKind::Panel)
         .then(|| state.subscribe_snapshot());
     let mut watch_active = subscriber_rx.is_some();
+    let mut dsh_cleanup_rx = (client_kind == SseClientKind::DshBridge)
+        .then(|| state.subscribe_dsh_cleanup());
+    let mut dsh_cleanup_active = dsh_cleanup_rx.is_some();
     let history = match after_id {
         Some(cursor) => load_after(&state, cursor).await?,
         None => load_latest(&state, DEFAULT_REPLAY_LIMIT).await?,
@@ -287,6 +292,18 @@ pub(crate) async fn events(
                     },
                     received = receiver.recv() => StreamWake::Broadcast(received),
                 }
+            } else if dsh_cleanup_active {
+                let cleanup_rx = dsh_cleanup_rx
+                    .as_mut()
+                    .expect("dsh cleanup receiver exists while dsh_cleanup_active");
+                tokio::select! {
+                    cmd = cleanup_rx.recv() => match cmd {
+                        Ok(json) => StreamWake::DshCleanup(Ok(json)),
+                        Err(RecvError::Closed) => StreamWake::DshCleanupClosed,
+                        Err(err) => StreamWake::DshCleanup(Err(err)),
+                    },
+                    received = receiver.recv() => StreamWake::Broadcast(received),
+                }
             } else {
                 StreamWake::Broadcast(receiver.recv().await)
             };
@@ -300,6 +317,15 @@ pub(crate) async fn events(
                     // The snapshot sender is gone; keep serving broadcast
                     // events without busy-polling the closed watch branch.
                     watch_active = false;
+                }
+                StreamWake::DshCleanup(Ok(json)) => {
+                    yield Ok::<Event, Infallible>(
+                        Event::default().event("dsh_sessions_cleanup").data(json.as_ref())
+                    );
+                }
+                StreamWake::DshCleanup(Err(_)) => {}
+                StreamWake::DshCleanupClosed => {
+                    dsh_cleanup_active = false;
                 }
                 StreamWake::Broadcast(received) => match received {
                     Ok(published) => {

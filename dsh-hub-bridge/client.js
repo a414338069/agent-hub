@@ -65,6 +65,35 @@
     '.ahb-toast[data-kind="error"] p{color:var(--dsw-alias-state-error-primary,#cf222e)}',
     '.ahb-state-card{padding:16px 14px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}',
     '.ahb-state-text{margin:0;font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary,#57606a)}',
+    '.ahb-toolbar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:10px 14px;border-bottom:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.25));background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.04))}',
+    '.ahb-pill-tabs{display:inline-flex;align-items:center;gap:4px}',
+    '.ahb-pill-tab{height:26px;padding:0 10px;border:1px solid var(--dsw-alias-border-l3,rgba(128,128,128,.3));border-radius:999px;background:transparent;color:var(--dsw-alias-label-secondary,#57606a);font-size:12px;font-weight:500;font-family:inherit;cursor:pointer}',
+    '.ahb-pill-tab[data-active="true"]{background:var(--dsw-alias-brand-primary,var(--dsw-alias-state-business-primary,#1f6feb));color:var(--dsw-alias-label-on-color,#ffffff);border-color:transparent}',
+    '.ahb-toolbar-actions{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap}',
+    '.ahb-btn--sm{height:26px;padding:0 10px;font-size:12px}',
+    '.ahb-btn--danger{color:var(--dsw-alias-state-error-primary,#cf222e);border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary,#cf222e) 35%,transparent)}',
+    '.ahb-btn--danger:hover:not(:disabled){background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#cf222e) 10%,transparent)}',
+    '.ahb-btn--danger-solid{background:var(--dsw-alias-state-error-primary,#cf222e);color:var(--dsw-alias-label-on-color,#ffffff);border-color:transparent}',
+    '.ahb-btn--danger-solid:hover:not(:disabled){background:var(--dsw-alias-state-error-primary,#cf222e);opacity:.9}',
+    '.ahb-group-list{display:flex;flex-direction:column}',
+    '.ahb-init-row{border-bottom:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.22))}',
+    '.ahb-init-row:last-child{border-bottom:0}',
+    '.ahb-init-head{display:flex;align-items:center;gap:8px;padding:10px 14px;min-width:0}',
+    '.ahb-init-main{flex:1 1 auto;min-width:0;display:flex;align-items:center;gap:6px;flex-wrap:wrap}',
+    '.ahb-init-code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;font-weight:600;padding:1px 6px;border-radius:4px;background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.1));color:var(--dsw-alias-label-primary,#1f2328)}',
+    '.ahb-init-title{font-size:12.5px;font-weight:500;color:var(--dsw-alias-label-primary,#1f2328);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:260px}',
+    '.ahb-init-badge{font-size:11px;line-height:16px;padding:1px 6px;border-radius:999px;border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.25));color:var(--dsw-alias-label-secondary,#57606a);background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.06))}',
+    '.ahb-init-badge[data-tone="ok"]{color:var(--dsw-alias-state-success-primary,#1a7f37);border-color:color-mix(in srgb,var(--dsw-alias-state-success-primary,#1a7f37) 30%,transparent)}',
+    '.ahb-init-badge[data-tone="warn"]{color:var(--dsw-alias-state-warn-primary,#9a6700);border-color:color-mix(in srgb,var(--dsw-alias-state-warn-primary,#9a6700) 30%,transparent)}',
+    '.ahb-init-badge[data-tone="danger"]{color:var(--dsw-alias-state-error-primary,#cf222e);border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary,#cf222e) 30%,transparent)}',
+    '.ahb-init-meta{flex:none;font-size:11.5px;color:var(--dsw-alias-label-tertiary,#656d76);white-space:nowrap}',
+    '.ahb-sess-list{display:flex;flex-direction:column;gap:4px;padding:0 14px 10px 36px}',
+    '.ahb-sess-row{display:flex;align-items:center;gap:8px;min-width:0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary,#57606a)}',
+    '.ahb-sess-title{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+    '.ahb-batch-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:10px 14px;border-top:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.25));background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.04))}',
+    '.ahb-batch-actions{display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap}',
+    '.ahb-confirm-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:9px 14px;border-top:1px solid color-mix(in srgb,var(--dsw-alias-state-error-primary,#cf222e) 30%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#cf222e) 8%,transparent);font-size:12px;color:var(--dsw-alias-state-error-primary,#cf222e)}',
+    '.ahb-chk{width:14px;height:14px;margin:0;accent-color:var(--dsw-alias-brand-primary,var(--dsw-alias-state-business-primary,#1f6feb));cursor:pointer;flex:none}',
   ].join('')
 
   function ensureStyles() {
@@ -314,9 +343,40 @@
         const [testResult, setTestResult] = useState(null)
         const [saving, setSaving] = useState(false)
         const [saveMessage, setSaveMessage] = useState(null)
+        const [sessionListing, setSessionListing] = useState(null)
+        const [sessionsLoading, setSessionsLoading] = useState(false)
+        const [sessionsError, setSessionsError] = useState(null)
+        const [sessionFilter, setSessionFilter] = useState('terminal')
+        const [selectedSessionIds, setSelectedSessionIds] = useState(() => new Set())
+        const [expandedGroups, setExpandedGroups] = useState(() => new Set())
+        const [cleanupBusy, setCleanupBusy] = useState(false)
+        const [confirmDelete, setConfirmDelete] = useState(false)
+        const [cleanupResult, setCleanupResult] = useState(null)
 
         useEffect(() => {
           ensureStyles()
+        }, [])
+
+        const loadManagedSessions = useCallback(async () => {
+          setSessionsLoading(true)
+          setSessionsError(null)
+          try {
+            const data = await apiRequest('sessions')
+            setSessionListing(data)
+            setSelectedSessionIds((prev) => {
+              const valid = new Set()
+              for (const g of Array.isArray(data?.groups) ? data.groups : []) {
+                for (const s of Array.isArray(g?.sessions) ? g.sessions : []) {
+                  if (prev.has(s.sessionId)) valid.add(s.sessionId)
+                }
+              }
+              return valid
+            })
+          } catch (error) {
+            setSessionsError(errorMessage(error))
+          } finally {
+            setSessionsLoading(false)
+          }
         }, [])
 
         // State setters are stable, so an empty dependency list keeps the mount fetch to once.
@@ -348,7 +408,8 @@
 
         useEffect(() => {
           loadState()
-        }, [loadState])
+          loadManagedSessions()
+        }, [loadState, loadManagedSessions])
 
         const catalog = useMemo(
           () => (Array.isArray(server?.catalog) ? server.catalog : []),
@@ -688,11 +749,249 @@
                 }),
                 h('span', { className: 'ahb-field-hint' }, '单会话连续推进轮次上限；保存时同步中台 /api/config')))))
 
+        const allGroups = useMemo(
+          () => (Array.isArray(sessionListing?.groups) ? sessionListing.groups : []),
+          [sessionListing],
+        )
+        const visibleGroups = useMemo(
+          () => (sessionFilter === 'terminal' ? allGroups.filter((g) => g.isTerminal) : allGroups),
+          [allGroups, sessionFilter],
+        )
+        const selectedCount = selectedSessionIds.size
+        const hasActiveSelected = useMemo(() => {
+          if (selectedCount === 0) return false
+          for (const g of allGroups) {
+            if (g.isTerminal) continue
+            for (const s of g.sessions ?? []) {
+              if (selectedSessionIds.has(s.sessionId)) return true
+            }
+          }
+          return false
+        }, [allGroups, selectedSessionIds, selectedCount])
+
+        const toggleGroupSelection = (group) => {
+          const ids = (group.sessions ?? []).map((s) => s.sessionId)
+          if (ids.length === 0) return
+          setConfirmDelete(false)
+          setSelectedSessionIds((prev) => {
+            const next = new Set(prev)
+            const allSelected = ids.every((id) => next.has(id))
+            if (allSelected) {
+              for (const id of ids) next.delete(id)
+            } else {
+              for (const id of ids) next.add(id)
+            }
+            return next
+          })
+        }
+
+        const toggleSessionSelection = (sessionId) => {
+          setConfirmDelete(false)
+          setSelectedSessionIds((prev) => {
+            const next = new Set(prev)
+            if (next.has(sessionId)) next.delete(sessionId)
+            else next.add(sessionId)
+            return next
+          })
+        }
+
+        const selectAllTerminal = () => {
+          setConfirmDelete(false)
+          const next = new Set()
+          for (const g of allGroups) {
+            if (!g.isTerminal) continue
+            for (const s of g.sessions ?? []) next.add(s.sessionId)
+          }
+          setSelectedSessionIds(next)
+        }
+
+        const toggleGroupExpand = (key) => {
+          setExpandedGroups((prev) => {
+            const next = new Set(prev)
+            if (next.has(key)) next.delete(key)
+            else next.add(key)
+            return next
+          })
+        }
+
+        const runCleanup = async (action) => {
+          if (selectedSessionIds.size === 0 || cleanupBusy) return
+          setCleanupBusy(true)
+          setCleanupResult(null)
+          try {
+            const res = await apiRequest('sessions/cleanup', {
+              method: 'POST',
+              body: {
+                action,
+                sessionIds: [...selectedSessionIds],
+                ...(hasActiveSelected ? { allowActive: true } : {}),
+              },
+            })
+            const verb = action === 'archive' ? '归档' : '删除'
+            setCleanupResult({
+              kind: res?.failed > 0 ? 'warn' : 'success',
+              text: `已${verb} ${res?.succeeded ?? 0} 个，跳过 ${res?.skipped ?? 0} 个，失败 ${res?.failed ?? 0} 个。`,
+            })
+            setConfirmDelete(false)
+            setSelectedSessionIds(new Set())
+            await loadManagedSessions()
+          } catch (error) {
+            setCleanupResult({
+              kind: 'error',
+              text: `批量清理失败：${errorMessage(error)}`,
+            })
+          } finally {
+            setCleanupBusy(false)
+          }
+        }
+
+        const statusBadgeOfGroup = (status) => {
+          if (status === 'COMPLETED') return { label: '已完成', tone: 'ok' }
+          if (status === 'CANCELLED') return { label: '已取消', tone: 'danger' }
+          if (status === 'ORPHAN') return { label: '历史遗留', tone: 'warn' }
+          if (status === 'PAUSED') return { label: '已急停', tone: 'warn' }
+          return { label: '进行中', tone: 'neutral' }
+        }
+
+        const canArchive = Boolean(sessionListing?.capabilities?.archive)
+        const canDelete = Boolean(sessionListing?.capabilities?.delete)
+        const cleanupSection = h('div', { key: 'cleanup-group', className: 'ahb-group' },
+          h('h3', { className: 'ahb-sec-title' }, '需求单会话清理'),
+          h('div', { className: 'ahb-card' },
+            h('div', { className: 'ahb-toolbar' },
+              h('div', { className: 'ahb-pill-tabs' },
+                h('button', {
+                  type: 'button',
+                  className: 'ahb-pill-tab',
+                  'data-active': sessionFilter === 'terminal' ? 'true' : 'false',
+                  onClick: () => setSessionFilter('terminal'),
+                }, '已完结需求单'),
+                h('button', {
+                  type: 'button',
+                  className: 'ahb-pill-tab',
+                  'data-active': sessionFilter === 'all' ? 'true' : 'false',
+                  onClick: () => setSessionFilter('all'),
+                }, '全部')),
+              h('div', { className: 'ahb-toolbar-actions' },
+                h('button', {
+                  type: 'button',
+                  className: 'ahb-btn ahb-btn--sm',
+                  onClick: selectAllTerminal,
+                  disabled: sessionsLoading || cleanupBusy,
+                }, '全选已完结'),
+                h('button', {
+                  type: 'button',
+                  className: 'ahb-btn ahb-btn--sm',
+                  onClick: () => { setConfirmDelete(false); setSelectedSessionIds(new Set()) },
+                  disabled: selectedCount === 0 || cleanupBusy,
+                }, '清空选择'),
+                h('button', {
+                  type: 'button',
+                  className: 'ahb-btn ahb-btn--sm',
+                  onClick: loadManagedSessions,
+                  disabled: sessionsLoading || cleanupBusy,
+                }, sessionsLoading ? '刷新中…' : '刷新'))),
+            sessionsError
+              ? h('p', { className: 'ahb-notice', style: { color: 'var(--dsw-alias-state-error-primary,#cf222e)' } }, `读取会话失败：${sessionsError}`)
+              : sessionListing && sessionListing.hubOnline === false
+                ? h('p', { className: 'ahb-notice' }, '中台当前离线：仅展示 DSH 中可识别的 [WP-*] 历史遗留会话。')
+                : null,
+            visibleGroups.length === 0
+              ? h('div', { className: 'ahb-row' },
+                h('p', { className: 'ahb-hint' }, sessionsLoading ? '正在扫描 DSH 会话…' : '当前筛选下没有可管理的 Agent Hub 会话。'))
+              : h('div', { className: 'ahb-group-list' },
+                visibleGroups.map((group) => {
+                  const gIds = (group.sessions ?? []).map((s) => s.sessionId)
+                  const allChecked = gIds.length > 0 && gIds.every((id) => selectedSessionIds.has(id))
+                  const expanded = expandedGroups.has(group.key)
+                  const badge = statusBadgeOfGroup(group.status)
+                  return h('div', { key: group.key, className: 'ahb-init-row' },
+                    h('div', { className: 'ahb-init-head' },
+                      h('input', {
+                        type: 'checkbox',
+                        className: 'ahb-chk',
+                        'aria-label': `选择需求单 ${group.code}`,
+                        checked: allChecked,
+                        disabled: gIds.length === 0 || cleanupBusy,
+                        onChange: () => toggleGroupSelection(group),
+                      }),
+                      h('div', { className: 'ahb-init-main' },
+                        h('span', { className: 'ahb-init-code' }, group.code),
+                        h('span', { className: 'ahb-init-title', title: group.title }, group.title),
+                        h('span', { className: 'ahb-init-badge', 'data-tone': badge.tone }, badge.label),
+                        !group.isTerminal
+                          ? h('span', { className: 'ahb-init-badge', 'data-tone': 'warn' }, '推进中 · 默认保护')
+                          : null),
+                      h('span', { className: 'ahb-init-meta' }, `侧边栏 ${group.visibleCount} · 已归档 ${group.archivedCount}`),
+                      h('button', {
+                        type: 'button',
+                        className: 'ahb-btn ahb-btn--sm',
+                        onClick: () => toggleGroupExpand(group.key),
+                      }, expanded ? '收起' : '展开')),
+                    expanded
+                      ? h('div', { className: 'ahb-sess-list' },
+                        (group.sessions ?? []).map((session) =>
+                          h('label', { key: session.sessionId, className: 'ahb-sess-row' },
+                            h('input', {
+                              type: 'checkbox',
+                              className: 'ahb-chk',
+                              checked: selectedSessionIds.has(session.sessionId),
+                              disabled: cleanupBusy,
+                              onChange: () => toggleSessionSelection(session.sessionId),
+                            }),
+                            h('span', { className: 'ahb-sess-title', title: `${session.title} (${session.sessionId})` }, session.title),
+                            h('span', { className: 'ahb-init-badge', 'data-tone': session.archived ? 'neutral' : 'ok' }, session.archived ? '已归档' : '侧边栏可见'))))
+                      : null)
+                })),
+            confirmDelete && selectedCount > 0
+              ? h('div', { className: 'ahb-confirm-bar', role: 'alert' },
+                h('span', null, `确认永久删除已选 ${selectedCount} 个 DSH 会话？删除后无法恢复。`),
+                h('div', { className: 'ahb-batch-actions' },
+                  h('button', {
+                    type: 'button',
+                    className: 'ahb-btn ahb-btn--sm ahb-btn--danger-solid',
+                    disabled: cleanupBusy,
+                    onClick: () => runCleanup('delete'),
+                  }, cleanupBusy ? '删除中…' : '确认删除'),
+                  h('button', {
+                    type: 'button',
+                    className: 'ahb-btn ahb-btn--sm',
+                    disabled: cleanupBusy,
+                    onClick: () => setConfirmDelete(false),
+                  }, '取消')))
+              : null,
+            h('div', { className: 'ahb-batch-bar' },
+              h('span', { className: 'ahb-hint' },
+                selectedCount > 0
+                  ? `已选 ${selectedCount} 个会话${hasActiveSelected ? '（含推进中需求单）' : ''}`
+                  : '推进期间保留会话便于回看进度，完结后可按需求单批量归档或删除。'),
+              h('div', { className: 'ahb-batch-actions' },
+                h('button', {
+                  type: 'button',
+                  className: 'ahb-btn ahb-btn--sm',
+                  disabled: selectedCount === 0 || cleanupBusy || !canArchive,
+                  title: canArchive ? '从 DSH 侧边栏隐藏，可随时恢复' : '当前 DSH 未提供归档能力',
+                  onClick: () => runCleanup('archive'),
+                }, cleanupBusy ? '处理中…' : '批量归档'),
+                h('button', {
+                  type: 'button',
+                  className: 'ahb-btn ahb-btn--sm ahb-btn--danger',
+                  disabled: selectedCount === 0 || cleanupBusy || !canDelete,
+                  title: canDelete ? '永久删除所选会话及历史记录' : '当前 DSH 未提供删除能力',
+                  onClick: () => setConfirmDelete(true),
+                }, '批量删除'))),
+            cleanupResult
+              ? h('div', { className: 'ahb-row' },
+                h('div', { className: 'ahb-toast', 'data-kind': cleanupResult.kind },
+                  h('p', null, cleanupResult.text)))
+              : null))
+
         const children = [
           renderHeader(statusBadge),
           modelSection,
           connectionSection,
           thresholdsSection,
+          cleanupSection,
         ]
         if (validationError) {
           children.push(

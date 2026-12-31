@@ -15,9 +15,11 @@ fn main() {
     if env::var_os("CARGO_FEATURE_DESKTOP").is_none() {
         return;
     }
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
-        || env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("gnu")
-    {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    if target_env != "gnu" && target_env != "msvc" {
         return;
     }
 
@@ -25,18 +27,27 @@ fn main() {
         Some(path) => PathBuf::from(path),
         None => {
             println!(
-                "cargo:warning=desktop build: OUT_DIR is unavailable; WebView2Loader.dll was not copied"
+                "cargo:warning=desktop build: OUT_DIR is unavailable; desktop icon and WebView2Loader.dll were not configured"
             );
             return;
         }
     };
-    let icon_object = compile_icon_resource(&out_dir);
-    // Scope the resource object to the desktop binary only. A global
+    let icon_artifact = if target_env == "gnu" {
+        compile_icon_resource(&out_dir)
+    } else {
+        write_msvc_icon_res(&out_dir)
+    };
+    // Scope the resource object/file to the desktop binary only. A global
     // rustc-link-arg would leak the icon section into the dependency-free CLI.
     println!(
         "cargo:rustc-link-arg-bin=agent-hub-desktop={}",
-        icon_object.display()
+        icon_artifact.display()
     );
+    // On MSVC, webview2-com-sys statically links WebView2LoaderStatic.lib, so
+    // no sidecar WebView2Loader.dll is required next to the executable.
+    if target_env != "gnu" {
+        return;
+    }
     let Some(profile_dir) = profile_dir(&out_dir) else {
         println!(
             "cargo:warning=desktop build: cannot locate the profile directory from OUT_DIR={}; WebView2Loader.dll was not copied",
@@ -65,6 +76,28 @@ fn main() {
         return;
     }
     println!("cargo:rerun-if-changed={}", source.display());
+}
+
+fn write_msvc_icon_res(out_dir: &Path) -> PathBuf {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let assets_dir = manifest_dir.join("assets");
+    let rc_path = assets_dir.join("agent-hub.rc");
+    let ico_path = assets_dir.join("agent-hub.ico");
+    for asset in [&rc_path, &ico_path] {
+        assert!(
+            asset.is_file(),
+            "desktop build: required icon resource is missing: {}",
+            asset.display()
+        );
+    }
+    let res_path = out_dir.join("agent-hub-icon.res");
+    fs::write(&res_path, encode_res_envelope(&rc_path, &assets_dir)).unwrap_or_else(|error| {
+        panic!(
+            "desktop build: failed to write {}: {error}",
+            res_path.display()
+        )
+    });
+    res_path
 }
 
 fn compile_icon_resource(out_dir: &Path) -> PathBuf {

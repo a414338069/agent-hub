@@ -177,6 +177,7 @@ mkdir -p \
   "$APP_DIR/Contents/Resources/skills/hub-architect" \
   "$APP_DIR/Contents/Resources/skills/hub-tech-lead" \
   "$APP_DIR/Contents/Resources/dsh-hub-bridge/lib" \
+  "$APP_DIR/Contents/Resources/pi-hub-bridge/lib" \
   "$APP_DIR/Contents/Resources/codex-hub-bridge/lib" \
   "$APP_DIR/Contents/Resources/claude-hub-bridge/lib"
 
@@ -201,6 +202,28 @@ done
 # Sanity check: ensure test/ and test-kit/ are never shipped.
 if [[ -e "$BRIDGE_DST/test" || -e "$BRIDGE_DST/test-kit" ]]; then
   echo "error: test/ or test-kit/ unexpectedly present in bundle" >&2
+  exit 1
+fi
+
+PI_BRIDGE_SRC="$REPO_ROOT/pi-hub-bridge"
+PI_BRIDGE_DST="$APP_DIR/Contents/Resources/pi-hub-bridge"
+for rel in package.json README.md index.js worker.mjs; do
+  cp "$PI_BRIDGE_SRC/$rel" "$PI_BRIDGE_DST/$rel"
+done
+for js_file in "$PI_BRIDGE_SRC"/lib/*.js; do
+  cp "$js_file" "$PI_BRIDGE_DST/lib/"
+done
+
+# Sanity check: the pure Pi bridge runtime (10 files) ships without tests.
+for rel in package.json README.md index.js worker.mjs \
+  lib/config.js lib/http.js lib/sse.js lib/messages.js lib/rpc-client.js lib/usage.js; do
+  if [[ ! -f "$PI_BRIDGE_DST/$rel" ]]; then
+    echo "error: pi-hub-bridge payload is missing $rel" >&2
+    exit 1
+  fi
+done
+if [[ -e "$PI_BRIDGE_DST/test" || -e "$PI_BRIDGE_DST/test-kit" ]]; then
+  echo "error: pi-hub-bridge test/ or test-kit/ unexpectedly present in bundle" >&2
   exit 1
 fi
 

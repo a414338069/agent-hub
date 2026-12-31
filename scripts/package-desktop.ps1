@@ -30,15 +30,24 @@ try {
     $metadata = ($metadataText -join "`n") | ConvertFrom-Json
     $profileDir = Join-Path ([string]$metadata.target_directory) 'release'
 
+    $rustcVersion = (& rustc -vV) -join "`n"
+    if ($LASTEXITCODE -ne 0) {
+        throw "rustc -vV failed with exit code $LASTEXITCODE"
+    }
+    $requiresWebView2LoaderDll = ($rustcVersion -match '(?m)^host:\s+\S+-gnu\s*$')
+
     # The explicit payload manifest keeps test/ and test-kit/ out of the
     # distributable green directory and makes every copied byte hashed below.
     $payload = @(
         [pscustomobject]@{ RelativePath = 'agent-hub-desktop.exe'; Source = (Join-Path $profileDir 'agent-hub-desktop.exe') }
-        [pscustomobject]@{ RelativePath = 'WebView2Loader.dll'; Source = (Join-Path $profileDir 'WebView2Loader.dll') }
         [pscustomobject]@{ RelativePath = 'agent-hub.exe'; Source = (Join-Path $profileDir 'agent-hub.exe') }
         [pscustomobject]@{ RelativePath = 'skills\hub-architect\SKILL.md'; Source = (Join-Path $repo 'skills\hub-architect\SKILL.md') }
         [pscustomobject]@{ RelativePath = 'skills\hub-tech-lead\SKILL.md'; Source = (Join-Path $repo 'skills\hub-tech-lead\SKILL.md') }
     )
+    $webView2LoaderSource = Join-Path $profileDir 'WebView2Loader.dll'
+    if ($requiresWebView2LoaderDll -or (Test-Path -LiteralPath $webView2LoaderSource -PathType Leaf)) {
+        $payload += [pscustomobject]@{ RelativePath = 'WebView2Loader.dll'; Source = $webView2LoaderSource }
+    }
     $bridgeRoot = Join-Path $repo 'dsh-hub-bridge'
     foreach ($relative in @('package.json', 'cordis.patch.yml', 'index.js', 'client.js', 'README.md')) {
         $payload += [pscustomobject]@{

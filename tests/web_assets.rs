@@ -2346,3 +2346,38 @@ fn v061_runtime_concurrency_and_usage_sync_contracts() {
         "styles.css must style v0.6.1 drawer action buttons"
     );
 }
+
+#[test]
+fn wp_overview_redesign_and_dsh_session_cleanup_contracts() {
+    for needle in [
+        "wp-kpi-strip",
+        "wp-runtime-strip",
+        "boundary-grid--pair",
+        "verify-cmd-box",
+        "verify-cmd-pre",
+        "usage-detail-grid--compact",
+        "usage-detail-foot",
+        "cleanup-dsh-sessions",
+        "function openCleanupDshSessionsModal(",
+        "/dsh-sessions/cleanup",
+    ] {
+        assert!(
+            APP_JS.contains(needle),
+            "app.js missing WP overview redesign / DSH cleanup contract: {needle}"
+        );
+    }
+    for rule in [
+        ".wp-kpi-strip",
+        ".wp-runtime-strip",
+        ".boundary-grid--pair",
+        ".verify-cmd-box",
+        ".verify-cmd-pre",
+        ".usage-detail-grid--compact",
+        ".usage-detail-foot",
+    ] {
+        assert!(
+            STYLES_CSS.contains(rule),
+            "styles.css missing WP overview redesign rule: {rule}"
+        );
+    }
+}

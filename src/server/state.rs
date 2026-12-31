@@ -109,9 +109,21 @@ impl PublishedEvent {
     }
 }
 
+/// Ephemeral command pushed over SSE to connected `dsh_bridge` clients to
+/// batch-archive or delete DSH sessions belonging to a terminal initiative.
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct DshSessionsCleanupCommand {
+    pub(crate) initiative_id: i64,
+    pub(crate) initiative_code: String,
+    pub(crate) action: String,
+    pub(crate) session_ids: Vec<String>,
+    pub(crate) work_package_codes: Vec<String>,
+}
+
 #[derive(Clone)]
 pub struct EventBus {
     sender: broadcast::Sender<Arc<PublishedEvent>>,
+    dsh_cleanup: broadcast::Sender<Arc<str>>,
     clients: Arc<SseClientCounts>,
 }
 
@@ -276,14 +288,28 @@ pub struct SubscriberSnapshot {
 impl EventBus {
     pub fn new(capacity: usize) -> Self {
         let (sender, _) = broadcast::channel(capacity.max(1));
+        let (dsh_cleanup, _) = broadcast::channel(32);
         Self {
             sender,
+            dsh_cleanup,
             clients: Arc::new(SseClientCounts::default()),
         }
     }
 
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<Arc<PublishedEvent>> {
         self.sender.subscribe()
+    }
+
+    pub(crate) fn publish_dsh_cleanup(&self, command: &DshSessionsCleanupCommand) -> usize {
+        let Ok(json) = serde_json::to_string(command) else {
+            return 0;
+        };
+        let payload: Arc<str> = Arc::from(json);
+        self.dsh_cleanup.send(payload).unwrap_or(0)
+    }
+
+    pub(crate) fn subscribe_dsh_cleanup(&self) -> broadcast::Receiver<Arc<str>> {
+        self.dsh_cleanup.subscribe()
     }
 
     /// Subscribe one SSE connection and reserve its per-client slot. The
@@ -540,6 +566,14 @@ impl AppState {
 
     pub(crate) fn subscribe_snapshot(&self) -> watch::Receiver<SubscriberSnapshot> {
         self.inner.events.subscribe_snapshot()
+    }
+
+    pub(crate) fn publish_dsh_cleanup(&self, command: &DshSessionsCleanupCommand) -> usize {
+        self.inner.events.publish_dsh_cleanup(command)
+    }
+
+    pub(crate) fn subscribe_dsh_cleanup(&self) -> broadcast::Receiver<Arc<str>> {
+        self.inner.events.subscribe_dsh_cleanup()
     }
 
     pub(crate) fn sse_subscribers(&self) -> usize {

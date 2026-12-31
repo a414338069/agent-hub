@@ -92,13 +92,21 @@ function makeState(overrides = {}) {
   }
 }
 
-function loadClient(responses = []) {
+function loadClient(responses = [], options = {}) {
   const { React, mount } = createFakeReact()
   const registrations = []
   const requireCalls = []
   const fetchCalls = []
   const queue = [...responses]
   const fetchStub = async (url, init) => {
+    if (url === 'api/dsh-hub-bridge/sessions' && !options.scriptSessions) {
+      return jsonResponse({
+        hubOnline: true,
+        capabilities: { archive: true, delete: true },
+        groups: [],
+        totals: { groups: 0, sessions: 0, visible: 0, archived: 0 },
+      })
+    }
     fetchCalls.push({ url, init })
     if (queue.length === 0) throw new Error(`unexpected fetch: ${url}`)
     const entry = queue.shift()

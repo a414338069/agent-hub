@@ -1183,7 +1183,68 @@ export class HubBridge {
     await this.#archiveSession(workPackageId, sessionId)
   }
 
+  async #handleDshSessionsCleanup(command) {
+    const action = command?.action
+    if (action !== 'archive' && action !== 'delete') return
+    const targetIds = new Set(
+      (Array.isArray(command?.session_ids) ? command.session_ids : [])
+        .filter((id) => typeof id === 'string' && id.trim() !== '')
+        .map((id) => id.trim()),
+    )
+    const codeSet = new Set(
+      (Array.isArray(command?.work_package_codes) ? command.work_package_codes : [])
+        .filter((code) => typeof code === 'string' && code.trim() !== '')
+        .map((code) => code.trim().toUpperCase()),
+    )
+    if (codeSet.size > 0) {
+      const registry = this.ctx?.workspaceRegistry
+      if (typeof registry?.listStoredHeaders === 'function') {
+        try {
+          const headers = await registry.listStoredHeaders()
+          for (const header of Array.isArray(headers) ? headers : []) {
+            const match = /^\[([A-Za-z0-9_-]+)\]\s/.exec(header?.title ?? '')
+            if (match && codeSet.has(match[1].toUpperCase()) && typeof header.id === 'string') {
+              targetIds.add(header.id)
+            }
+          }
+        } catch (error) {
+          this.#logWarning('listStoredHeaders failed during dsh_sessions_cleanup', error)
+        }
+      }
+      const sessionsService = this.ctx?.sessions
+      if (typeof sessionsService?.list === 'function') {
+        try {
+          for (const item of sessionsService.list() ?? []) {
+            const header = item?.header ?? item
+            const match = /^\[([A-Za-z0-9_-]+)\]\s/.exec(header?.title ?? '')
+            if (match && codeSet.has(match[1].toUpperCase()) && typeof header.id === 'string') {
+              targetIds.add(header.id)
+            }
+          }
+        } catch (error) {
+          this.#logWarning('sessions.list failed during dsh_sessions_cleanup', error)
+        }
+      }
+    }
+    const summary = await this.sessions.cleanupSessions({
+      action,
+      sessionIds: [...targetIds],
+    })
+    const label = command?.initiative_code ?? command?.initiative_id ?? 'unknown'
+    this.logger?.info?.(
+      `agent-hub: dsh_sessions_cleanup (${action}) for ${label}: succeeded=${summary.succeeded} skipped=${summary.skipped} failed=${summary.failed}`,
+    )
+  }
+
   async #onTimelineEvent(event, message) {
+    if (message?.event === 'dsh_sessions_cleanup') {
+      try {
+        await this.#handleDshSessionsCleanup(event)
+      } catch (error) {
+        this.#logWarning('handling dsh_sessions_cleanup SSE event failed', error)
+      }
+      return
+    }
     const eventId = Number(message?.id ?? event?.id)
     try {
       const type = event?.event_type

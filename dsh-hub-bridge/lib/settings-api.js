@@ -17,6 +17,8 @@ export const SETTINGS_API = Object.freeze({
   state: '/api/dsh-hub-bridge/state',
   config: '/api/dsh-hub-bridge/config',
   test: '/api/dsh-hub-bridge/test',
+  sessions: '/api/dsh-hub-bridge/sessions',
+  cleanup: '/api/dsh-hub-bridge/sessions/cleanup',
 })
 
 function messageOf(error) {
@@ -418,6 +420,92 @@ async function handleTest({ bridge, request, fetchImpl, now, timeoutMs }) {
   })
 }
 
+async function fetchHubSnapshotForSessions({ bridge, request, timeoutMs }) {
+  const timeoutSignal =
+    typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(timeoutMs) : undefined
+  let signal = timeoutSignal
+  if (request?.signal && timeoutSignal && typeof AbortSignal.any === 'function') {
+    signal = AbortSignal.any([request.signal, timeoutSignal])
+  } else if (!signal) {
+    signal = request?.signal
+  }
+  try {
+    const [initiatives, packages, hubSessions] = await Promise.all([
+      bridge.client.get('/api/initiatives', { signal }),
+      bridge.client.get('/api/work-packages', { signal }),
+      bridge.client.get('/api/sessions', { signal }),
+    ])
+    return {
+      hubOnline: true,
+      initiatives: Array.isArray(initiatives) ? initiatives : [],
+      packages: Array.isArray(packages) ? packages : [],
+      hubSessions: Array.isArray(hubSessions) ? hubSessions : [],
+    }
+  } catch {
+    return {
+      hubOnline: false,
+      initiatives: [],
+      packages: [],
+      hubSessions: [],
+    }
+  }
+}
+
+async function handleListSessions({ bridge, request, timeoutMs = 5000 }) {
+  const snapshot = await fetchHubSnapshotForSessions({ bridge, request, timeoutMs })
+  const listing = await bridge.sessions.listManagedSessions({
+    initiatives: snapshot.initiatives,
+    packages: snapshot.packages,
+    hubSessions: snapshot.hubSessions,
+  })
+  return jsonResponse(200, { ...listing, hubOnline: snapshot.hubOnline })
+}
+
+async function handleCleanupSessions({ bridge, request, timeoutMs = 5000 }) {
+  let body
+  try {
+    body = await request.json()
+  } catch {
+    return errorResponse(400, '请求体不是合法 JSON')
+  }
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+    return errorResponse(400, '请求体必须是 JSON 对象')
+  }
+  const action = body.action
+  if (action !== 'archive' && action !== 'delete') {
+    return errorResponse(400, 'action 必须是 archive 或 delete')
+  }
+  const sessionIds = Array.isArray(body.sessionIds)
+    ? body.sessionIds.filter((id) => typeof id === 'string' && id.trim() !== '').map((id) => id.trim())
+    : []
+  if (sessionIds.length === 0) {
+    return errorResponse(400, 'sessionIds 必须是非空数组')
+  }
+  const allowActive = body.allowActive === true
+  const protectedSessionIds = new Set()
+  if (!allowActive) {
+    const snapshot = await fetchHubSnapshotForSessions({ bridge, request, timeoutMs })
+    if (snapshot.hubOnline) {
+      const listing = await bridge.sessions.listManagedSessions({
+        initiatives: snapshot.initiatives,
+        packages: snapshot.packages,
+        hubSessions: snapshot.hubSessions,
+      })
+      for (const group of listing.groups) {
+        if (!group.isTerminal) {
+          for (const session of group.sessions) protectedSessionIds.add(session.sessionId)
+        }
+      }
+    }
+  }
+  const summary = await bridge.sessions.cleanupSessions({
+    action,
+    sessionIds,
+    protectedSessionIds,
+  })
+  return jsonResponse(200, summary)
+}
+
 /**
  * Register the optional settings page API on the Host fetch bridge. Missing
  * `ctx.inject` / `connection` must never affect the core Agent Hub bridge, so
@@ -452,6 +540,22 @@ export function registerSettingsApi({ ctx, bridge, runtime = {} }) {
       requestBody: 'buffered',
       fetch: guard(logger, (request) =>
         handleTest({ bridge, request, fetchImpl, now, timeoutMs }),
+      ),
+    },
+    {
+      path: SETTINGS_API.sessions,
+      methods: ['GET'],
+      requestBody: 'buffered',
+      fetch: guard(logger, (request) =>
+        handleListSessions({ bridge, request, timeoutMs }),
+      ),
+    },
+    {
+      path: SETTINGS_API.cleanup,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: guard(logger, (request) =>
+        handleCleanupSessions({ bridge, request, timeoutMs }),
       ),
     },
   ]

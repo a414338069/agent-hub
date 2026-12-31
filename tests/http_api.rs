@@ -2720,3 +2720,89 @@ async fn complete_initiative_auto_syncs_architect_usage_and_ignores_missing_brai
     assert_eq!(usage["by_work_package"][0]["architect"]["input_tokens"], 500);
     assert_eq!(usage["initiative_overhead"]["input_tokens"], 1200);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dsh_sessions_cleanup_validates_state_checks_bridge_and_dispatches_sse_event() {
+    let repo = GitRepo::new();
+    let server = TestServer::start().await;
+    let http = &server.http;
+    let repo_path = repo.repo.to_string_lossy().into_owned();
+    let initiative = create_locked_initiative(http, &repo_path).await;
+    let initiative_id = initiative["id"].as_i64().unwrap();
+    let package = add_work_package(http, initiative_id, "DSH-CLN-1").await;
+    let package_id = package["id"].as_i64().unwrap();
+    let _claimed = claim_and_commit(http, &repo, &package).await;
+    let (status, _) = http
+        .post(
+            &format!("/api/work-packages/{package_id}/sessions"),
+            Some(json!({
+                "action": "register",
+                "harness": "dsh",
+                "session_id": "hub-wp-cln-1",
+                "seat": "lead",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let cleanup_path = format!("/api/initiatives/{initiative_id}/dsh-sessions/cleanup");
+
+    // Rejects invalid action.
+    let (status, err) = http
+        .post(&cleanup_path, Some(json!({ "action": "wipe" })))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+
+    // Rejects ACTIVE initiative.
+    let (status, err) = http
+        .post(&cleanup_path, Some(json!({ "action": "archive" })))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+
+    // Finish WP and complete initiative.
+    let _ = submit_for_review(http, package_id).await;
+    let (status, approved) = http
+        .post(
+            &format!("/api/work-packages/{package_id}/review"),
+            Some(json!({ "decision": "approve", "comment": "done" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    let (status, _) = http
+        .post(&format!("/api/initiatives/{initiative_id}/complete"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Offline DSH bridge returns 409 Conflict.
+    let (status, offline) = http
+        .post(&cleanup_path, Some(json!({ "action": "archive" })))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{offline}");
+
+    // Connected dsh_bridge SSE receives the ephemeral dsh_sessions_cleanup event.
+    let (_, snapshot) = http.get("/api/status").await;
+    let cursor = snapshot["latest_event_id"].as_i64().unwrap();
+    let mut stream = open_sse(
+        http,
+        &format!("/api/events?client=dsh_bridge&after_id={cursor}"),
+        None,
+    )
+    .await;
+    // Give the server a moment to register the SSE subscriber slot.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let (status, resp) = http
+        .post(&cleanup_path, Some(json!({ "action": "delete" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    assert_eq!(resp["dispatched"], true);
+    assert_eq!(resp["action"], "delete");
+    assert_eq!(resp["session_count"], 1);
+    assert_eq!(resp["work_package_count"], 1);
+
+    let (event_name, payload) = stream.next_named_event(Duration::from_secs(2)).await;
+    assert_eq!(event_name, "dsh_sessions_cleanup");
+    assert_eq!(payload["action"], "delete");
+    assert_eq!(payload["initiative_id"], initiative_id);
+    assert_eq!(payload["session_ids"], json!(["hub-wp-cln-1"]));
+    assert_eq!(payload["work_package_codes"], json!(["DSH-CLN-1"]));
+}

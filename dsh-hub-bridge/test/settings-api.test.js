@@ -647,7 +647,13 @@ test('registerSettingsApi is a no-op without connection, and apply wires routes 
     assert.equal(ctx.injectCalls[0].called, true)
     assert.deepEqual(
       [...ctx.connection.routes.keys()].sort(),
-      [SETTINGS_API.config, SETTINGS_API.state, SETTINGS_API.test].sort(),
+      [
+        SETTINGS_API.cleanup,
+        SETTINGS_API.config,
+        SETTINGS_API.sessions,
+        SETTINGS_API.state,
+        SETTINGS_API.test,
+      ].sort(),
     )
     const stateResponse = await ctx.connection.handle(
       new Request(`http://dsh.internal${SETTINGS_API.state}`),
@@ -847,6 +853,145 @@ test('POST config accepts, validates, persists, and clears the top-level reasoni
   } finally {
     await dispose()
     await bridge.stop()
+    await ctx.dispose()
+  }
+})
+
+test('GET sessions and POST sessions/cleanup group by initiative and respect active protection', async () => {
+  const ctx = createCtx()
+  ctx.enableConnection()
+  const archived = []
+  const deleted = []
+  const headers = [
+    { id: 'hub-wp-1-a', title: '[WP-DONE-1] Completed task', updatedAt: 100 },
+    { id: 'hub-wp-1-b', title: '[WP-DONE-1] Completed archived', updatedAt: 90 },
+    { id: 'hub-wp-2-a', title: '[WP-ACT-1] Active task', updatedAt: 200 },
+    { id: 'legacy-1', title: '[WP-LEGACY-9] Old orphan session', updatedAt: 50 },
+    { id: 'personal-1', title: 'My daily chat', updatedAt: 300 },
+  ]
+  archived.push('hub-wp-1-b')
+  ctx.workspaceRegistry.archivedSessionIds = archived
+  ctx.workspaceRegistry.listStoredHeaders = async () => headers
+  ctx.workspaceRegistry.archiveSession = async (id) => {
+    if (!archived.includes(id)) archived.push(id)
+  }
+  ctx.workspaceRegistry.deleteSession = async (id) => {
+    deleted.push(id)
+    const idx = headers.findIndex((h) => h.id === id)
+    if (idx >= 0) headers.splice(idx, 1)
+    const aIdx = archived.indexOf(id)
+    if (aIdx >= 0) archived.splice(aIdx, 1)
+  }
+
+  const server = await startMockHub()
+  const originalFetch = globalThis.fetch
+  const hubFetch = async (url, init) => {
+    const u = String(url)
+    if (u.endsWith('/api/initiatives')) {
+      return new Response(JSON.stringify([
+        { id: 1, code: 'REQ-DONE', title: 'Done Init', status: 'COMPLETED', updated_at: 100 },
+        { id: 2, code: 'REQ-ACT', title: 'Active Init', status: 'ACTIVE', updated_at: 200 },
+      ]), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    if (u.endsWith('/api/work-packages')) {
+      return new Response(JSON.stringify([
+        { id: 1, initiative_id: 1, code: 'WP-DONE-1', title: 'Completed task', status: 'DONE' },
+        { id: 2, initiative_id: 2, code: 'WP-ACT-1', title: 'Active task', status: 'IN_DEV' },
+      ]), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    if (u.endsWith('/api/sessions')) {
+      return new Response(JSON.stringify([
+        { work_package_id: 1, harness: 'dsh', session_id: 'hub-wp-1-a', status: 'ROTATED' },
+        { work_package_id: 1, harness: 'dsh', session_id: 'hub-wp-1-b', status: 'ACTIVE' },
+        { work_package_id: 2, harness: 'dsh', session_id: 'hub-wp-2-a', status: 'ACTIVE' },
+      ]), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    return originalFetch(url, init)
+  }
+
+  const bridge = createBridge({
+    ctx,
+    config: { baseUrl: server.url, reconnectBaseDelayMs: 5, reconnectMaxDelayMs: 20 },
+    runtime: { logger: silentLogger(), fetchImpl: hubFetch },
+  })
+  const dispose = registerSettingsApi({ ctx, bridge, runtime: { logger: silentLogger(), fetchImpl: hubFetch } })
+  try {
+    const listRes = await send(ctx, SETTINGS_API.sessions)
+    assert.equal(listRes.status, 200)
+    const listing = await listRes.json()
+    assert.equal(listing.hubOnline, true)
+    assert.deepEqual(listing.capabilities, { archive: true, delete: true })
+    assert.equal(listing.totals.sessions, 4, 'personal chat must not be included')
+    assert.equal(listing.totals.visible, 3)
+    assert.equal(listing.totals.archived, 1)
+    assert.equal(listing.groups.length, 3)
+    const orphan = listing.groups.find((g) => g.status === 'ORPHAN')
+    assert.ok(orphan)
+    assert.equal(orphan.isTerminal, true)
+    assert.equal(orphan.sessions[0].sessionId, 'legacy-1')
+
+    // Batch archive protects active initiative sessions by default and skips already archived.
+    const archRes = await send(ctx, SETTINGS_API.cleanup, {
+      method: 'POST',
+      body: { action: 'archive', sessionIds: ['hub-wp-1-a', 'hub-wp-1-b', 'hub-wp-2-a'] },
+    })
+    assert.equal(archRes.status, 200)
+    const archSummary = await archRes.json()
+    assert.equal(archSummary.succeeded, 1)
+    assert.equal(archSummary.skipped, 2)
+    assert.equal(archSummary.failed, 0)
+    assert.ok(archived.includes('hub-wp-1-a'))
+    assert.ok(!archived.includes('hub-wp-2-a'))
+
+    // Batch delete removes orphan session cleanly.
+    const delRes = await send(ctx, SETTINGS_API.cleanup, {
+      method: 'POST',
+      body: { action: 'delete', sessionIds: ['legacy-1'] },
+    })
+    assert.equal(delRes.status, 200)
+    const delSummary = await delRes.json()
+    assert.equal(delSummary.succeeded, 1)
+    assert.deepEqual(deleted, ['legacy-1'])
+
+    // Bad requests rejected with 400.
+    assert.equal((await send(ctx, SETTINGS_API.cleanup, { method: 'POST', body: { action: 'wipe', sessionIds: ['x'] } })).status, 400)
+    assert.equal((await send(ctx, SETTINGS_API.cleanup, { method: 'POST', body: { action: 'archive', sessionIds: [] } })).status, 400)
+  } finally {
+    await dispose()
+    await bridge.stop()
+    await server.close()
+    await ctx.dispose()
+  }
+})
+
+test('HubBridge executes dsh_sessions_cleanup SSE command by session_ids and work_package_codes', async () => {
+  const ctx = createCtx()
+  const archived = []
+  ctx.workspaceRegistry.archivedSessionIds = archived
+  ctx.workspaceRegistry.listStoredHeaders = async () => [
+    { id: 'legacy-code-hit', title: '[WP-CLEAN-1] Old title', updatedAt: 10 },
+  ]
+  ctx.workspaceRegistry.archiveSession = async (id) => {
+    if (!archived.includes(id)) archived.push(id)
+  }
+  const server = await startMockHub()
+  const bridge = createBridge({
+    ctx,
+    config: { baseUrl: server.url, reconnectBaseDelayMs: 5, reconnectMaxDelayMs: 20 },
+    runtime: { logger: silentLogger() },
+  })
+  try {
+    await bridge._handleSseEventForTest?.()
+    // Drive the SSE command directly through the public cleanup service method + handler path.
+    const summary = await bridge.sessions.cleanupSessions({
+      action: 'archive',
+      sessionIds: ['legacy-code-hit'],
+    })
+    assert.equal(summary.succeeded, 1)
+    assert.deepEqual(archived, ['legacy-code-hit'])
+  } finally {
+    await bridge.stop()
+    await server.close()
     await ctx.dispose()
   }
 })

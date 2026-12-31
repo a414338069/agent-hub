@@ -1706,6 +1706,7 @@
               <button type="button" class="initiative-more-item" role="menuitem" data-action="open-initiative-detail" data-initiative-id="${initiative.id}">查看需求详情与蓝图</button>
               <button type="button" class="initiative-more-item initiative-more-item--danger" role="menuitem" data-action="cancel-initiative" data-initiative-id="${initiative.id}" ${canCancel ? '' : 'disabled'} title="${canCancel ? '取消需求单' : '需求单已到终态'}">取消需求单</button>
               <button type="button" class="initiative-more-item" role="menuitem" data-action="cleanup-initiative" data-initiative-id="${initiative.id}" title="兜底清理残留 worktree / 临时分支">兜底清理</button>
+              <button type="button" class="initiative-more-item" role="menuitem" data-action="cleanup-dsh-sessions" data-initiative-id="${initiative.id}" ${canCancel ? 'disabled' : ''} title="${canCancel ? '需求单完结（已完成或已取消）后可批量清理 DSH 会话' : '向在线 DSH 桥接发送归档或删除指令，清理本需求单关联会话'}">清理 DSH 会话</button>
             </div>
           </div>
         </div>
@@ -2670,6 +2671,7 @@
     const usage = usageOfInitiative(initiative.id);
     const totalSummary = usage && usage.total ? usage.total : EMPTY_USAGE_SUMMARY;
     const canAdjustConcurrency = initiative.status === 'ACTIVE' || initiative.status === 'PAUSED';
+    const isTerminalInit = initiative.status === 'COMPLETED' || initiative.status === 'CANCELLED';
     const syncBusy = Boolean(state.usageSyncBusy[initiative.id]);
     const wpRows = pkgs.length
       ? pkgs.map((p) => `<button type="button" class="init-wp-row" data-action="open-package" data-package-id="${p.id}">
@@ -2688,6 +2690,7 @@
           ${tokenPill(initiative.status)}
           <span class="badge ${initiative.blueprint_locked ? 'badge--accent' : 'badge--warn'}">蓝图 v${formatNumber(initiative.blueprint_version)} · ${initiative.blueprint_locked ? '已锁定' : '未锁定'}</span>
           <span>创建于 ${esc(formatTime(initiative.created_at))}</span>
+          ${isTerminalInit ? `<button type="button" class="btn btn--xs btn--ghost init-meta-action" data-action="cleanup-dsh-sessions" data-initiative-id="${initiative.id}" title="批量归档或删除该需求单在 DSH 中产生的历史会话">清理 DSH 会话</button>` : ''}
         </div>
       </div>
       <button type="button" class="icon-btn drawer-close" data-action="close-drawer" aria-label="关闭需求详情" title="关闭（Esc）">${ICONS.close}</button>
@@ -2818,70 +2821,87 @@
     return `<section class="detail-section usage-detail" aria-label="双席 Token 账本">
       <div class="detail-section-head">
         <h3>双席 Token 账本</h3>
-        <span class="badge">累计消耗 ≠ 当前上下文水位</span>
-        <span class="detail-count">${wp ? '已按工作包归因' : '该工作包暂无账本记录'}</span>
+        <span class="detail-count">${wp ? '已按工作包归因' : '暂无账本记录'}</span>
         ${syncButton}
       </div>
-      <div class="usage-detail-grid">
-        <div class="usage-detail-card">
-          <span class="field-label">累计消耗 · 4 桶合计</span>
+      <div class="usage-detail-grid usage-detail-grid--compact">
+        <div class="usage-detail-card usage-detail-card--compact" title="${buckets(total)}">
+          <span class="field-label">累计消耗</span>
           <strong class="usage-detail-total">${formatNumber(total.total_tokens || 0)}</strong>
-          <span class="usage-detail-buckets">${buckets(total)}</span>
+          <span class="usage-detail-buckets">4 桶合计</span>
         </div>
-        <div class="usage-detail-card">
-          <span class="field-label">审阅席（累计）</span>
+        <div class="usage-detail-card usage-detail-card--compact" title="${buckets(architect)}">
+          <span class="field-label">审阅席</span>
           <strong class="usage-detail-total">${formatNumber(architect.total_tokens || 0)}</strong>
-          <span class="usage-detail-buckets">${buckets(architect)}</span>
+          <span class="usage-detail-buckets">${formatNumber(architect.turns_count || 0)} 轮</span>
         </div>
-        <div class="usage-detail-card">
-          <span class="field-label">交付席（累计）</span>
+        <div class="usage-detail-card usage-detail-card--compact" title="${buckets(lead)}">
+          <span class="field-label">交付席</span>
           <strong class="usage-detail-total">${formatNumber(lead.total_tokens || 0)}</strong>
-          <span class="usage-detail-buckets">${buckets(lead)}</span>
+          <span class="usage-detail-buckets">${formatNumber(lead.turns_count || 0)} 轮</span>
         </div>
-        <div class="usage-detail-card">
+        <div class="usage-detail-card usage-detail-card--compact">
           <span class="field-label">缓存命中率</span>
           <strong class="usage-detail-total">${esc(formatCacheRate(total))}</strong>
-          <span class="usage-detail-buckets">cache_read / (input + cache_read + cache_write)</span>
-        </div>
-        <div class="usage-detail-card">
-          <span class="field-label">峰值上下文水位</span>
-          <strong class="usage-detail-total">${formatNumber(total.context_peak_tokens || 0)}</strong>
-          <span class="usage-detail-buckets">历次会话峰值 · 非累计消耗</span>
-        </div>
-        <div class="usage-detail-card">
-          <span class="field-label">公共开销（需求级）</span>
-          <strong class="usage-detail-total">${formatNumber(overhead.total_tokens || 0)}</strong>
-          <span class="usage-detail-buckets" title="${buckets(overhead)}">未归到具体 WP · 不计入该工作包</span>
+          <span class="usage-detail-buckets">读 / (输入+读+写)</span>
         </div>
       </div>
-      <p class="form-hint">这里展示的是 Token 账本的累计消耗（4 桶合计）与峰值上下文；「当前上下文水位」按活跃会话实时计算，见「会话链」页签，两者口径不同。</p>
+      <div class="usage-detail-foot">
+        <span class="usage-foot-item">峰值上下文水位 <strong class="mono">${formatNumber(total.context_peak_tokens || 0)}</strong></span>
+        <span class="usage-foot-sep" aria-hidden="true">·</span>
+        <span class="usage-foot-item" title="${buckets(overhead)}">公共开销（需求级）<strong class="mono">${formatNumber(overhead.total_tokens || 0)}</strong></span>
+        <span class="usage-foot-note">累计消耗 ≠ 当前上下文水位（实时水位见「会话链」）</span>
+      </div>
     </section>`;
   }
 
   function renderOverviewSection(pkg, initiative) {
     const boundary = (value) => (hasText(value) ? renderMarkdown(value) : '<p class="empty-note">未填写。</p>');
-    const verify = hasText(pkg.verify_cmd)
-      ? `<code class="inline-code">${esc(pkg.verify_cmd)}</code>`
-      : '<span class="empty-note">未配置 verify_cmd。</span>';
-    const riskText = pkg.is_high_risk ? (pkg.high_risk_released ? '是 · 已放行' : '是 · 未放行') : '否';
-    return `<section class="detail-section" aria-label="工作包概况">
-      <div class="detail-description">${hasText(pkg.description) ? renderMarkdown(pkg.description) : '<p class="empty-note">未填写描述。</p>'}</div>
-      <dl class="fact-grid">
-        <div class="fact-item"><dt>推进轮</dt><dd>${formatNumber(pkg.review_round || 0)}</dd></div>
-        <div class="fact-item"><dt>门禁失败</dt><dd>${formatNumber(pkg.gate_failures || 0)}</dd></div>
-        <div class="fact-item"><dt>冲突重试</dt><dd>${formatNumber(pkg.conflict_retries || 0)}</dd></div>
-        <div class="fact-item"><dt>高风险</dt><dd class="is-text">${esc(riskText)}</dd></div>
-      </dl>
-      <div class="boundary-grid">
-        <div class="boundary-card"><span class="field-label">改动边界 scope</span>${boundary(pkg.scope)}</div>
-        <div class="boundary-card"><span class="field-label">禁止触碰 non_goals</span>${boundary(pkg.non_goals)}</div>
-        <div class="boundary-card"><span class="field-label">验收命令 verify_cmd</span>${verify}</div>
+    const gateCount = Number(pkg.gate_failures || 0);
+    const conflictCount = Number(pkg.conflict_retries || 0);
+    const riskChip = pkg.is_high_risk
+      ? `<span class="wp-kpi-sep" aria-hidden="true">·</span><span class="wp-kpi-item"><span class="badge badge--warn">${pkg.high_risk_released ? '高风险 · 已放行' : '高风险 · 待放行'}</span></span>`
+      : '';
+    const hasRuntime = hasText(pkg.branch_name) || hasText(pkg.worktree_path);
+    const runtimeHtml = hasRuntime
+      ? `<div class="wp-runtime-strip">
+          <span class="wp-rt-item"><span class="wp-rt-k">分支</span><code>${esc(pkg.branch_name || '未绑定')}</code>${hasText(pkg.branch_name) ? `<button type="button" class="copy-btn wp-rt-copy" data-action="copy-text" data-copy="${esc(pkg.branch_name)}" title="复制临时分支" aria-label="复制临时分支">${ICONS.copy}</button>` : ''}</span>
+          <span class="wp-rt-item"><span class="wp-rt-k">Worktree</span><code>${esc(pkg.worktree_path || '未创建')}</code>${hasText(pkg.worktree_path) ? `<button type="button" class="copy-btn wp-rt-copy" data-action="copy-text" data-copy="${esc(pkg.worktree_path)}" title="复制 Worktree 路径" aria-label="复制 Worktree 路径">${ICONS.copy}</button>` : ''}</span>
+          <span class="wp-rt-item wp-rt-item--time"><span class="wp-rt-k">最后心跳</span><code>${esc(formatTime(pkg.last_heartbeat_at))}</code></span>
+        </div>`
+      : `<div class="wp-runtime-strip wp-runtime-strip--empty">
+          <span>${pkg.status === 'DONE' || pkg.status === 'CANCELLED' ? '临时分支与 Worktree 已清理' : '尚未创建 Worktree'}</span>
+          <span class="wp-kpi-sep" aria-hidden="true">·</span>
+          <span>最后心跳 <code class="mono">${esc(formatTime(pkg.last_heartbeat_at))}</code></span>
+        </div>`;
+    const verifyBlock = hasText(pkg.verify_cmd)
+      ? `<div class="verify-cmd-box">
+          <div class="verify-cmd-head">
+            <span class="field-label">验收命令 verify_cmd</span>
+            <button type="button" class="btn btn--xs btn--ghost verify-cmd-copy" data-action="copy-text" data-copy="${esc(pkg.verify_cmd)}" title="复制验收命令">${ICONS.copy}<span>复制</span></button>
+          </div>
+          <pre class="verify-cmd-pre"><code>${esc(pkg.verify_cmd)}</code></pre>
+        </div>`
+      : `<div class="verify-cmd-box verify-cmd-box--empty">
+          <span class="field-label">验收命令 verify_cmd</span>
+          <span class="empty-note">未配置验收命令</span>
+        </div>`;
+    return `<section class="detail-section wp-overview" aria-label="工作包概况">
+      ${hasText(pkg.description) ? `<div class="detail-description">${renderMarkdown(pkg.description)}</div>` : ''}
+      <div class="wp-kpi-strip" role="group" aria-label="执行计数">
+        <span class="wp-kpi-item"><span class="wp-kpi-k">推进轮</span><strong class="mono">${formatNumber(pkg.review_round || 0)}</strong></span>
+        <span class="wp-kpi-sep" aria-hidden="true">·</span>
+        <span class="wp-kpi-item"><span class="wp-kpi-k">门禁失败</span><strong class="mono${gateCount > 0 ? ' is-danger' : ''}">${formatNumber(gateCount)}</strong></span>
+        <span class="wp-kpi-sep" aria-hidden="true">·</span>
+        <span class="wp-kpi-item"><span class="wp-kpi-k">冲突重试</span><strong class="mono${conflictCount > 0 ? ' is-warn' : ''}">${formatNumber(conflictCount)}</strong></span>
+        ${riskChip}
       </div>
-      <div class="run-list">
-        <div class="run-fact"><span class="field-label">临时分支</span><code>${esc(pkg.branch_name || '未绑定')}</code></div>
-        <div class="run-fact"><span class="field-label">Worktree</span><code>${esc(pkg.worktree_path || '未创建')}</code></div>
-        <div class="run-fact"><span class="field-label">最后心跳</span><code>${esc(formatTime(pkg.last_heartbeat_at))}</code></div>
+      ${runtimeHtml}
+      <div class="boundary-grid boundary-grid--pair">
+        <div class="boundary-card boundary-card--scope"><span class="field-label">改动边界 scope</span>${boundary(pkg.scope)}</div>
+        <div class="boundary-card boundary-card--nongoals"><span class="field-label">禁止触碰 non_goals</span>${boundary(pkg.non_goals)}</div>
       </div>
+      ${verifyBlock}
       ${renderPackageUsageSection(pkg)}
     </section>`;
   }
@@ -3934,6 +3954,47 @@
         toast(`需求单 ${updated && updated.code ? updated.code : initiative.code} 已收口。`, 'success');
         await refreshAll();
         await refreshUsage(initiativeId);
+      },
+    });
+  }
+
+  function openCleanupDshSessionsModal(initiativeId) {
+    const initiative = findInitiative(initiativeId);
+    if (!initiative) return;
+    if (initiative.status !== 'COMPLETED' && initiative.status !== 'CANCELLED') {
+      toast('仅已完成或已取消的需求单可批量清理 DSH 会话。', 'error');
+      return;
+    }
+    const dshCount = Number(state.status?.sse_subscribers_by_client?.dsh_bridge || 0);
+    const bridgeNotice = dshCount > 0
+      ? `<div class="info-callout">DSH 桥接当前在线（${dshCount} 连接）。提交后会立即向 DSH 下发指令清理 ${esc(initiative.code)} 关联的会话。</div>`
+      : `<div class="warn-callout">DSH 桥接当前离线。请先打开 DSH Desktop 等待桥接上线，或直接前往「DSH 设置 → Agent Hub 桥接 → 需求单会话清理」多选处理。</div>`;
+    openModal({
+      title: `清理 DSH 会话 · ${initiative.code}`,
+      subtitle: `${initiative.title}`,
+      submitLabel: '下发清理指令',
+      body: `${bridgeNotice}
+        <fieldset class="field-group" style="border:0;margin:0;padding:0;display:flex;flex-direction:column;gap:8px;">
+          <legend class="field-label" style="margin-bottom:4px;">选择清理方式</legend>
+          <label class="choice-row" style="display:flex;align-items:flex-start;gap:8px;padding:10px 12px;border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--surface-2);cursor:pointer;">
+            <input type="radio" name="dsh_cleanup_action" value="archive" checked style="margin-top:3px;">
+            <span><strong>批量归档（推荐）</strong><br><span class="field-hint">从 DSH 侧边栏隐藏，保留历史记录，随时可恢复。</span></span>
+          </label>
+          <label class="choice-row" style="display:flex;align-items:flex-start;gap:8px;padding:10px 12px;border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--surface-2);cursor:pointer;">
+            <input type="radio" name="dsh_cleanup_action" value="delete" style="margin-top:3px;">
+            <span><strong style="color:var(--danger);">批量永久删除</strong><br><span class="field-hint">永久删除关联会话及其历史记录，操作不可恢复。</span></span>
+          </label>
+        </fieldset>
+        <p class="form-hint" style="margin-top:10px;">如需跨多个需求单多选清理（含历史遗留 [WP-*] 会话），请打开「DSH 设置 → Agent Hub 桥接」。</p>`,
+      onSubmit: async (form) => {
+        const checked = form.querySelector('input[name="dsh_cleanup_action"]:checked');
+        const action = checked ? checked.value : 'archive';
+        const res = await api(`/api/initiatives/${initiativeId}/dsh-sessions/cleanup`, {
+          method: 'POST',
+          body: { action },
+        });
+        const verb = action === 'delete' ? '删除' : '归档';
+        toast(`已向 DSH 下发${verb}指令（${res.initiative_code || initiative.code}：${res.session_count || 0} 个已登记会话，${res.work_package_count || 0} 个工作包）。`, 'success');
       },
     });
   }
@@ -6049,6 +6110,13 @@
         renderInitiativeToolbar();
         const id = Number(trigger.dataset.initiativeId);
         if (Number.isFinite(id)) confirmCleanupInitiative(id);
+        break;
+      }
+      case 'cleanup-dsh-sessions': {
+        state.initiativeMoreOpen = false;
+        renderInitiativeToolbar();
+        const id = Number(trigger.dataset.initiativeId);
+        if (Number.isFinite(id)) openCleanupDshSessionsModal(id);
         break;
       }
       case 'edit-max-concurrency': {
