@@ -266,4 +266,59 @@ impl Hub {
         self.dispatch(&events);
         Ok(updated)
     }
+
+    /// Update an initiative's concurrency ceiling while it is ACTIVE or PAUSED.
+    /// Lowering below currently occupied slots acts as a soft ceiling: running
+    /// work packages keep executing, while new claims stay blocked until
+    /// occupancy drops below the new limit.
+    pub fn update_max_concurrency(
+        &mut self,
+        initiative_id: i64,
+        max_concurrency: u32,
+    ) -> Result<Initiative, HubError> {
+        if max_concurrency == 0 {
+            return Err(HubError::Validation(
+                "max_concurrency must be greater than zero".into(),
+            ));
+        }
+        let mut events = Vec::new();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let initiative = load_initiative(&tx, initiative_id)?;
+        if matches!(
+            initiative.status,
+            InitiativeStatus::Completed | InitiativeStatus::Cancelled
+        ) {
+            return Err(HubError::Validation(format!(
+                "initiative {} cannot update max_concurrency from state {}",
+                initiative.code, initiative.status
+            )));
+        }
+        if initiative.max_concurrency == max_concurrency {
+            return Ok(initiative);
+        }
+        let now = now_millis();
+        tx.execute(
+            "UPDATE initiatives SET max_concurrency = ?1, updated_at = ?2 WHERE id = ?3",
+            params![i64::from(max_concurrency), now, initiative_id],
+        )?;
+        events.push(record_event(
+            &tx,
+            initiative_id,
+            None,
+            TimelineEventType::InitiativeConcurrencyUpdated,
+            Actor::Owner,
+            None,
+            json!({
+                "code": initiative.code,
+                "from": initiative.max_concurrency,
+                "to": max_concurrency,
+            }),
+        )?);
+        let updated = load_initiative(&tx, initiative_id)?;
+        tx.commit()?;
+        self.dispatch(&events);
+        Ok(updated)
+    }
 }

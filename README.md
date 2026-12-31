@@ -15,6 +15,12 @@ Agent Hub 把**席位**和**执行端**解耦：席位规定职责，执行端�
 
 主链路：`需求单 → 只读蓝图 → 工作包（独立 worktree）→ hub_submit 机械门禁 → 审阅 approve → 集成分支 hub/<REQ> → 人工最终验收`。工作包卡住或遇到蓝图未覆盖的分叉时，会生成结构化裁决单：纯技术/环境故障先由审阅席在预算内自主处置（默认每工作包最多 2 次），超出预算或遇到蓝图越界、审阅打回熔断、DSH 弹窗阻塞、高风险等主人层红线时才进入「待主人拍板」；审阅席升级时生成「人话视图」（发生了什么 / 影响范围 / 为什么需要你拍板 / 选项后果）。
 
+## v0.6.1 新特性
+
+- **收口自动同步审阅席 Token**：需求单收口（`POST /api/initiatives/{id}/complete` / `hub_complete_initiative`）会在清理完成后自动以只读、尽力而为方式扫描 Antigravity `transcript.jsonl` 并写入双席 Token 账本，失败仅记录告警、不阻塞收口；同时在工作包详情「双席 Token 账本」区块与需求单详情抽屉补齐手动同步入口。
+- **运行中调整并发上限**：新增 `PATCH /api/initiatives/{id}`（支持 `ACTIVE` / `PAUSED` 调整 `max_concurrency`），广播 `initiative_concurrency_updated` SSE 事件；DSH / Pi / Codex / Claude 四套桥接监听该事件后立即触发 `reconcile` 抢单。调低上限为软上限（不中断运行中工作包，仅限制新认领）。看板工具栏与需求单详情抽屉点击并发即可弹窗调整。
+- **GitHub 自动发布工作流**：新增 `.github/workflows/release.yml`，推送 `v*` tag 时自动构建 Windows 安装包 + 便携包与 macOS Universal 制品（macOS 构建暂设 `continue-on-error: true`）并发布至 GitHub Releases。
+
 ## v0.6.0 新特性
 
 - **本地 Worker 托管器**：Rust `src/runner/` 随内嵌桌面端的服务生命周期运行，按交付席池 `tech_leads` 自动拉起并保活 Pi Agent / Codex CLI / Claude Code 的桥接 Worker（DSH Desktop 仍由自身插件运行）；`--smoke` 禁用托管器、不拉起外部 Worker。仅当对应执行端在 `tech_leads` 中、用户未暂停、桥接已释放且 `node` 与对应 CLI 均已探测时自动静默启动；取消勾选或退出 Hub 会优雅回收整棵进程树。托管偏好（模型 `model`、思考深度 `thinking_effort`、权限档位 `permission_mode`、暂停 `paused`）持久化在 `harness-prefs.json` 的 `runner_configs.{pi_agent,codex_cli,claude_code}`，点「保存席位指派」后平滑重启生效。

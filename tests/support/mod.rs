@@ -138,10 +138,15 @@ impl TestHttp {
     pub async fn post(&self, path: &str, body: Option<Value>) -> (StatusCode, Value) {
         self.request(Method::POST, path, body).await
     }
+
+    pub async fn patch(&self, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        self.request(Method::PATCH, path, body).await
+    }
 }
 
 pub struct TestServer {
     pub http: TestHttp,
+    brain_dir: PathBuf,
     _temp: TempDir,
     handle: JoinHandle<()>,
 }
@@ -160,10 +165,16 @@ impl TestServer {
         Self::spawn(temp, git).await
     }
 
+    pub fn brain_dir(&self) -> &Path {
+        &self.brain_dir
+    }
+
     async fn spawn(temp: TempDir, git: SharedGitEngine) -> Self {
+        let brain_dir = temp.path().join("antigravity-brain");
         let options = ServerOptions {
             event_capacity: 128,
             keep_alive_interval: Duration::from_millis(60),
+            antigravity_brain_dir: Some(brain_dir.clone()),
             ..ServerOptions::default()
         };
         let router =
@@ -178,6 +189,7 @@ impl TestServer {
         let http = TestHttp::new(format!("http://127.0.0.1:{}", address.port()));
         Self {
             http,
+            brain_dir,
             _temp: temp,
             handle,
         }
@@ -212,6 +224,10 @@ impl ChildServer {
             .arg(&db)
             .arg("--worktree-root")
             .arg(&worktree_root)
+            .env(
+                "AGENT_HUB_ANTIGRAVITY_BRAIN_DIR",
+                temp.path().join("antigravity-brain"),
+            )
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())

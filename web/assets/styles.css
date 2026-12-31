@@ -801,8 +801,20 @@
 .init-meta-value-row {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 8px;
   min-width: 0;
+}
+
+.init-meta-action {
+  flex: none;
+  padding: 2px 7px;
+  font-size: var(--fs-11);
+  line-height: 1.3;
+}
+
+.usage-detail .detail-section-head .usage-sync-btn {
+  margin-left: auto;
 }
 
 .init-meta-code {

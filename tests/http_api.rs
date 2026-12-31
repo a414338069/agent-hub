@@ -2584,3 +2584,139 @@ async fn usage_report_accepts_optional_harness_and_groups_by_harness() {
     assert_eq!(usage["by_harness"]["unknown"]["entries"], 2);
     assert_eq!(usage["by_harness"]["pi_agent"]["entries"], 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn patch_initiative_updates_max_concurrency_and_emits_sse_event() {
+    let repo = GitRepo::new();
+    let server = TestServer::start().await;
+    let http = &server.http;
+    let repo_path = repo.repo.to_string_lossy().into_owned();
+    let initiative = create_locked_initiative(http, &repo_path).await;
+    let initiative_id = initiative["id"].as_i64().unwrap();
+    let path = format!("/api/initiatives/{initiative_id}");
+
+    let (_, snapshot) = http.get("/api/status").await;
+    let cursor = snapshot["latest_event_id"].as_i64().unwrap();
+    let mut stream = open_sse(http, &format!("/api/events?after_id={cursor}"), None).await;
+
+    let (status, updated) = http.patch(&path, Some(json!({ "max_concurrency": 5 }))).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["max_concurrency"], 5);
+
+    let event = stream.next_event(Duration::from_secs(2)).await;
+    assert_eq!(event["event_type"], "initiative_concurrency_updated");
+    assert_eq!(event["initiative_id"], initiative_id);
+    assert_eq!(event["payload"]["from"], 3);
+    assert_eq!(event["payload"]["to"], 5);
+
+    // Invalid payloads return 400.
+    for bad in [json!({ "max_concurrency": 0 }), json!({}), json!(null)] {
+        let (status, err) = http
+            .patch(&path, if bad.is_null() { None } else { Some(bad) })
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+    }
+
+    // Allowed on PAUSED.
+    let (status, _) = http.post(&format!("{path}/pause"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, paused_updated) = http.patch(&path, Some(json!({ "max_concurrency": 2 }))).await;
+    assert_eq!(status, StatusCode::OK, "{paused_updated}");
+    assert_eq!(paused_updated["max_concurrency"], 2);
+    let (status, _) = http.post(&format!("{path}/resume"), None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Rejected on COMPLETED.
+    let (status, _) = http.post(&format!("{path}/complete"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, err) = http.patch(&path, Some(json!({ "max_concurrency": 4 }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn complete_initiative_auto_syncs_architect_usage_and_ignores_missing_brain_dir() {
+    let repo = GitRepo::new();
+    let server = TestServer::start().await;
+    let http = &server.http;
+    let repo_path = repo.repo.to_string_lossy().into_owned();
+
+    // Case 1: brain dir does not exist -> completion still succeeds cleanly.
+    let empty_init = create_locked_initiative(http, &repo_path).await;
+    let empty_id = empty_init["id"].as_i64().unwrap();
+    let (status, completed_empty) = http
+        .post(&format!("/api/initiatives/{empty_id}/complete"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{completed_empty}");
+    assert_eq!(completed_empty["status"], "COMPLETED");
+
+    // Case 2: transcript exists in isolated brain dir -> complete auto-syncs architect tokens.
+    let initiative = create_locked_initiative(http, &repo_path).await;
+    let initiative_id = initiative["id"].as_i64().unwrap();
+    let package = add_work_package(http, initiative_id, "AUTO-SYNC-1").await;
+    let package_id = package["id"].as_i64().unwrap();
+    let _claimed = claim_and_commit(http, &repo, &package).await;
+    let _ = submit_for_review(http, package_id).await;
+    let (status, approved) = http
+        .post(
+            &format!("/api/work-packages/{package_id}/review"),
+            Some(json!({ "decision": "approve", "comment": "LGTM" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+
+    let log_dir = server
+        .brain_dir()
+        .join("conv-auto-sync")
+        .join(".system_generated")
+        .join("logs");
+    std::fs::create_dir_all(&log_dir).expect("mkdir synthetic transcript dir");
+    let lines = [
+        json!({
+            "step_index": 0,
+            "type": "PLANNER_RESPONSE",
+            "model": "gemini-test",
+            "input_tokens": 1200,
+            "cache_read_tokens": 800,
+            "output_tokens": 150,
+            "tool_calls": [{
+                "name": "mcp_agent-hub_hub_get_initiative",
+                "args": { "id": initiative_id }
+            }],
+        }),
+        json!({
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "model": "gemini-test",
+            "input_tokens": 500,
+            "cache_read_tokens": 300,
+            "output_tokens": 90,
+            "tool_calls": [{
+                "name": "mcp_agent-hub_hub_review_work_package",
+                "args": { "work_package_id": package_id, "decision": "approve" }
+            }],
+        }),
+    ];
+    let body = lines
+        .iter()
+        .map(|v| serde_json::to_string(v).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(log_dir.join("transcript.jsonl"), format!("{body}\n")).expect("write transcript");
+
+    let (status, completed) = http
+        .post(&format!("/api/initiatives/{initiative_id}/complete"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{completed}");
+    assert_eq!(completed["status"], "COMPLETED");
+
+    let (status, usage) = http
+        .get(&format!("/api/initiatives/{initiative_id}/usage"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{usage}");
+    assert_eq!(usage["by_seat"]["architect"]["input_tokens"], 1700);
+    assert_eq!(usage["by_seat"]["architect"]["output_tokens"], 240);
+    assert_eq!(usage["by_seat"]["architect"]["cache_read_tokens"], 1100);
+    assert_eq!(usage["by_seat"]["architect"]["total_tokens"], 3040);
+    assert_eq!(usage["by_work_package"][0]["architect"]["input_tokens"], 500);
+    assert_eq!(usage["initiative_overhead"]["input_tokens"], 1200);
+}

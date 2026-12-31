@@ -72,6 +72,7 @@ impl StaleFixture {
             desktop_write_token: None,
             harness_env: None,
             hub_config: None,
+            antigravity_brain_dir: None,
         }
     }
 

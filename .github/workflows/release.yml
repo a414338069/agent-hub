@@ -1,0 +1,135 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Ensure Inno Setup 6
+        shell: pwsh
+        run: |
+          $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path -LiteralPath $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          if (-not (Test-Path -LiteralPath $iscc)) {
+            throw "ISCC.exe not found after installation"
+          }
+          "C:\Program Files (x86)\Inno Setup 6" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build installer and portable zip
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP 'agent-hub-stage'
+          $out = Join-Path $PWD 'dist-win'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          ./scripts/build-installer.ps1 -StageDir $stage -OutDir $out
+
+          # Also produce the portable zip + checksum sidecars from the same stage dir.
+          $portableTemp = Join-Path $env:RUNNER_TEMP 'agent-hub-portable'
+          $portableRoot = Join-Path $portableTemp 'agent-hub'
+          if (Test-Path -LiteralPath $portableTemp) {
+            Remove-Item -LiteralPath $portableTemp -Recurse -Force
+          }
+          New-Item -ItemType Directory -Force -Path $portableRoot | Out-Null
+          foreach ($item in Get-ChildItem -LiteralPath $stage -Force) {
+            Copy-Item -LiteralPath $item.FullName -Destination $portableRoot -Recurse -Force
+          }
+          $portableFiles = @(Get-ChildItem -LiteralPath $portableRoot -Recurse -File | Sort-Object FullName)
+          $checksumLines = foreach ($file in $portableFiles) {
+            $relative = $file.FullName.Substring($portableRoot.Length + 1).Replace('\', '/')
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $file.FullName).Hash
+            "$hash  $relative"
+          }
+          Set-Content -LiteralPath (Join-Path $portableRoot 'SHA256SUMS.txt') -Value $checksumLines -Encoding ASCII
+
+          $zipPath = Join-Path $out 'AgentHub-portable-win-x64.zip'
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            $portableRoot,
+            $zipPath,
+            [System.IO.Compression.CompressionLevel]::Optimal,
+            $true
+          )
+
+          foreach ($artifact in @('AgentHub-Setup-win-x64.exe', 'AgentHub-portable-win-x64.zip')) {
+            $full = Join-Path $out $artifact
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $full).Hash
+            Set-Content -LiteralPath "$full.sha256" -Value "$hash  $artifact" -Encoding ASCII
+          }
+          Get-ChildItem -LiteralPath $out | Format-Table Name, Length -AutoSize
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-artifacts
+          path: dist-win/*
+          if-no-files-found: error
+
+  build-macos:
+    runs-on: macos-14
+    continue-on-error: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable (universal targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build macOS universal bundle
+        run: |
+          chmod +x scripts/package-macos.sh
+          ./scripts/package-macos.sh --arch universal --out-dir dist-macos
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-artifacts
+          path: |
+            dist-macos/*.tar.gz
+            dist-macos/*.dmg
+            dist-macos/SHA256SUMS.txt
+          if-no-files-found: warn
+
+  publish-release:
+    needs: [build-windows, build-macos]
+    if: always() && needs.build-windows.result == 'success' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: release-assets
+
+      - name: List release assets
+        run: ls -lh release-assets
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true
+          fail_on_unmatched_files: false

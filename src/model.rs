@@ -469,6 +469,7 @@ pub enum TimelineEventType {
     InitiativeResumed,
     InitiativeCompleted,
     InitiativeCancelled,
+    InitiativeConcurrencyUpdated,
 }
 
 impl TimelineEventType {
@@ -500,6 +501,7 @@ impl TimelineEventType {
             Self::InitiativeResumed => "initiative_resumed",
             Self::InitiativeCompleted => "initiative_completed",
             Self::InitiativeCancelled => "initiative_cancelled",
+            Self::InitiativeConcurrencyUpdated => "initiative_concurrency_updated",
         }
     }
 
@@ -531,6 +533,7 @@ impl TimelineEventType {
             "initiative_resumed" => Ok(Self::InitiativeResumed),
             "initiative_completed" => Ok(Self::InitiativeCompleted),
             "initiative_cancelled" => Ok(Self::InitiativeCancelled),
+            "initiative_concurrency_updated" => Ok(Self::InitiativeConcurrencyUpdated),
             other => Err(HubError::CorruptData(format!(
                 "unknown timeline event type: {other}"
             ))),

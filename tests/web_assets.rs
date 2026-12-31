@@ -1410,8 +1410,12 @@ fn docs_and_installer_reflect_v040_two_tier_usage_and_one_click_plugin() {
         "README must describe the 0.3 sidebar + dual-view workspace"
     );
     assert!(
-        INSTALLER_ISS.contains("#define MyAppVersion \"0.6.0\""),
-        "scripts/agent-hub.iss must bump MyAppVersion to 0.6.0"
+        INSTALLER_ISS.contains("#define MyAppVersion \"0.6.1\""),
+        "scripts/agent-hub.iss must bump MyAppVersion to 0.6.1"
+    );
+    assert!(
+        !INSTALLER_ISS.contains("\"0.6.0\""),
+        "scripts/agent-hub.iss still carries the old 0.6.0 version"
     );
     assert!(
         !INSTALLER_ISS.contains("\"0.5.0\""),
@@ -2306,5 +2310,39 @@ fn ui_ux_audit_fixes_blueprint_markdown_timeline_initiative_detail_and_controls(
     assert!(
         STYLES_CSS.contains(".sidebar-summary-meta") && STYLES_CSS.contains("flex-direction: row;"),
         "styles.css must override .sidebar-summary-meta to horizontal row layout"
+    );
+}
+
+#[test]
+fn v061_runtime_concurrency_and_usage_sync_contracts() {
+    for needle in [
+        "initiative_concurrency_updated",
+        "edit-max-concurrency",
+        "function openEditConcurrencyModal(",
+        "method: 'PATCH'",
+        "api(`/api/initiatives/${initiativeId}`",
+        "init-meta-action",
+        "自动同步审阅席 Token 账本",
+    ] {
+        assert!(
+            APP_JS.contains(needle),
+            "app.js missing v0.6.1 contract: {needle}"
+        );
+    }
+
+    // WP token ledger section includes an inline sync trigger.
+    let wp_usage_start = APP_JS
+        .find("function renderPackageUsageSection(pkg)")
+        .expect("renderPackageUsageSection must exist");
+    let wp_usage_slice = &APP_JS[wp_usage_start..wp_usage_start + 2200];
+    assert!(
+        wp_usage_slice.contains("data-action=\"sync-architect-usage\""),
+        "renderPackageUsageSection must expose sync-architect-usage button"
+    );
+
+    assert!(
+        STYLES_CSS.contains(".init-meta-action")
+            && STYLES_CSS.contains(".usage-detail .detail-section-head .usage-sync-btn"),
+        "styles.css must style v0.6.1 drawer action buttons"
     );
 }

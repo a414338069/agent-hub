@@ -119,3 +119,118 @@ fn paused_package_keeps_its_reserved_slot_until_resumed_and_completed() {
         .expect("slot released after done");
     assert_eq!(backfilled.status, WorkPackageStatus::InDev);
 }
+
+#[test]
+fn update_max_concurrency_adjusts_runtime_ceiling_and_validates_state() {
+    let mut t = TestHub::new();
+    let mut request = initiative_request();
+    request.max_concurrency = Some(1);
+    let initiative = t.create_initiative(request).expect("create initiative");
+    let initiative = t.lock_blueprint(initiative.id).expect("lock blueprint");
+    let packages = t
+        .create_work_packages(
+            initiative.id,
+            vec![
+                NewWorkPackage::coded("DYN-A", "工作包 A"),
+                NewWorkPackage::coded("DYN-B", "工作包 B"),
+                NewWorkPackage::coded("DYN-C", "工作包 C"),
+            ],
+        )
+        .expect("create packages");
+
+    let _ = t.claim_work_package(packages[0].id).expect("claim first");
+    assert!(matches!(
+        t.claim_work_package(packages[1].id),
+        Err(HubError::ConcurrencyLimitReached { limit: 1, .. })
+    ));
+
+    // Reject zero.
+    assert!(matches!(
+        t.hub.update_max_concurrency(initiative.id, 0),
+        Err(HubError::Validation(_))
+    ));
+
+    // Raise 1 -> 2 unblocks claiming the second package and emits an event.
+    let raised = t
+        .hub
+        .update_max_concurrency(initiative.id, 2)
+        .expect("raise concurrency");
+    assert_eq!(raised.max_concurrency, 2);
+    let events = t
+        .hub
+        .list_timeline_events(initiative.id)
+        .expect("initiative timeline");
+    let update_events: Vec<_> = events
+        .iter()
+        .filter(|e| e.event_type == TimelineEventType::InitiativeConcurrencyUpdated)
+        .collect();
+    assert_eq!(update_events.len(), 1);
+    assert_eq!(update_events[0].payload["from"], 1);
+    assert_eq!(update_events[0].payload["to"], 2);
+
+    // Same value is a no-op (no duplicate event).
+    let noop = t
+        .hub
+        .update_max_concurrency(initiative.id, 2)
+        .expect("noop concurrency update");
+    assert_eq!(noop.max_concurrency, 2);
+    assert_eq!(
+        t.hub
+            .list_timeline_events(initiative.id)
+            .unwrap()
+            .iter()
+            .filter(|e| e.event_type == TimelineEventType::InitiativeConcurrencyUpdated)
+            .count(),
+        1
+    );
+
+    let _ = t
+        .claim_work_package(packages[1].id)
+        .expect("claim second after raising limit");
+
+    // Soft lowering below occupied slots keeps running packages active and blocks new claims.
+    let lowered = t
+        .hub
+        .update_max_concurrency(initiative.id, 1)
+        .expect("lower below occupied");
+    assert_eq!(lowered.max_concurrency, 1);
+    assert_eq!(
+        t.get_work_package(packages[0].id).unwrap().status,
+        WorkPackageStatus::InDev
+    );
+    assert_eq!(
+        t.get_work_package(packages[1].id).unwrap().status,
+        WorkPackageStatus::InDev
+    );
+    assert!(matches!(
+        t.claim_work_package(packages[2].id),
+        Err(HubError::ConcurrencyLimitReached { limit: 1, .. })
+    ));
+
+    // Allowed while PAUSED.
+    let _ = t.hub.pause_initiative(initiative.id).expect("pause");
+    let while_paused = t
+        .hub
+        .update_max_concurrency(initiative.id, 4)
+        .expect("update while paused");
+    assert_eq!(while_paused.max_concurrency, 4);
+    assert_eq!(while_paused.status, InitiativeStatus::Paused);
+
+    // Rejected when CANCELLED.
+    let _ = t.hub.cancel_initiative(initiative.id).expect("cancel");
+    assert!(matches!(
+        t.hub.update_max_concurrency(initiative.id, 2),
+        Err(HubError::Validation(_))
+    ));
+
+    // Rejected when COMPLETED.
+    let mut done_init = create_locked_initiative(&mut t.hub, "# 已完成");
+    done_init = t
+        .hub
+        .complete_initiative(done_init.id)
+        .expect("complete empty initiative");
+    assert!(matches!(
+        t.hub.update_max_concurrency(done_init.id, 2),
+        Err(HubError::Validation(_))
+    ));
+}

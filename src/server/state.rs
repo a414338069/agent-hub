@@ -55,6 +55,10 @@ pub struct ServerOptions {
     /// `None` (embedded desktop or test defaults), `AppState::open` resolves
     /// the same environment/config sources with built-in defaults as fallback.
     pub hub_config: Option<HubConfig>,
+    /// Optional override for the read-only Antigravity brain directory used
+    /// when syncing architect token usage. Tests set this to an isolated temp
+    /// directory so they never scan the host profile.
+    pub antigravity_brain_dir: Option<PathBuf>,
 }
 
 impl Default for ServerOptions {
@@ -66,6 +70,7 @@ impl Default for ServerOptions {
             desktop_write_token: None,
             harness_env: None,
             hub_config: None,
+            antigravity_brain_dir: None,
         }
     }
 }
@@ -83,6 +88,7 @@ impl fmt::Debug for ServerOptions {
             )
             .field("harness_env", &self.harness_env)
             .field("hub_config", &self.hub_config)
+            .field("antigravity_brain_dir", &self.antigravity_brain_dir)
             .finish()
     }
 }
@@ -546,6 +552,10 @@ impl AppState {
 
     pub(crate) fn options(&self) -> &ServerOptions {
         &self.inner.options
+    }
+
+    pub(crate) fn antigravity_brain_dir(&self) -> Option<&Path> {
+        self.inner.options.antigravity_brain_dir.as_deref()
     }
 
     /// Persist the runtime-editable handoff thresholds through the writer hub

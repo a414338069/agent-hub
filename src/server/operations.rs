@@ -475,6 +475,15 @@ fn complete_initiative_locked(
             let _ = hub.clear_worktree(package.id)?;
         }
     }
+    let sync_result = match state.antigravity_brain_dir() {
+        Some(dir) => hub.sync_architect_usage_at(initiative_id, None, dir),
+        None => hub.sync_architect_usage(initiative_id, None),
+    };
+    if let Err(error) = sync_result {
+        eprintln!(
+            "agent-hub: best-effort architect usage sync failed for initiative {initiative_id}: {error}"
+        );
+    }
     Ok(hub.get_initiative(initiative_id)?)
 }
 

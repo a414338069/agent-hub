@@ -1217,6 +1217,7 @@ export class HubBridge {
         await this.reconcile()
       } else if (
         type === 'initiative_resumed' ||
+        type === 'initiative_concurrency_updated' ||
         type === 'blueprint_locked' ||
         (type === 'work_package_state_changed' && event?.payload?.to === 'READY_FOR_DEV') ||
         (type === 'work_package_resumed' && event?.payload?.to === 'READY_FOR_DEV')

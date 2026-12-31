@@ -1085,6 +1085,7 @@ export class PiBridgeWorker {
         await this.reconcile()
       } else if (
         type === 'initiative_resumed' ||
+        type === 'initiative_concurrency_updated' ||
         type === 'blueprint_locked' ||
         type === 'work_package_resumed'
       ) {

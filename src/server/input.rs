@@ -527,3 +527,15 @@ impl UpdateBlueprintRequest {
         parse_body(body)
     }
 }
+
+#[derive(Debug, Deserialize, Default)]
+pub struct PatchInitiativeRequest {
+    #[serde(default)]
+    pub max_concurrency: Option<u32>,
+}
+
+impl PatchInitiativeRequest {
+    pub fn parse(body: &Bytes) -> Result<Self, ApiError> {
+        parse_body(body)
+    }
+}

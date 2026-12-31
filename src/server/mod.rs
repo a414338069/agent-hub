@@ -36,7 +36,10 @@ pub fn router(state: AppState) -> Router {
             "/api/initiatives",
             get(handlers::list_initiatives).post(handlers::create_initiative),
         )
-        .route("/api/initiatives/{id}", get(handlers::get_initiative))
+        .route(
+            "/api/initiatives/{id}",
+            get(handlers::get_initiative).patch(handlers::patch_initiative),
+        )
         .route(
             "/api/initiatives/{id}/lock-blueprint",
             post(handlers::lock_blueprint),

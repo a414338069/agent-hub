@@ -14,8 +14,9 @@ use super::{
     ApiError, AppState,
     input::{
         CreateInitiativeRequest, EscalateRequest, Escalation, HandoffRequest,
-        ResolveDecisionRequest, ReviewRequest, SessionOperation, SessionRequest, SubmitRequest,
-        UpdateBlueprintRequest, parse_body, parse_id, parse_seat, parse_work_packages,
+        PatchInitiativeRequest, ResolveDecisionRequest, ReviewRequest, SessionOperation,
+        SessionRequest, SubmitRequest, UpdateBlueprintRequest, parse_body, parse_id, parse_seat,
+        parse_work_packages,
     },
     operations,
     state::SseSubscribersByClient,
@@ -97,6 +98,24 @@ pub(crate) async fn get_initiative(
 ) -> Result<Json<Initiative>, ApiError> {
     let id = parse_id(&raw_id)?;
     let initiative = state.with_read(move |hub| hub.get_initiative(id)).await?;
+    Ok(Json(initiative))
+}
+
+pub(crate) async fn patch_initiative(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+    body: Bytes,
+) -> Result<Json<Initiative>, ApiError> {
+    let id = parse_id(&raw_id)?;
+    let request = PatchInitiativeRequest::parse(&body)?;
+    let Some(max_concurrency) = request.max_concurrency else {
+        return Err(ApiError::from(HubError::Validation(
+            "max_concurrency is required".into(),
+        )));
+    };
+    let initiative = state
+        .with_hub(move |hub| hub.update_max_concurrency(id, max_concurrency))
+        .await?;
     Ok(Json(initiative))
 }
 
@@ -831,9 +850,19 @@ pub(crate) async fn sync_architect_usage(
     body: Bytes,
 ) -> Result<Json<SyncArchitectResult>, ApiError> {
     let request = parse_body::<SyncArchitectRequest>(&body)?;
+    let brain_dir = state
+        .antigravity_brain_dir()
+        .map(std::path::Path::to_path_buf);
     let result = state
-        .with_hub(move |hub| {
-            hub.sync_architect_usage(request.initiative_id, request.conversation_id.as_deref())
+        .with_hub(move |hub| match brain_dir.as_deref() {
+            Some(dir) => hub.sync_architect_usage_at(
+                request.initiative_id,
+                request.conversation_id.as_deref(),
+                dir,
+            ),
+            None => {
+                hub.sync_architect_usage(request.initiative_id, request.conversation_id.as_deref())
+            }
         })
         .await?;
     Ok(Json(result))

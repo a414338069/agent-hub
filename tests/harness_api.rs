@@ -79,6 +79,7 @@ impl Fixture {
             desktop_write_token: token.map(str::to_owned),
             harness_env: Some(harness_env.clone()),
             hub_config: None,
+            antigravity_brain_dir: None,
         };
         let git: SharedGitEngine = Arc::new(LocalGitEngine::new(root.join("worktrees")));
         let router =

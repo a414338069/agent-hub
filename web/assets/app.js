@@ -136,6 +136,7 @@
     initiative_resumed: ['需求单已恢复', 'info'],
     initiative_completed: ['需求单已收口', 'ok'],
     initiative_cancelled: ['需求单已取消', 'danger'],
+    initiative_concurrency_updated: ['并发上限已调整', 'info'],
   };
 
   const PAYLOAD_LABELS = {
@@ -1715,7 +1716,9 @@
           <span class="initiative-fact-sep" aria-hidden="true">·</span>
           <span class="initiative-fact" title="${esc(initiative.base_branch)} → ${esc(initiative.integration_branch)}">${ICONS.branch}<span class="mono">${esc(initiative.base_branch)} → ${esc(initiative.integration_branch)}</span></span>
           <span class="initiative-fact-sep" aria-hidden="true">·</span>
-          <span class="initiative-fact">并发 <strong>${formatNumber(initiative.max_concurrency)}</strong></span>
+          ${canCancel
+            ? `<button type="button" class="initiative-fact initiative-fact--btn" data-action="edit-max-concurrency" data-initiative-id="${initiative.id}" title="点击调整该需求单的并发上限">并发 <strong>${formatNumber(initiative.max_concurrency)}</strong></button>`
+            : `<span class="initiative-fact">并发 <strong>${formatNumber(initiative.max_concurrency)}</strong></span>`}
           <span class="initiative-fact-sep" aria-hidden="true">·</span>
           <button type="button" class="initiative-fact initiative-fact--btn" data-action="open-initiative-detail" data-initiative-id="${initiative.id}" title="点击查看完整蓝图正文">蓝图 <strong>v${formatNumber(initiative.blueprint_version)}</strong> · ${esc(lockLabel)}</button>
         </div>
@@ -2666,6 +2669,8 @@
     const reviewCount = pkgs.filter((p) => p.status === 'IN_REVIEW' || p.status === 'MERGING').length;
     const usage = usageOfInitiative(initiative.id);
     const totalSummary = usage && usage.total ? usage.total : EMPTY_USAGE_SUMMARY;
+    const canAdjustConcurrency = initiative.status === 'ACTIVE' || initiative.status === 'PAUSED';
+    const syncBusy = Boolean(state.usageSyncBusy[initiative.id]);
     const wpRows = pkgs.length
       ? pkgs.map((p) => `<button type="button" class="init-wp-row" data-action="open-package" data-package-id="${p.id}">
           <span class="mono init-wp-code">${esc(p.code)}</span>
@@ -2703,11 +2708,17 @@
           </div>
           <div class="init-meta-item">
             <span class="field-label">并发上限 / 进度</span>
-            <span class="init-meta-strong">并发 ${formatNumber(initiative.max_concurrency)} · 完成 ${doneCount}/${pkgs.length}${devCount ? ` · 开发 ${devCount}` : ''}${reviewCount ? ` · 审阅 ${reviewCount}` : ''}</span>
+            <div class="init-meta-value-row">
+              <span class="init-meta-strong">并发 ${formatNumber(initiative.max_concurrency)} · 完成 ${doneCount}/${pkgs.length}${devCount ? ` · 开发 ${devCount}` : ''}${reviewCount ? ` · 审阅 ${reviewCount}` : ''}</span>
+              ${canAdjustConcurrency ? `<button type="button" class="btn btn--xs btn--ghost init-meta-action" data-action="edit-max-concurrency" data-initiative-id="${initiative.id}" title="调整并发上限">调整</button>` : ''}
+            </div>
           </div>
           <div class="init-meta-item">
             <span class="field-label">累计消耗（双席）</span>
-            <span class="init-meta-strong mono">${esc(formatTokenCompact(totalSummary.total_tokens || 0))} Token · 命中 ${esc(formatCacheRate(usage ? totalSummary : null))}</span>
+            <div class="init-meta-value-row">
+              <span class="init-meta-strong mono">${esc(formatTokenCompact(totalSummary.total_tokens || 0))} Token · 命中 ${esc(formatCacheRate(usage ? totalSummary : null))}</span>
+              <button type="button" class="btn btn--xs btn--ghost init-meta-action" data-action="sync-architect-usage" data-initiative-id="${initiative.id}"${syncBusy ? ' disabled aria-busy="true"' : ''} title="只读扫描 Antigravity 日志并同步审阅席 Token">${syncBusy ? '同步中…' : '同步'}</button>
+            </div>
           </div>
           <div class="init-meta-item">
             <span class="field-label">最近更新</span>
@@ -2785,12 +2796,15 @@
 
   function renderPackageUsageSection(pkg) {
     const usage = usageOfInitiative(pkg.initiative_id);
+    const busy = Boolean(state.usageSyncBusy[pkg.initiative_id]);
+    const syncButton = `<button type="button" class="btn btn--xs usage-sync-btn" data-action="sync-architect-usage" data-initiative-id="${pkg.initiative_id}"${busy ? ' disabled aria-busy="true"' : ''} title="调用 POST /api/usage/sync-architect，只读解析审阅席日志并幂等写入 Token 账本">${busy ? '同步中…' : '同步审阅席 Token'}</button>`;
     if (!usage) {
       const error = state.usageErrors && state.usageErrors[pkg.initiative_id];
       return `<section class="detail-section usage-detail" aria-label="双席 Token 账本">
         <div class="detail-section-head">
           <h3>双席 Token 账本</h3>
           <span class="badge">累计消耗 ≠ 当前上下文水位</span>
+          ${syncButton}
         </div>
         <p class="empty-note">${error ? `读取 Token 账本失败：${esc(error)}` : '正在读取双席 Token 账本…'}</p>
       </section>`;
@@ -2806,6 +2820,7 @@
         <h3>双席 Token 账本</h3>
         <span class="badge">累计消耗 ≠ 当前上下文水位</span>
         <span class="detail-count">${wp ? '已按工作包归因' : '该工作包暂无账本记录'}</span>
+        ${syncButton}
       </div>
       <div class="usage-detail-grid">
         <div class="usage-detail-card">
@@ -3913,11 +3928,48 @@
       title: '收口需求单',
       subtitle: `${initiative.code} · ${initiative.title}`,
       submitLabel: '确认收口',
-      body: `<p class="confirm-summary">将需求单 <code class="inline-code">${esc(initiative.code)}</code> 标记为已收口（COMPLETED），并清理该需求单残留的临时 worktree 与分支。</p>${verdict}<p class="confirm-detail">收口后需求单不再接受新增工作包或流转；页面不提供回退。</p>`,
+      body: `<p class="confirm-summary">将需求单 <code class="inline-code">${esc(initiative.code)}</code> 标记为已收口（COMPLETED），清理残留的临时 worktree 与分支，并自动同步审阅席 Token 账本。</p>${verdict}<p class="confirm-detail">收口后需求单不再接受新增工作包或流转；页面不提供回退。</p>`,
       onSubmit: async () => {
         const updated = await api(`/api/initiatives/${initiativeId}/complete`, { method: 'POST' });
         toast(`需求单 ${updated && updated.code ? updated.code : initiative.code} 已收口。`, 'success');
         await refreshAll();
+        await refreshUsage(initiativeId);
+      },
+    });
+  }
+
+  function openEditConcurrencyModal(initiativeId) {
+    const initiative = findInitiative(initiativeId);
+    if (!initiative) return;
+    if (initiative.status !== 'ACTIVE' && initiative.status !== 'PAUSED') {
+      toast('仅进行中或已急停的需求单可调整并发上限。', 'error');
+      return;
+    }
+    const occupied = state.packages.filter((pkg) => (
+      pkg.initiative_id === initiativeId
+      && (pkg.status === 'IN_DEV' || pkg.status === 'GATE_CHECKING' || pkg.status === 'IN_REVIEW' || pkg.status === 'MERGING')
+    )).length;
+    openModal({
+      title: `调整并发上限 · ${initiative.code}`,
+      subtitle: `${initiative.title}（当前上限 ${initiative.max_concurrency} · 运行中 ${occupied} 个）`,
+      submitLabel: '保存并发上限',
+      body: `<div class="info-callout">调高上限会立即通知在线执行端认领等待中的工作包；调低上限不会中断已在执行中的工作包，仅限制后续新认领。</div>
+        ${textField({ label: '并发上限', name: 'max_concurrency', value: String(initiative.max_concurrency), required: true, type: 'number', attrs: 'min="1" step="1" inputmode="numeric"', mono: true, autofocus: true, hint: '必须为大于等于 1 的正整数。' })}`,
+      onSubmit: async (form) => {
+        const raw = formValue(form, 'max_concurrency').trim();
+        const limit = Number(raw);
+        if (!raw || !Number.isInteger(limit) || limit < 1) {
+          throw new Error('并发上限必须是大于等于 1 的正整数。');
+        }
+        const updated = await api(`/api/initiatives/${initiativeId}`, {
+          method: 'PATCH',
+          body: { max_concurrency: limit },
+        });
+        toast(`需求单 ${initiative.code} 并发上限已调整为 ${updated && updated.max_concurrency ? updated.max_concurrency : limit}。`, 'success');
+        await refreshAll();
+        if (state.selectedInitiativeDetailId === initiativeId || state.selectedPackageId !== null) {
+          renderDrawer();
+        }
       },
     });
   }
@@ -5997,6 +6049,11 @@
         renderInitiativeToolbar();
         const id = Number(trigger.dataset.initiativeId);
         if (Number.isFinite(id)) confirmCleanupInitiative(id);
+        break;
+      }
+      case 'edit-max-concurrency': {
+        const id = Number(trigger.dataset.initiativeId);
+        if (Number.isFinite(id)) openEditConcurrencyModal(id);
         break;
       }
       case 'edit-blueprint': {

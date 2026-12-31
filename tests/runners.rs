@@ -274,6 +274,7 @@ impl RunnerFixture {
             desktop_write_token: Some(TOKEN.to_owned()),
             harness_env: Some(env.clone()),
             hub_config: None,
+            antigravity_brain_dir: None,
         };
         let state = AppState::open(root.join("hub.sqlite3"), git, options).expect("open app state");
         if spec.enable_runners {
