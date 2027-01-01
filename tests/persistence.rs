@@ -17,7 +17,7 @@ fn file_database_uses_wal_foreign_keys_and_reopening_preserves_data() {
         let info = hub.storage_info().expect("storage info");
         assert_eq!(info.journal_mode, "wal");
         assert!(info.foreign_keys);
-        assert_eq!(info.schema_version, 6);
+        assert_eq!(info.schema_version, 7);
         let initiative = hub
             .create_initiative(initiative_request())
             .expect("create initiative");
@@ -79,7 +79,7 @@ fn file_database_uses_wal_foreign_keys_and_reopening_preserves_data() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(migrations, 6);
+    assert_eq!(migrations, 7);
     conn.pragma_update(None, "foreign_keys", "ON").unwrap();
     let invalid_insert = conn.execute(
         "INSERT INTO work_package_deps (work_package_id, depends_on_id) VALUES (?1, ?2)",
@@ -93,7 +93,7 @@ fn file_database_uses_wal_foreign_keys_and_reopening_preserves_data() {
 
     let hub = Hub::open(&path, HubConfig::default()).expect("reopen file hub");
     let info = hub.storage_info().expect("reopened storage info");
-    assert_eq!(info.schema_version, 6);
+    assert_eq!(info.schema_version, 7);
     assert_eq!(info.journal_mode, "wal");
     assert!(info.foreign_keys);
     let initiative = hub.get_initiative(initiative_id).unwrap();
@@ -109,7 +109,7 @@ fn reopening_a_v1_database_applies_the_v2_control_migration() {
     let path = dir.path().join("agent-hub-v1.sqlite3");
     {
         let hub = Hub::open(&path, HubConfig::default()).expect("create current database");
-        assert_eq!(hub.storage_info().unwrap().schema_version, 6);
+        assert_eq!(hub.storage_info().unwrap().schema_version, 7);
     }
     {
         // Simulate a database written before v2 existed: only the additive
@@ -122,7 +122,7 @@ fn reopening_a_v1_database_applies_the_v2_control_migration() {
         .unwrap();
     }
     let mut hub = Hub::open(&path, HubConfig::default()).expect("open v1 database");
-    assert_eq!(hub.storage_info().unwrap().schema_version, 6);
+    assert_eq!(hub.storage_info().unwrap().schema_version, 7);
     assert!(
         hub.pause_all()
             .expect("pause on migrated database")

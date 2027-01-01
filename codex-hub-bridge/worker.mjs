@@ -48,6 +48,17 @@ export function claimedByCodex(pkg) {
   return value === '' || value === CODEX_HARNESS
 }
 
+// An initiative may snapshot the delivery-seat harnesses allowed to claim its
+// work packages. A missing or empty list keeps the legacy behavior (any
+// delivery seat may claim); a non-empty list only admits the listed harnesses.
+export function initiativeAllowsHarness(initiative, harness) {
+  const allowed = initiative?.delivery_harnesses
+  if (!Array.isArray(allowed) || allowed.length === 0) return true
+  const target = String(harness ?? '').trim().toLowerCase()
+  if (target === '') return false
+  return allowed.some((item) => String(item ?? '').trim().toLowerCase() === target)
+}
+
 export function isCodexSessionHarness(harness) {
   if (harness === undefined || harness === null) return true
   const value = String(harness).trim().toLowerCase()
@@ -472,6 +483,7 @@ export class CodexBridgeWorker {
       if (!current || current.status !== 'READY_FOR_DEV' || !claimedByCodex(current)) continue
       const initiative = this.initiatives.get(Number(current.initiative_id))
       if (!initiative || initiative.status !== 'ACTIVE') continue
+      if (!initiativeAllowsHarness(initiative, CODEX_HARNESS)) continue
       const occupied = [...this.packages.values()].filter(
         (pkg) => Number(pkg.initiative_id) === Number(initiative.id) && occupiesSlot(pkg),
       ).length
@@ -1242,6 +1254,7 @@ export class CodexBridgeWorker {
       } else if (
         type === 'initiative_resumed' ||
         type === 'initiative_concurrency_updated' ||
+        type === 'initiative_routing_updated' ||
         type === 'blueprint_locked' ||
         type === 'work_package_resumed'
       ) {

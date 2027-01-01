@@ -26,6 +26,12 @@ const MCP_SERVER_KEY: &str = "agent-hub";
 const BRIDGE_PATCH_FILE: &str = "cordis.patch.yml";
 const BRIDGE_PLUGIN_NAME: &str = "dsh-hub-bridge";
 const DSH_PROFILE_NAME: &str = "desktop";
+const DSH_MCP_BEGIN_MARKER: &str = "# >>> agent-hub-mcp (managed by Agent Hub) >>>";
+const DSH_MCP_END_MARKER: &str = "# <<< agent-hub-mcp <<<";
+const DSH_MCP_SERVER_ID: &str = "mcp-server-agent-hub";
+const DSH_MCP_SERVER_PLUGIN: &str = "@deepseek-ai/dsh-mcp-manager/server";
+const PI_MCP_CONFIG_FILE: &str = "mcp.json";
+const PI_MCP_EXPOSURE: &str = "direct";
 const DSH_UNINSTALL_MANUAL_STEP: &str =
     "在 DSH Desktop 的 Plugins 页面卸载 dsh-hub-bridge 插件（Agent Hub 不修改 DSH profile）";
 
@@ -125,6 +131,10 @@ pub struct HarnessStatus {
     pub config_exists: bool,
     pub config_invalid: Option<String>,
     pub mcp: Option<McpStatus>,
+    /// Whether this harness supports Agent Hub-managed MCP assembly
+    /// ([`HarnessId::supports_mcp`]).
+    #[serde(default)]
+    pub mcp_supported: bool,
     pub skills: Vec<SkillStatus>,
     pub bridge: Option<BridgeStatus>,
     /// Detected `pi` CLI path (Pi Agent only).
@@ -223,6 +233,12 @@ struct ApplyComputation {
     steps: Vec<ApplyStep>,
 }
 
+struct McpUpsert {
+    full: String,
+    preview: Option<String>,
+    manual_preserved: bool,
+}
+
 enum UninstallAction {
     RemoveMcp { target: PathBuf, full: String },
     RemoveSkillDir { dir: PathBuf, backup_root: PathBuf },
@@ -245,7 +261,7 @@ pub fn probe(
     dsh_home_override: Option<&Path>,
 ) -> Result<HarnessStatus, HarnessError> {
     let effective_dsh = env.effective_dsh_home(dsh_home_override);
-    let config = config_path_for(env, id);
+    let config = config_path_for(env, id, effective_dsh.as_deref());
 
     let mut config_exists = false;
     let mut config_invalid = None;
@@ -291,7 +307,44 @@ pub fn probe(
                     }
                 }
             },
-            HarnessId::DshDesktop | HarnessId::PiAgent => {}
+            HarnessId::DshDesktop => match read_existing_bytes(path)? {
+                None => mcp = Some(McpStatus::not_configured()),
+                Some(bytes) => {
+                    config_exists = true;
+                    match decode_text_for_probe(&bytes) {
+                        Err(detail) => {
+                            config_invalid = Some(detail);
+                            mcp = Some(McpStatus::not_configured());
+                        }
+                        Ok(text) => match parse_dsh_mcp_probe(&text, &env.hub_url) {
+                            Ok(status) => mcp = Some(status),
+                            Err(detail) => {
+                                config_invalid = Some(detail);
+                                mcp = Some(McpStatus::not_configured());
+                            }
+                        },
+                    }
+                }
+            },
+            HarnessId::PiAgent => match read_existing_bytes(path)? {
+                None => mcp = Some(McpStatus::not_configured()),
+                Some(bytes) => {
+                    config_exists = true;
+                    match decode_text_for_probe(&bytes) {
+                        Err(detail) => {
+                            config_invalid = Some(detail);
+                            mcp = Some(McpStatus::not_configured());
+                        }
+                        Ok(text) => match parse_json_probe(&text, &env.hub_url) {
+                            Ok(status) => mcp = Some(status),
+                            Err(detail) => {
+                                config_invalid = Some(detail);
+                                mcp = Some(McpStatus::not_configured());
+                            }
+                        },
+                    }
+                }
+            },
         }
     }
 
@@ -407,6 +460,7 @@ pub fn probe(
         config_exists,
         config_invalid,
         mcp,
+        mcp_supported: id.supports_mcp(),
         skills,
         bridge,
         cli_path,
@@ -627,7 +681,7 @@ pub fn uninstall(
         }
     }
 
-    let manual_steps = if id == HarnessId::DshDesktop {
+    let manual_steps = if id == HarnessId::DshDesktop && seat != Some(SeatRole::Architect) {
         let effective_dsh = env.effective_dsh_home(dsh_home_override);
         uninstall_dsh_bridge_plugin(env, effective_dsh.as_deref())
     } else {
@@ -730,7 +784,14 @@ fn compute_apply(
     let mut steps = Vec::new();
     let mut manual_steps = Vec::new();
 
-    if let Some(config_path) = config_path_for(env, id) {
+    // DSH Desktop and Pi Agent only assemble MCP for the reviewer seat; their
+    // delivery seat continues to manage only its Skill and bridge/extension
+    // and never touches the reviewer MCP configuration.
+    let mcp_for_seat = match id {
+        HarnessId::DshDesktop | HarnessId::PiAgent => seat == SeatRole::Architect,
+        _ => true,
+    };
+    if mcp_for_seat && let Some(config_path) = config_path_for(env, id, effective_dsh.as_deref()) {
         steps.push(build_mcp_apply_step(env, id, &config_path, &timestamp)?);
     }
 
@@ -789,7 +850,12 @@ fn compute_uninstall(
     let mut steps = Vec::new();
     let mut manual_steps = Vec::new();
 
-    if let Some(config_path) = config_path_for(env, id)
+    let remove_mcp = match id {
+        HarnessId::DshDesktop | HarnessId::PiAgent => seat != Some(SeatRole::TechLead),
+        _ => true,
+    };
+    if remove_mcp
+        && let Some(config_path) = config_path_for(env, id, effective_dsh.as_deref())
         && let Some(step) = build_mcp_uninstall_step(id, &config_path, &timestamp)?
     {
         steps.push(step);
@@ -808,7 +874,7 @@ fn compute_uninstall(
         }
     }
 
-    if id == HarnessId::DshDesktop {
+    if id == HarnessId::DshDesktop && seat != Some(SeatRole::Architect) {
         manual_steps = dsh_uninstall_plan_manual_steps(env, effective_dsh.as_deref());
     }
     if id == HarnessId::PiAgent && seat != Some(SeatRole::Architect) {
@@ -930,33 +996,75 @@ fn build_mcp_apply_step(
         None => None,
     };
     let cli_path = env.cli_path.to_string_lossy().into_owned();
-    let (full, preview) = match id {
-        HarnessId::Antigravity => upsert_json_mcp(
+    let upsert = match id {
+        HarnessId::Antigravity => {
+            let (full, preview) = upsert_json_mcp(
+                existing_text.as_deref(),
+                config_path,
+                &cli_path,
+                &env.hub_url,
+                false,
+                None,
+            )?;
+            McpUpsert {
+                full,
+                preview: Some(preview),
+                manual_preserved: false,
+            }
+        }
+        HarnessId::ClaudeCode => {
+            let (full, preview) = upsert_json_mcp(
+                existing_text.as_deref(),
+                config_path,
+                &cli_path,
+                &env.hub_url,
+                true,
+                None,
+            )?;
+            McpUpsert {
+                full,
+                preview: Some(preview),
+                manual_preserved: false,
+            }
+        }
+        HarnessId::CodexCli => {
+            let (full, preview) = upsert_toml_mcp(
+                existing_text.as_deref(),
+                config_path,
+                &cli_path,
+                &env.hub_url,
+            )?;
+            McpUpsert {
+                full,
+                preview: Some(preview),
+                manual_preserved: false,
+            }
+        }
+        HarnessId::DshDesktop => upsert_dsh_mcp(
             existing_text.as_deref(),
             config_path,
             &cli_path,
             &env.hub_url,
-            false,
         )?,
-        HarnessId::ClaudeCode => upsert_json_mcp(
-            existing_text.as_deref(),
-            config_path,
-            &cli_path,
-            &env.hub_url,
-            true,
-        )?,
-        HarnessId::CodexCli => upsert_toml_mcp(
-            existing_text.as_deref(),
-            config_path,
-            &cli_path,
-            &env.hub_url,
-        )?,
-        HarnessId::DshDesktop => unreachable!("DSH Desktop has no MCP configuration file"),
-        HarnessId::PiAgent => unreachable!("Pi Agent has no MCP configuration file"),
+        HarnessId::PiAgent => {
+            let (full, preview) = upsert_json_mcp(
+                existing_text.as_deref(),
+                config_path,
+                &cli_path,
+                &env.hub_url,
+                false,
+                Some(PI_MCP_EXPOSURE),
+            )?;
+            McpUpsert {
+                full,
+                preview: Some(preview),
+                manual_preserved: false,
+            }
+        }
     };
 
     let exists = existing_bytes.is_some();
-    let changed = existing_text.as_deref() != Some(full.as_str());
+    let changed = existing_text.as_deref() != Some(upsert.full.as_str());
     let action = if !exists {
         ChangeAction::Create
     } else if changed {
@@ -977,13 +1085,18 @@ fn build_mcp_apply_step(
             exists,
             changed,
             backup,
-            content: Some(preview),
-            summary: mcp_apply_summary(id, action),
+            content: upsert.preview.clone(),
+            summary: if upsert.manual_preserved {
+                "检测到 DSH Desktop 中手动配置的 agent-hub 条目，已保留手动配置（不写入受管围栏块）"
+                    .to_owned()
+            } else {
+                mcp_apply_summary(id, action)
+            },
             files: None,
         },
         payload: ApplyPayload::WriteFile {
             target: config_path.to_path_buf(),
-            full,
+            full: upsert.full,
         },
     })
 }
@@ -1251,10 +1364,15 @@ fn build_mcp_uninstall_step(
     let full = match id {
         HarnessId::Antigravity | HarnessId::ClaudeCode => remove_json_mcp(&existing, config_path)?,
         HarnessId::CodexCli => remove_toml_mcp(&existing, config_path)?,
-        HarnessId::DshDesktop | HarnessId::PiAgent => None,
+        HarnessId::DshDesktop => remove_dsh_mcp(&existing, config_path)?,
+        HarnessId::PiAgent => remove_json_mcp(&existing, config_path)?,
     };
     let Some(full) = full else {
         return Ok(None);
+    };
+    let summary = match id {
+        HarnessId::DshDesktop => "从 DSH Desktop 的受管围栏块中移除 agent-hub MCP 配置".to_owned(),
+        _ => format!("从 {} 的 MCP 配置中移除 agent-hub 条目", id.label()),
     };
 
     Ok(Some(UninstallStep {
@@ -1265,7 +1383,7 @@ fn build_mcp_uninstall_step(
             changed: true,
             backup: Some(backup_base_name(config_path, timestamp)),
             content: None,
-            summary: format!("从 {} 的 MCP 配置中移除 agent-hub 条目", id.label()),
+            summary,
             files: None,
         },
         action: UninstallAction::RemoveMcp {
@@ -1833,7 +1951,11 @@ fn normalize_crlf(bytes: &[u8]) -> Vec<u8> {
     normalized
 }
 
-fn config_path_for(env: &HarnessEnv, id: HarnessId) -> Option<PathBuf> {
+fn config_path_for(
+    env: &HarnessEnv,
+    id: HarnessId,
+    effective_dsh: Option<&Path>,
+) -> Option<PathBuf> {
     match id {
         HarnessId::Antigravity => Some(
             env.home_dir
@@ -1841,11 +1963,26 @@ fn config_path_for(env: &HarnessEnv, id: HarnessId) -> Option<PathBuf> {
                 .join("config")
                 .join("mcp_config.json"),
         ),
-        HarnessId::DshDesktop => None,
+        HarnessId::DshDesktop => effective_dsh.map(dsh_mcp_config_path),
         HarnessId::ClaudeCode => Some(env.claude_config_path()),
         HarnessId::CodexCli => Some(env.codex_config_path()),
-        HarnessId::PiAgent => None,
+        HarnessId::PiAgent => Some(pi_mcp_config_path(env)),
     }
+}
+
+/// `<dsh_home>/profiles/desktop/cordis.patch.yml`: where the DSH reviewer
+/// seat's managed `agent-hub-mcp` fence block lives.
+fn dsh_mcp_config_path(dsh_home: &Path) -> PathBuf {
+    dsh_home
+        .join("profiles")
+        .join(DSH_PROFILE_NAME)
+        .join(BRIDGE_PATCH_FILE)
+}
+
+/// `<pi_agent_dir>/mcp.json`: where the Pi reviewer seat's `agent-hub` MCP
+/// server entry lives.
+fn pi_mcp_config_path(env: &HarnessEnv) -> PathBuf {
+    env.pi_agent_dir.join(PI_MCP_CONFIG_FILE)
 }
 
 fn skills_root_for(
@@ -2015,10 +2152,7 @@ fn claude_bridge_released(dir: &Path) -> Result<bool, HarnessError> {
     files_match_embedded(dir, &expected)
 }
 
-fn files_match_embedded(
-    dir: &Path,
-    expected: &[(String, Vec<u8>)],
-) -> Result<bool, HarnessError> {
+fn files_match_embedded(dir: &Path, expected: &[(String, Vec<u8>)]) -> Result<bool, HarnessError> {
     for (relative, expected_bytes) in expected {
         let path = dir.join(relative);
         match fs::read(&path) {
@@ -2057,6 +2191,590 @@ fn bridge_is_released(dir: &Path, expected: &[(String, Vec<u8>)]) -> Result<bool
 fn bridge_released(dir: &Path, hub_url: &str) -> Result<bool, HarnessError> {
     let expected = expected_bridge_files(hub_url)?;
     bridge_is_released(dir, &expected)
+}
+
+// ---------------------------------------------------------------------------
+// DSH Desktop managed MCP fence block in `<dsh_home>/profiles/desktop/cordis.patch.yml`
+// ---------------------------------------------------------------------------
+
+/// Minimal, tolerant view of one YAML mapping item of the Cordis patch list.
+/// Only the fields needed to recognize an `agent-hub` MCP server row are
+/// modeled; unrelated rows and comments are ignored while scanning.
+#[derive(Debug, Clone, Default)]
+struct DshPatchRow {
+    id: Option<String>,
+    name: Option<String>,
+    disabled: Option<bool>,
+    enabled: Option<bool>,
+    has_config: bool,
+    server_name: Option<String>,
+    transport: Option<String>,
+    command: Option<String>,
+    url: Option<String>,
+    args: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DshManagedRange {
+    start: usize,
+    end: usize,
+}
+
+/// Render the managed fence block for one DSH Desktop reviewer seat. The
+/// server row is appended through `insert:` and all file paths/URLs are
+/// single-quoted YAML scalars.
+fn render_dsh_mcp_block(cli_path: &str, hub_url: &str) -> String {
+    format!(
+        "{begin}\n- insert:\n    - id: {id}\n      name: '{plugin}'\n      config:\n        serverName: agent-hub\n        transport: stdio\n        command: '{command}'\n        args:\n          - 'mcp'\n          - '--url'\n          - '{url}'\n{end}",
+        begin = DSH_MCP_BEGIN_MARKER,
+        id = DSH_MCP_SERVER_ID,
+        plugin = DSH_MCP_SERVER_PLUGIN,
+        command = yaml_single_quote(cli_path),
+        url = yaml_single_quote(hub_url),
+        end = DSH_MCP_END_MARKER,
+    )
+}
+
+fn yaml_single_quote(value: &str) -> String {
+    value.replace('\'', "''")
+}
+
+/// Locate the managed fence block by its exact marker lines. Missing markers
+/// are `None`; unmatched or duplicated markers are configuration errors so
+/// apply/uninstall never corrupt an ambiguous file.
+fn dsh_managed_block_range(text: &str) -> Result<Option<DshManagedRange>, String> {
+    let mut start = None;
+    let mut end = None;
+    let mut offset = 0usize;
+    for line in text.split_inclusive('\n') {
+        let line_start = offset;
+        offset += line.len();
+        let content = line.trim_end_matches(['\r', '\n']);
+        let trimmed = content.trim();
+        if trimmed == DSH_MCP_BEGIN_MARKER {
+            if start.is_some() {
+                return Err("duplicate managed agent-hub-mcp fence block".to_owned());
+            }
+            if end.is_some() {
+                return Err(
+                    "managed agent-hub-mcp end marker appears before begin marker".to_owned(),
+                );
+            }
+            start = Some(line_start);
+        } else if trimmed == DSH_MCP_END_MARKER {
+            if start.is_none() || end.is_some() {
+                return Err("unmatched managed agent-hub-mcp end marker".to_owned());
+            }
+            end = Some(offset);
+        }
+    }
+    match (start, end) {
+        (None, None) => Ok(None),
+        (Some(start), Some(end)) => Ok(Some(DshManagedRange { start, end })),
+        (Some(_), None) => Err("unterminated managed agent-hub-mcp fence block".to_owned()),
+        (None, Some(_)) => Err("unmatched managed agent-hub-mcp end marker".to_owned()),
+    }
+}
+
+fn strip_dsh_managed_range(text: &str, range: DshManagedRange) -> String {
+    let mut outside = String::with_capacity(text.len() - (range.end - range.start));
+    outside.push_str(&text[..range.start]);
+    outside.push_str(&text[range.end..]);
+    outside
+}
+
+fn upsert_dsh_mcp(
+    existing: Option<&str>,
+    path: &Path,
+    cli_path: &str,
+    hub_url: &str,
+) -> Result<McpUpsert, HarnessError> {
+    let block = render_dsh_mcp_block(cli_path, hub_url);
+    let text = existing.unwrap_or("");
+    let range = dsh_managed_block_range(text).map_err(|detail| invalid_config(path, detail))?;
+    if range.is_none() {
+        let outside_rows = parse_dsh_patch_rows(text);
+        if outside_rows.iter().any(dsh_row_is_agent_hub_server) {
+            // A manually added DSH UI connector row already owns the
+            // `agent-hub` server name; never insert a colliding block and
+            // never rewrite the user-managed row.
+            return Ok(McpUpsert {
+                full: text.to_owned(),
+                preview: None,
+                manual_preserved: true,
+            });
+        }
+    }
+    let full = match range {
+        Some(range) => {
+            let mut updated = String::with_capacity(text.len() + block.len());
+            updated.push_str(&text[..range.start]);
+            updated.push_str(&block);
+            updated.push('\n');
+            updated.push_str(&text[range.end..]);
+            updated
+        }
+        None => {
+            let mut updated = String::with_capacity(text.len() + block.len() + 2);
+            updated.push_str(text);
+            if !updated.is_empty() && !updated.ends_with('\n') {
+                updated.push('\n');
+            }
+            updated.push_str(&block);
+            updated.push('\n');
+            updated
+        }
+    };
+    Ok(McpUpsert {
+        full,
+        preview: Some(block),
+        manual_preserved: false,
+    })
+}
+
+fn remove_dsh_mcp(existing: &str, path: &Path) -> Result<Option<String>, HarnessError> {
+    let Some(range) =
+        dsh_managed_block_range(existing).map_err(|detail| invalid_config(path, detail))?
+    else {
+        // Only the managed fence block is owned by Agent Hub; manually added
+        // rows stay untouched on uninstall.
+        return Ok(None);
+    };
+    Ok(Some(strip_dsh_managed_range(existing, range)))
+}
+
+fn parse_dsh_mcp_probe(text: &str, hub_url: &str) -> Result<McpStatus, String> {
+    let range = dsh_managed_block_range(text)?;
+    let (managed_entry, outside_text) = match range {
+        Some(range) => {
+            let managed_block = &text[range.start..range.end];
+            let entries: Vec<DshPatchRow> = parse_dsh_patch_rows(managed_block)
+                .into_iter()
+                .filter(dsh_row_is_agent_hub_server)
+                .collect();
+            if entries.len() > 1 {
+                return Err(
+                    "managed agent-hub-mcp fence block declares multiple agent-hub rows".to_owned(),
+                );
+            }
+            let Some(entry) = entries.into_iter().next() else {
+                return Err(
+                    "managed agent-hub-mcp fence block does not declare an agent-hub server row"
+                        .to_owned(),
+                );
+            };
+            (Some(entry), strip_dsh_managed_range(text, range))
+        }
+        None => (None, text.to_owned()),
+    };
+    let outside_rows = parse_dsh_patch_rows(&outside_text);
+    let (entry, override_disabled) = match managed_entry {
+        Some(entry) => {
+            let target_id = entry
+                .id
+                .clone()
+                .unwrap_or_else(|| DSH_MCP_SERVER_ID.to_owned());
+            let override_disabled = dsh_disabled_override(&outside_rows, &target_id);
+            (entry, override_disabled)
+        }
+        None => {
+            let Some(entry) = outside_rows
+                .iter()
+                .find(|row| dsh_row_is_agent_hub_server(row))
+                .cloned()
+            else {
+                return Ok(McpStatus::not_configured());
+            };
+            let target_id = entry
+                .id
+                .clone()
+                .unwrap_or_else(|| DSH_MCP_SERVER_ID.to_owned());
+            let override_disabled = dsh_disabled_override(&outside_rows, &target_id);
+            (entry, override_disabled)
+        }
+    };
+    if override_disabled || entry.disabled == Some(true) || entry.enabled == Some(false) {
+        return Ok(McpStatus::not_configured());
+    }
+    let configured_url = dsh_args_url(&entry.args).or_else(|| entry.url.clone());
+    Ok(McpStatus {
+        configured: true,
+        configured_url: configured_url.clone(),
+        url_mismatch: configured_url.as_deref() != Some(hub_url),
+        configured_command: entry.command,
+    })
+}
+
+fn dsh_row_is_agent_hub_server(row: &DshPatchRow) -> bool {
+    if !row.has_config {
+        return false;
+    }
+    if row.server_name.as_deref() == Some(MCP_SERVER_KEY) {
+        return true;
+    }
+    row.id.as_deref() == Some(DSH_MCP_SERVER_ID)
+        && row.name.as_deref().is_some_and(|name| {
+            name == DSH_MCP_SERVER_PLUGIN || name == "@deepseek-ai/dsh-mcp-client"
+        })
+}
+
+fn dsh_disabled_override(rows: &[DshPatchRow], target_id: &str) -> bool {
+    let mut disabled = false;
+    for row in rows {
+        if row.id.as_deref() == Some(target_id)
+            && !row.has_config
+            && row.server_name.is_none()
+            && let Some(value) = row.disabled
+        {
+            disabled = value;
+        }
+    }
+    disabled
+}
+
+fn dsh_args_url(args: &[String]) -> Option<String> {
+    let mut iterator = args.iter();
+    while let Some(value) = iterator.next() {
+        if value == "--url" {
+            return iterator.next().cloned();
+        }
+    }
+    None
+}
+
+fn leading_spaces(line: &str) -> usize {
+    line.chars()
+        .take_while(|character| *character == ' ')
+        .count()
+}
+
+/// Strip a YAML comment marker outside single/double quoted scalars.
+fn strip_yaml_comment(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    let mut single = false;
+    let mut double = false;
+    let mut escaped = false;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if single {
+            if byte == b'\'' {
+                if bytes.get(index + 1) == Some(&b'\'') {
+                    index += 2;
+                    continue;
+                }
+                single = false;
+            }
+        } else if double {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                double = false;
+            }
+        } else {
+            match byte {
+                b'\'' => single = true,
+                b'"' => double = true,
+                b'#' if index == 0 || matches!(bytes[index - 1], b' ' | b'\t') => {
+                    return &raw[..index];
+                }
+                _ => {}
+            }
+        }
+        index += 1;
+    }
+    raw
+}
+
+fn split_yaml_key(content: &str) -> Option<(&str, &str)> {
+    let trimmed = content.trim_start();
+    let bytes = trimmed.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b':' {
+            let next = bytes.get(index + 1).copied();
+            if next.is_none() || matches!(next, Some(b' ' | b'\t')) {
+                let key = trimmed[..index].trim();
+                if !key.is_empty()
+                    && !key.chars().any(char::is_whitespace)
+                    && !key.starts_with(['\'', '"', '[', '{', '-'])
+                {
+                    return Some((key, trimmed[index + 1..].trim()));
+                }
+            }
+            return None;
+        }
+        if matches!(byte, b' ' | b'\t' | b'#' | b'\'' | b'"' | b'[' | b'{') {
+            return None;
+        }
+        index += 1;
+    }
+    None
+}
+
+fn yaml_unquote_scalar(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+        return trimmed[1..trimmed.len() - 1].replace("''", "'");
+    }
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut output = String::with_capacity(inner.len());
+        let mut characters = inner.chars();
+        while let Some(character) = characters.next() {
+            if character == '\\' {
+                match characters.next() {
+                    Some('n') => output.push('\n'),
+                    Some('t') => output.push('\t'),
+                    Some('r') => output.push('\r'),
+                    Some('\\') => output.push('\\'),
+                    Some('"') => output.push('"'),
+                    Some('/') => output.push('/'),
+                    Some(other) => {
+                        output.push('\\');
+                        output.push(other);
+                    }
+                    None => output.push('\\'),
+                }
+            } else {
+                output.push(character);
+            }
+        }
+        return output;
+    }
+    trimmed.to_owned()
+}
+
+fn parse_yaml_bool(raw: &str) -> Option<bool> {
+    match raw.trim() {
+        "true" | "True" | "TRUE" => Some(true),
+        "false" | "False" | "FALSE" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_yaml_flow_list(raw: &str) -> Option<Vec<String>> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('[') || !trimmed.ends_with(']') {
+        return None;
+    }
+    let inner = &trimmed[1..trimmed.len() - 1];
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut single = false;
+    let mut double = false;
+    let mut escaped = false;
+    let mut characters = inner.chars().peekable();
+    while let Some(character) = characters.next() {
+        if single {
+            current.push(character);
+            if character == '\'' {
+                if characters.peek() == Some(&'\'') {
+                    current.push(characters.next().unwrap_or('\''));
+                } else {
+                    single = false;
+                }
+            }
+        } else if double {
+            current.push(character);
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                double = false;
+            }
+        } else {
+            match character {
+                '\'' => {
+                    single = true;
+                    current.push(character);
+                }
+                '"' => {
+                    double = true;
+                    current.push(character);
+                }
+                ',' => {
+                    let item = current.trim();
+                    if !item.is_empty() {
+                        items.push(yaml_unquote_scalar(item));
+                    }
+                    current.clear();
+                }
+                _ => current.push(character),
+            }
+        }
+    }
+    let item = current.trim();
+    if !item.is_empty() {
+        items.push(yaml_unquote_scalar(item));
+    }
+    Some(items)
+}
+
+fn parse_dsh_config_children(children: &[&str], row: &mut DshPatchRow) {
+    let cleaned: Vec<(usize, &str)> = children
+        .iter()
+        .filter_map(|raw| {
+            let without_comment = strip_yaml_comment(raw);
+            let content = without_comment.trim();
+            if content.is_empty() {
+                None
+            } else {
+                Some((leading_spaces(without_comment), content))
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        return;
+    }
+    let base = cleaned[0].0;
+    let mut index = 0usize;
+    while index < cleaned.len() {
+        let (indent, content) = cleaned[index];
+        if indent != base {
+            index += 1;
+            continue;
+        }
+        let Some((key, value)) = split_yaml_key(content) else {
+            index += 1;
+            continue;
+        };
+        let value = value.trim();
+        match key {
+            "serverName" => row.server_name = Some(yaml_unquote_scalar(value)),
+            "transport" => row.transport = Some(yaml_unquote_scalar(value)),
+            "command" => row.command = Some(yaml_unquote_scalar(value)),
+            "url" => row.url = Some(yaml_unquote_scalar(value)),
+            "enabled" => row.enabled = parse_yaml_bool(value),
+            "disabled" => row.disabled = parse_yaml_bool(value),
+            "args" => {
+                if value.is_empty() {
+                    let args_indent = indent;
+                    let mut item_index = index + 1;
+                    while item_index < cleaned.len() && cleaned[item_index].0 > args_indent {
+                        let (_, item_content) = cleaned[item_index];
+                        if let Some(item) = item_content.strip_prefix("- ") {
+                            let item = item.trim();
+                            if !item.is_empty() {
+                                row.args.push(yaml_unquote_scalar(item));
+                            }
+                        }
+                        item_index += 1;
+                    }
+                } else if let Some(items) = parse_yaml_flow_list(value) {
+                    row.args = items;
+                } else {
+                    row.args = vec![yaml_unquote_scalar(value)];
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+}
+
+fn parse_dsh_patch_rows(text: &str) -> Vec<DshPatchRow> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut rows = Vec::new();
+    let mut index = 0usize;
+    while index < lines.len() {
+        let raw = lines[index];
+        let without_comment = strip_yaml_comment(raw);
+        let trimmed_start = without_comment.trim_start();
+        let Some(rest) = trimmed_start.strip_prefix("- ") else {
+            index += 1;
+            continue;
+        };
+        let after = rest.trim_start();
+        let Some((first_key, first_value)) = split_yaml_key(after) else {
+            index += 1;
+            continue;
+        };
+        if first_key == "insert"
+            || !matches!(first_key, "id" | "name" | "disabled" | "enabled" | "config")
+        {
+            index += 1;
+            continue;
+        }
+        let indent = leading_spaces(raw);
+        let key_col = indent + 2 + (rest.len() - after.len());
+        let mut end = index + 1;
+        while end < lines.len() {
+            let candidate = strip_yaml_comment(lines[end]);
+            if candidate.trim().is_empty() {
+                end += 1;
+                continue;
+            }
+            let candidate_indent = leading_spaces(candidate);
+            if candidate_indent < key_col {
+                break;
+            }
+            end += 1;
+        }
+
+        struct OwnEntry {
+            key: String,
+            value: String,
+            line_index: usize,
+        }
+        let mut entries = vec![OwnEntry {
+            key: first_key.to_owned(),
+            value: first_value.to_owned(),
+            line_index: index,
+        }];
+        let mut cursor = index + 1;
+        while cursor < end {
+            let candidate = strip_yaml_comment(lines[cursor]);
+            if candidate.trim().is_empty() {
+                cursor += 1;
+                continue;
+            }
+            if leading_spaces(candidate) == key_col {
+                let content = candidate.trim_start();
+                if !content.starts_with("- ")
+                    && let Some((key, value)) = split_yaml_key(content)
+                {
+                    entries.push(OwnEntry {
+                        key: key.to_owned(),
+                        value: value.to_owned(),
+                        line_index: cursor,
+                    });
+                }
+            }
+            cursor += 1;
+        }
+
+        let mut row = DshPatchRow::default();
+        for (position, entry) in entries.iter().enumerate() {
+            let child_start = entry.line_index + 1;
+            let child_end = entries
+                .get(position + 1)
+                .map(|next| next.line_index)
+                .unwrap_or(end);
+            let value = entry.value.trim();
+            match entry.key.as_str() {
+                "id" => row.id = Some(yaml_unquote_scalar(strip_yaml_comment(value))),
+                "name" => row.name = Some(yaml_unquote_scalar(strip_yaml_comment(value))),
+                "disabled" => row.disabled = parse_yaml_bool(strip_yaml_comment(value)),
+                "enabled" => row.enabled = parse_yaml_bool(strip_yaml_comment(value)),
+                "config" => {
+                    row.has_config = true;
+                    if value.is_empty() {
+                        let children = &lines[child_start..child_end];
+                        parse_dsh_config_children(children, &mut row);
+                    }
+                }
+                _ => {}
+            }
+        }
+        rows.push(row);
+        index = end;
+    }
+    rows
 }
 
 /// Parse the top-level JSON of an MCP config file. A zero-byte or
@@ -2171,6 +2889,7 @@ fn upsert_json_mcp(
     cli_path: &str,
     hub_url: &str,
     with_type: bool,
+    exposure: Option<&str>,
 ) -> Result<(String, String), HarnessError> {
     let mut root: JsonValue = match existing {
         Some(text) => parse_json_config_root(text)
@@ -2201,7 +2920,16 @@ fn upsert_json_mcp(
         Some(existing_entry) => existing_entry.clone(),
         None => Map::new(),
     };
-    if with_type && entry.get("type").and_then(JsonValue::as_str) != Some("stdio") {
+    if with_type {
+        if entry.get("type").and_then(JsonValue::as_str) != Some("stdio") {
+            entry.insert("type".to_owned(), JsonValue::String("stdio".to_owned()));
+        }
+    } else if exposure.is_some()
+        && entry.contains_key("type")
+        && entry.get("type").and_then(JsonValue::as_str) != Some("stdio")
+    {
+        // Pi Agent accepts an optional `type`; a stale non-stdio type would
+        // contradict the stdio command we write, so normalize it.
         entry.insert("type".to_owned(), JsonValue::String("stdio".to_owned()));
     }
     entry.insert("command".to_owned(), JsonValue::String(cli_path.to_owned()));
@@ -2213,6 +2941,12 @@ fn upsert_json_mcp(
             JsonValue::String(hub_url.to_owned()),
         ]),
     );
+    if let Some(exposure) = exposure {
+        entry.insert(
+            "exposure".to_owned(),
+            JsonValue::String(exposure.to_owned()),
+        );
+    }
     let entry_value = JsonValue::Object(entry);
     let preview = serde_json::to_string_pretty(&entry_value)
         .map_err(|error| invalid_config(path, format!("cannot serialize JSON: {error}")))?;

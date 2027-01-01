@@ -1,6 +1,6 @@
-# Agent Hub 质量、性能（10×）与 UI/UX 全面升级技术实施方案书
+# Agent Hub 质量、10× 性能与 UI/UX 升级技术方案
 
-> **定位**：本文档把 2026-12-26 三人评测工作室发现的全部问题，转化为**可直接通过 Agent Hub 自身协同闭环推进（狗食 Dogfooding）**的技术实施方案、可锁定**蓝图**全文与 5 包 **WBS DAG** 派发规格。
+> **定位**：本文档把 2026-12-26 三人评测工作室发现的全部问题，转化为**可直接用 Agent Hub 自身流程（dogfooding）推进**的技术实施方案、可锁定**蓝图**全文与 5 包 **WBS DAG** 派发规格。
 >
 > - **审阅席（Architect）**：Antigravity
 > - **交付席（Lead）**：DSH Desktop（`dsh-hub-bridge` + 原生桌面会话 + 独立 `git worktree`）
@@ -50,7 +50,7 @@
 | **C-03** | **P0** | `web/assets/app.js:796` | 无条件在 `RESET_RETRIES_AND_CONTINUE` 上硬编码「推荐」徽标，无视 `architect_advice`。 | 后端返回 `recommended_action: Option<...>`，前端仅在该字段命中时渲染「推荐」。 |
 | **C-04** | **P1** | `web/assets/app.css`、`web/assets/panel.css`、`docs/agent-hub-使用指南.html` | 三套割裂视觉语言（合计 `104.9 KB` 零共享令牌；使用指南用 GitHub 暗蓝 + 蓝方块 logo + `Master/Slave` 术语）。 | 三端共享翠绿+琥珀金「折纸蜂巢」品牌与 `tokens.css`，统一 `审阅席/交付席` 术语。 |
 | **C-05** | **P1** | `web/assets/app.js:1304` | Token 水位仅 `≥ 400,000`（100%）变黄，`385K / 400K`（96.25%）仍为正常翠绿。 | 三段式语义预警：`0–74%` 翠绿、`75–94%` 琥珀、`≥ 95%` 橙红。 |
-| **C-06** | **P1** | `src/hub/delivery.rs`、`src/hub/decisions.rs` | `REWORK_BREAKER` 自动生成的背景/选项/建议全英文，嵌入中文 UI 造成双语撕裂。 | 默认文案全面中文化（保留原始技术码在折叠详情中）。 |
+| **C-06** | **P1** | `src/hub/delivery.rs`、`src/hub/decisions.rs` | `REWORK_BREAKER` 自动生成的背景/选项/建议全英文，嵌入中文 UI 造成双语撕裂。 | 默认文案中文化（保留原始技术码在折叠详情中）。 |
 | **C-07** | **P1** | `web/assets/app.js:648-856`、`web/assets/panel.js:926-1221` | 空态零引导（全 `0` KPI + 空列，不引导装配或建单）。 | `initiatives.total === 0` 时渲染居中「3 步启用引导卡」+ 可复制开场 Prompt。 |
 | **C-08** | **P1** | `src/server/mod.rs` | 缺失单需求单急停/恢复 API（`POST /api/initiatives/:id/pause` 实测 `404`）。 | 新增 `POST /api/initiatives/:id/pause` 与 `/resume` 并在需求单工具栏接入。 |
 | **C-09** | **P1** | `app.css`、`panel.css` | 亮色 `--faint`（`#7b8c84`）对比度 `3.54:1` / `3.34:1`（FAIL WCAG AA）；字号 18/11/17 种（小窗低至 **`8px`**）；圆角 22/12/8 种。 | 亮色 `--fg-faint` 提深至 `#5f7069`（`≥ 4.78:1`）；收敛为 8 级字号（最小 `11px`）、5 档圆角。 |
@@ -128,7 +128,7 @@
    - `web/index.html`、`web/panel.html` 与 `docs/agent-hub-使用指南.html` 三端统一引用/对齐该规范与折纸蜂巢 Logo（修复重复 `id="ah-origami-bg"`、补 `panel.html` `favicon`、文档去 `Master/Slave` 改 `审阅席/交付席`）。
 2. **主看板 `/` 首屏与交互重塑**：
    - `52px` 顶栏 + 可折叠 `44px` 单行 KPI Strip + `42px` 待裁决横幅（0 条时绿条，≥1 条时摘要条可展开裁决抽屉）→ `1280×840` 首屏露出 5 列看板 **`≥ 540px`**。
-   - `.board` 取消死板的 `min-width: 1200px`，改自适应 `grid-template-columns: repeat(5, minmax(210px, 1fr))` 并在小屏优雅滚屏。
+   - `.board` 取消死板的 `min-width: 1200px`，改自适应 `grid-template-columns: repeat(5, minmax(210px, 1fr))` 并在小屏横向滚动。
    - 空态渲染居中「3 步启用引导卡」（实时显示执行端探测结果、建单入口、可复制开场 Prompt）。
    - 详情抽屉改为 5 个 Tab：`概况 | 蓝图 | 时间轴 | 会话链 | 接力单`；Token 水位三段式预警（`75%` 琥珀 / `95%` 橙红 / `100%` 轮转徽标）。
    - 仅当后端返回 `recommended_action` 且匹配当前按钮时渲染「推荐」徽标；增加 `?` 术语与快捷键速查抽屉（`J/K` 切裁决单、`Enter` 聚焦推荐操作、`Esc` 关弹窗/抽屉）。

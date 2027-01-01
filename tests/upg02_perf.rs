@@ -192,7 +192,7 @@ async fn api_responses_are_compressed_with_gzip_and_brotli() {
         };
         let value: serde_json::Value =
             serde_json::from_slice(&decoded).expect("decompressed API JSON");
-        assert_eq!(value["storage"]["schema_version"], 6);
+        assert_eq!(value["storage"]["schema_version"], 7);
         assert_eq!(value["initiatives"]["total"], 0);
     }
 }
@@ -351,7 +351,7 @@ fn v4_migration_is_replay_safe_and_adds_performance_schema_objects() {
     let directory = tempfile::tempdir().expect("tempdir");
     let path = directory.path().join("migration.sqlite3");
     let hub = Hub::open(&path, HubConfig::default()).expect("open v4 database");
-    assert_eq!(hub.storage_info().unwrap().schema_version, 6);
+    assert_eq!(hub.storage_info().unwrap().schema_version, 7);
     drop(hub);
 
     let conn = Connection::open(&path).expect("raw connection");
@@ -388,7 +388,7 @@ fn v4_migration_is_replay_safe_and_adds_performance_schema_objects() {
     drop(conn);
 
     let reopened = Hub::open(&path, HubConfig::default()).expect("replay v4 migration");
-    assert_eq!(reopened.storage_info().unwrap().schema_version, 6);
+    assert_eq!(reopened.storage_info().unwrap().schema_version, 7);
     let conn = Connection::open(&path).unwrap();
     for index in [
         "idx_decisions_status",

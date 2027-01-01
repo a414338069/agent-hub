@@ -168,7 +168,13 @@ fn review_rejections_block_on_third_round_and_owner_reset_restarts_rounds() {
 
 #[test]
 fn second_merge_conflict_blocks_and_owner_reset_allows_completion() {
-    let mut t = TestHub::new();
+    // This legacy scenario asserts the fuse boundary for an explicit budget of
+    // one retry; the raised default (max_conflict_retries=3) is covered by
+    // tests/git_conflicts.rs and tests/upg01_decisions.rs.
+    let mut t = TestHub::with_config(HubConfig {
+        max_conflict_retries: 1,
+        ..HubConfig::default()
+    });
     let (_initiative, package) = create_initiative_with_package(&mut t.hub);
     let wp = t.claim_work_package(package.id).unwrap();
 

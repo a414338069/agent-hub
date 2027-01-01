@@ -54,6 +54,29 @@ impl Hub {
         let package = load_work_package(&tx, work_package_id)?;
         let initiative = load_initiative(&tx, package.initiative_id)?;
         ensure_initiative_active(&initiative)?;
+        // Server-side hard routing: once an initiative snapshots an allowed
+        // delivery-seat list, only those harnesses may claim its packages.
+        // Anonymous claims are rejected too; legacy NULL rows stay unrestricted.
+        if let Some(allowed) = initiative.delivery_harnesses.as_ref() {
+            let allowed_names: Vec<&str> = allowed.iter().map(|harness| harness.as_str()).collect();
+            match claimed_harness {
+                Some(harness) if allowed.iter().any(|entry| entry.as_str() == harness) => {}
+                Some(harness) => {
+                    return Err(HubError::Forbidden(format!(
+                        "delivery harness {harness:?} is not allowed to claim initiative {} (allowed: {})",
+                        initiative.code,
+                        allowed_names.join(", ")
+                    )));
+                }
+                None => {
+                    return Err(HubError::Forbidden(format!(
+                        "anonymous claim is not allowed for initiative {}: a delivery harness in [{}] must identify itself",
+                        initiative.code,
+                        allowed_names.join(", ")
+                    )));
+                }
+            }
+        }
         if package.status == WorkPackageStatus::Paused {
             return Err(HubError::WorkPackagePaused { work_package_id });
         }
@@ -587,9 +610,12 @@ impl Hub {
         Ok(updated)
     }
 
-    /// First merge conflict returns to IN_DEV for one self-resolution retry
-    /// (default max_conflict_retries=1). The second conflict blocks on human
-    /// and opens a MERGE_CONFLICT decision.
+    /// Merge conflicts stay self-resolvable while the attempt counter is
+    /// within the budget (default max_conflict_retries=3): each of the first
+    /// three conflicts returns the package to IN_DEV with the counter
+    /// incremented. Once an attempt exceeds the limit (the fourth conflict by
+    /// default) the package blocks on human and opens a MERGE_CONFLICT
+    /// decision.
     pub fn report_merge_conflict(
         &mut self,
         work_package_id: i64,

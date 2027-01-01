@@ -2806,3 +2806,846 @@ async fn dsh_sessions_cleanup_validates_state_checks_bridge_and_dispatches_sse_e
     assert_eq!(payload["session_ids"], json!(["hub-wp-cln-1"]));
     assert_eq!(payload["work_package_codes"], json!(["DSH-CLN-1"]));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dsh_sessions_cleanup_wait_ms_roundtrips_bridge_receipt_and_degrades_on_timeout() {
+    let repo = GitRepo::new();
+    let server = TestServer::start().await;
+    let http = &server.http;
+    let repo_path = repo.repo.to_string_lossy().into_owned();
+    let initiative = create_locked_initiative(http, &repo_path).await;
+    let initiative_id = initiative["id"].as_i64().unwrap();
+    let package = add_work_package(http, initiative_id, "DSH-CLN-WAIT").await;
+    let package_id = package["id"].as_i64().unwrap();
+    let _claimed = claim_and_commit(http, &repo, &package).await;
+    let (status, registered) = http
+        .post(
+            &format!("/api/work-packages/{package_id}/sessions"),
+            Some(json!({
+                "action": "register",
+                "harness": "dsh",
+                "session_id": "hub-wp-wait-1",
+                "seat": "lead",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{registered}");
+    let _ = submit_for_review(http, package_id).await;
+    let (status, approved) = http
+        .post(
+            &format!("/api/work-packages/{package_id}/review"),
+            Some(json!({ "decision": "approve", "comment": "done" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    let (status, completed) = http
+        .post(&format!("/api/initiatives/{initiative_id}/complete"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{completed}");
+
+    let cleanup_path = format!("/api/initiatives/{initiative_id}/dsh-sessions/cleanup");
+    let (_, snapshot) = http.get("/api/status").await;
+    let cursor = snapshot["latest_event_id"].as_i64().unwrap();
+    let mut stream = open_sse(
+        http,
+        &format!("/api/events?client=dsh_bridge&after_id={cursor}"),
+        None,
+    )
+    .await;
+    // Give the server a moment to register the SSE subscriber slot.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // 1) wait_ms = 0 keeps the legacy immediate response while the SSE command
+    // still carries a correlation request_id.
+    let (status, immediate) = http
+        .post(
+            &cleanup_path,
+            Some(json!({ "action": "archive", "wait_ms": 0 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{immediate}");
+    assert_eq!(immediate["dispatched"], true);
+    assert_eq!(immediate["completed"], false);
+    assert_eq!(immediate["timed_out"], false);
+    assert_eq!(immediate["action"], "archive");
+    assert_eq!(immediate["session_count"], 1);
+    assert!(immediate["requested"].is_null());
+    let (event_name, payload) = stream.next_named_event(Duration::from_secs(2)).await;
+    assert_eq!(event_name, "dsh_sessions_cleanup");
+    let immediate_request_id = payload["request_id"]
+        .as_str()
+        .expect("SSE command must carry request_id")
+        .to_owned();
+    assert!(!immediate_request_id.is_empty());
+    assert_eq!(payload["session_ids"], json!(["hub-wp-wait-1"]));
+    // No waiter is registered for wait_ms = 0: its receipt is accepted: false.
+    let (status, ack) = http
+        .post(
+            "/api/dsh-sessions/cleanup-result",
+            Some(json!({
+                "request_id": immediate_request_id,
+                "initiative_id": initiative_id,
+                "action": "archive",
+                "requested": 1,
+                "succeeded": 1,
+                "skipped": 0,
+                "failed": 0,
+                "results": [{ "sessionId": "hub-wp-wait-1", "status": "succeeded" }],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{ack}");
+    assert_eq!(ack["accepted"], false);
+
+    // 2) wait_ms > 0 holds the HTTP response until the bridge receipt arrives
+    // on POST /api/dsh-sessions/cleanup-result.
+    let http_clone = http.clone();
+    let cleanup_path_clone = cleanup_path.clone();
+    let waiting = tokio::spawn(async move {
+        http_clone
+            .post(
+                &cleanup_path_clone,
+                Some(json!({ "action": "archive", "wait_ms": 5000 })),
+            )
+            .await
+    });
+    let (event_name, payload) = stream.next_named_event(Duration::from_secs(2)).await;
+    assert_eq!(event_name, "dsh_sessions_cleanup");
+    let request_id = payload["request_id"]
+        .as_str()
+        .expect("request_id")
+        .to_owned();
+    assert!(
+        request_id.starts_with("dsh-cleanup-"),
+        "unexpected request_id: {request_id}"
+    );
+    assert_eq!(payload["action"], "archive");
+    assert_eq!(payload["initiative_code"], initiative["code"]);
+    let receipt = json!({
+        "request_id": request_id,
+        "initiative_id": initiative_id,
+        "action": "archive",
+        "requested": 2,
+        "succeeded": 1,
+        "skipped": 0,
+        "failed": 1,
+        "results": [
+            { "sessionId": "hub-wp-wait-1", "status": "succeeded" },
+            {
+                "sessionId": "hub-wp-legacy",
+                "status": "failed",
+                "reason": "当前 DSH 未提供归档接口"
+            }
+        ],
+    });
+    let (status, ack) = http
+        .post("/api/dsh-sessions/cleanup-result", Some(receipt))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{ack}");
+    assert_eq!(ack["accepted"], true);
+    let (status, resolved) = timeout(Duration::from_secs(3), waiting)
+        .await
+        .expect("cleanup request must resolve once the receipt arrives")
+        .expect("cleanup request task");
+    assert_eq!(status, StatusCode::OK, "{resolved}");
+    assert_eq!(resolved["dispatched"], true);
+    assert_eq!(resolved["completed"], true);
+    assert_eq!(resolved["timed_out"], false);
+    assert_eq!(resolved["initiative_id"], initiative_id);
+    assert_eq!(resolved["action"], "archive");
+    assert_eq!(resolved["session_count"], 1);
+    assert_eq!(resolved["work_package_count"], 1);
+    assert_eq!(resolved["requested"], 2);
+    assert_eq!(resolved["succeeded"], 1);
+    assert_eq!(resolved["skipped"], 0);
+    assert_eq!(resolved["failed"], 1);
+    assert_eq!(
+        resolved["results"],
+        json!([
+            { "sessionId": "hub-wp-wait-1", "status": "succeeded" },
+            {
+                "sessionId": "hub-wp-legacy",
+                "status": "failed",
+                "reason": "当前 DSH 未提供归档接口"
+            }
+        ])
+    );
+
+    // 3) wait_ms > 0 without a receipt degrades to completed=false,
+    // timed_out=true once the requested budget elapses.
+    let started = std::time::Instant::now();
+    let (status, timed_out) = http
+        .post(
+            &cleanup_path,
+            Some(json!({ "action": "delete", "wait_ms": 150 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{timed_out}");
+    assert_eq!(timed_out["dispatched"], true);
+    assert_eq!(timed_out["completed"], false);
+    assert_eq!(timed_out["timed_out"], true);
+    assert_eq!(timed_out["action"], "delete");
+    assert_eq!(timed_out["session_count"], 1);
+    assert!(timed_out["requested"].is_null());
+    assert!(
+        started.elapsed() >= Duration::from_millis(100),
+        "wait_ms=150 must really wait for a receipt, elapsed {:?}",
+        started.elapsed()
+    );
+
+    // A late receipt for the timed-out request id is still accepted: false.
+    let (event_name, payload) = stream.next_named_event(Duration::from_secs(2)).await;
+    assert_eq!(event_name, "dsh_sessions_cleanup");
+    assert_eq!(payload["action"], "delete");
+    let late_request_id = payload["request_id"]
+        .as_str()
+        .expect("request_id")
+        .to_owned();
+    let (status, ack) = http
+        .post(
+            "/api/dsh-sessions/cleanup-result",
+            Some(json!({
+                "request_id": late_request_id,
+                "initiative_id": initiative_id,
+                "action": "delete",
+                "requested": 1,
+                "succeeded": 0,
+                "skipped": 0,
+                "failed": 1,
+                "results": [{
+                    "sessionId": "hub-wp-wait-1",
+                    "status": "failed",
+                    "reason": "timeout"
+                }],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{ack}");
+    assert_eq!(ack["accepted"], false);
+
+    // An orphan receipt with no matching waiter also returns 200 accepted:false.
+    let (status, ack) = http
+        .post(
+            "/api/dsh-sessions/cleanup-result",
+            Some(json!({
+                "request_id": "dsh-cleanup-unknown",
+                "initiative_id": initiative_id,
+                "action": "archive",
+                "requested": 0,
+                "succeeded": 0,
+                "skipped": 0,
+                "failed": 0,
+                "results": [],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{ack}");
+    assert_eq!(ack["accepted"], false);
+}
+
+fn routing_profiles_fixture() -> Value {
+    json!([
+        {
+            "id": "pure-dsh",
+            "name": "纯 DSH 闭环",
+            "architect_harness": "dsh_desktop",
+            "delivery_harnesses": ["dsh_desktop"]
+        },
+        {
+            "id": "pure-pi",
+            "name": "纯 Pi 闭环",
+            "architect_harness": "pi_agent",
+            "delivery_harnesses": ["pi_agent", "claude_code"]
+        },
+        {
+            "id": "mixed",
+            "name": "混合编队",
+            "architect_harness": "codex_cli",
+            "delivery_harnesses": ["dsh_desktop", "pi_agent", "dsh_desktop"]
+        }
+    ])
+}
+
+fn write_routing_profiles(server: &TestServer, profiles: Value) {
+    let prefs_path = server
+        .brain_dir()
+        .parent()
+        .expect("server temp root")
+        .join("harness-prefs.json");
+    std::fs::write(
+        &prefs_path,
+        serde_json::to_string_pretty(&json!({ "profiles": profiles })).expect("serialize prefs"),
+    )
+    .expect("write harness-prefs.json");
+}
+
+async fn create_routed_initiative(
+    http: &TestHttp,
+    repo_path: &str,
+    code: &str,
+    extra: Value,
+    lock: bool,
+) -> Value {
+    let mut body = json!({
+        "code": code,
+        "title": format!("Routed initiative {code}"),
+        "repo_path": repo_path,
+        "base_branch": "main",
+        "blueprint_markdown": "# Routing blueprint\n",
+    });
+    for (key, value) in extra.as_object().expect("extra body object") {
+        body[key] = value.clone();
+    }
+    let (status, initiative) = http.post("/api/initiatives", Some(body)).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "create routed initiative failed: {initiative}"
+    );
+    if !lock {
+        return initiative;
+    }
+    let id = initiative["id"].as_i64().expect("initiative id");
+    let (status, locked) = http
+        .post(&format!("/api/initiatives/{id}/lock-blueprint"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "lock routed blueprint failed: {locked}");
+    locked
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn initiative_creation_snapshots_profile_by_id_or_name_and_validates() {
+    let repo = GitRepo::new();
+    let server = TestServer::start().await;
+    let http = &server.http;
+    let repo_path = repo.repo.to_string_lossy().into_owned();
+    write_routing_profiles(&server, routing_profiles_fixture());
+
+    // The fixture is really stored where the handlers resolve profiles from.
+    let (status, profiles) = http.get("/api/harness/profiles").await;
+    assert_eq!(status, StatusCode::OK, "{profiles}");
+    let listed: Vec<&str> = profiles["profiles"]
+        .as_array()
+        .expect("profiles array")
+        .iter()
+        .map(|profile| profile["id"].as_str().expect("profile id"))
+        .collect();
+    assert_eq!(listed, vec!["pure-dsh", "pure-pi", "mixed"]);
+
+    // By profile id.
+    let by_id = create_routed_initiative(
+        http,
+        &repo_path,
+        "REQ-SNAP-ID",
+        json!({"profile_id": "pure-dsh"}),
+        false,
+    )
+    .await;
+    assert_eq!(by_id["profile_id"], json!("pure-dsh"));
+    assert_eq!(by_id["profile_name"], json!("纯 DSH 闭环"));
+    assert_eq!(by_id["architect_harness"], json!("dsh_desktop"));
+    assert_eq!(by_id["delivery_harnesses"], json!(["dsh_desktop"]));
+    let by_id_id = by_id["id"].as_i64().unwrap();
+    let (status, fetched) = http.get(&format!("/api/initiatives/{by_id_id}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fetched, by_id);
+
+    // By display name.
+    let by_name = create_routed_initiative(
+        http,
+        &repo_path,
+        "REQ-SNAP-NAME",
+        json!({"profile_id": "纯 Pi 闭环"}),
+        false,
+    )
+    .await;
+    assert_eq!(by_name["profile_id"], json!("pure-pi"));
+    assert_eq!(by_name["profile_name"], json!("纯 Pi 闭环"));
+    assert_eq!(by_name["architect_harness"], json!("pi_agent"));
+    assert_eq!(
+        by_name["delivery_harnesses"],
+        json!(["pi_agent", "claude_code"])
+    );
+
+    // Explicit delivery_harnesses overrides the profile list (deduplicated).
+    let overridden = create_routed_initiative(
+        http,
+        &repo_path,
+        "REQ-SNAP-OVERRIDE",
+        json!({
+            "profile_id": "mixed",
+            "delivery_harnesses": ["pi_agent", "claude_code", "pi_agent"]
+        }),
+        false,
+    )
+    .await;
+    assert_eq!(overridden["profile_id"], json!("mixed"));
+    assert_eq!(overridden["profile_name"], json!("混合编队"));
+    assert_eq!(overridden["architect_harness"], json!("codex_cli"));
+    assert_eq!(
+        overridden["delivery_harnesses"],
+        json!(["pi_agent", "claude_code"])
+    );
+
+    // Legacy creation without profile fields leaves all four columns NULL.
+    let legacy = create_routed_initiative(
+        http,
+        &repo_path,
+        "REQ-SNAP-LEGACY",
+        json!({}),
+        false,
+    )
+    .await;
+    for field in [
+        "profile_id",
+        "profile_name",
+        "architect_harness",
+        "delivery_harnesses",
+    ] {
+        assert!(
+            legacy[field].is_null(),
+            "{field} must stay NULL for legacy creates: {legacy}"
+        );
+    }
+
+    // delivery_harnesses alone restricts claim without binding profile identity.
+    let list_only = create_routed_initiative(
+        http,
+        &repo_path,
+        "REQ-SNAP-LIST",
+        json!({"delivery_harnesses": ["pi_agent"]}),
+        false,
+    )
+    .await;
+    assert!(list_only["profile_id"].is_null());
+    assert!(list_only["profile_name"].is_null());
+    assert!(list_only["architect_harness"].is_null());
+    assert_eq!(list_only["delivery_harnesses"], json!(["pi_agent"]));
+
+    // The list route exposes the routing snapshot as well.
+    let (status, all) = http.get("/api/initiatives").await;
+    assert_eq!(status, StatusCode::OK);
+    let listed_by_code = |code: &str| {
+        all.as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["code"] == code)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing initiative {code}: {all}"))
+    };
+    assert_eq!(
+        listed_by_code("REQ-SNAP-NAME")["delivery_harnesses"],
+        json!(["pi_agent", "claude_code"])
+    );
+    assert!(listed_by_code("REQ-SNAP-LEGACY")["profile_id"].is_null());
+
+    // The snapshot is durable even after the profile is edited/removed in prefs.
+    write_routing_profiles(
+        &server,
+        json!([{
+            "id": "pure-dsh",
+            "name": "纯 DSH 闭环",
+            "architect_harness": "dsh_desktop",
+            "delivery_harnesses": ["dsh_desktop"]
+        }]),
+    );
+    let (status, still) = http
+        .get(&format!(
+            "/api/initiatives/{}",
+            by_name["id"].as_i64().unwrap()
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(still["profile_id"], json!("pure-pi"));
+    assert_eq!(still["profile_name"], json!("纯 Pi 闭环"));
+    assert_eq!(still["architect_harness"], json!("pi_agent"));
+    assert_eq!(
+        still["delivery_harnesses"],
+        json!(["pi_agent", "claude_code"])
+    );
+
+    // Invalid request bodies are rejected with 400 validation_error and insert nothing.
+    let (_, before) = http.get("/api/initiatives").await;
+    let before_count = before.as_array().unwrap().len();
+    let invalid_bodies = [
+        ("unknown id", json!({"profile_id": "ghost"})),
+        ("unknown name", json!({"profile_id": "不存在的编队"})),
+        ("blank profile_id", json!({"profile_id": "   "})),
+        ("unknown harness", json!({"delivery_harnesses": ["bogus_harness"]})),
+        ("empty delivery list", json!({"delivery_harnesses": []})),
+        (
+            "empty override",
+            json!({"profile_id": "pure-dsh", "delivery_harnesses": []}),
+        ),
+        (
+            "unknown override harness",
+            json!({"profile_id": "pure-dsh", "delivery_harnesses": ["bogus"]}),
+        ),
+    ];
+    for (label, extra) in invalid_bodies {
+        let mut body = json!({
+            "title": "invalid routed initiative",
+            "repo_path": repo_path,
+            "base_branch": "main",
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+        let (status, error) = http.post("/api/initiatives", Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {error}");
+        assert_eq!(
+            error["error"]["code"],
+            json!("validation_error"),
+            "{label}: {error}"
+        );
+    }
+    let (_, after) = http.get("/api/initiatives").await;
+    assert_eq!(
+        after.as_array().unwrap().len(),
+        before_count,
+        "invalid creates must not insert rows"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn patch_initiative_updates_routing_snapshot_delivery_and_coexists_with_max_concurrency() {
+    let repo = GitRepo::new();
+    let server = TestServer::start().await;
+    let http = &server.http;
+    let repo_path = repo.repo.to_string_lossy().into_owned();
+    write_routing_profiles(&server, routing_profiles_fixture());
+
+    let initiative = create_routed_initiative(
+        http,
+        &repo_path,
+        "REQ-PATCH-ROUTE",
+        json!({}),
+        true,
+    )
+    .await;
+    let initiative_id = initiative["id"].as_i64().unwrap();
+    let path = format!("/api/initiatives/{initiative_id}");
+    assert!(initiative["profile_id"].is_null());
+    assert_eq!(initiative["max_concurrency"], 3);
+
+    let (_, snapshot) = http.get("/api/status").await;
+    let cursor = snapshot["latest_event_id"].as_i64().unwrap();
+    let mut stream = open_sse(http, &format!("/api/events?after_id={cursor}"), None).await;
+
+    // 1) Bind a profile by id: snapshot all four routing fields and emit SSE.
+    let (status, updated) = http
+        .patch(&path, Some(json!({ "profile_id": "pure-dsh" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["profile_id"], json!("pure-dsh"));
+    assert_eq!(updated["profile_name"], json!("纯 DSH 闭环"));
+    assert_eq!(updated["architect_harness"], json!("dsh_desktop"));
+    assert_eq!(updated["delivery_harnesses"], json!(["dsh_desktop"]));
+    let event = stream.next_event(Duration::from_secs(2)).await;
+    assert_eq!(event["event_type"], json!("initiative_routing_updated"));
+    assert_eq!(event["initiative_id"], initiative_id);
+    assert_eq!(event["payload"]["profile_id"], json!("pure-dsh"));
+    assert_eq!(event["payload"]["profile_name"], json!("纯 DSH 闭环"));
+    assert_eq!(event["payload"]["architect_harness"], json!("dsh_desktop"));
+    assert_eq!(event["payload"]["delivery_harnesses"], json!(["dsh_desktop"]));
+    assert!(event["payload"]["previous"]["profile_id"].is_null());
+    assert!(event["payload"]["previous"]["delivery_harnesses"].is_null());
+
+    // 2) Switch by display name.
+    let (status, updated) = http
+        .patch(&path, Some(json!({ "profile_id": "纯 Pi 闭环" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["profile_id"], json!("pure-pi"));
+    assert_eq!(updated["profile_name"], json!("纯 Pi 闭环"));
+    assert_eq!(updated["architect_harness"], json!("pi_agent"));
+    assert_eq!(
+        updated["delivery_harnesses"],
+        json!(["pi_agent", "claude_code"])
+    );
+    let event = stream.next_event(Duration::from_secs(2)).await;
+    assert_eq!(event["event_type"], json!("initiative_routing_updated"));
+    assert_eq!(event["payload"]["profile_id"], json!("pure-pi"));
+    assert_eq!(event["payload"]["previous"]["profile_id"], json!("pure-dsh"));
+    assert_eq!(
+        event["payload"]["delivery_harnesses"],
+        json!(["pi_agent", "claude_code"])
+    );
+
+    // 3) delivery_harnesses alone replaces only the allow-list; profile identity stays.
+    let (status, updated) = http
+        .patch(
+            &path,
+            Some(json!({ "delivery_harnesses": ["dsh_desktop", "pi_agent", "dsh_desktop"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["profile_id"], json!("pure-pi"));
+    assert_eq!(updated["profile_name"], json!("纯 Pi 闭环"));
+    assert_eq!(updated["architect_harness"], json!("pi_agent"));
+    assert_eq!(
+        updated["delivery_harnesses"],
+        json!(["dsh_desktop", "pi_agent"])
+    );
+    let event = stream.next_event(Duration::from_secs(2)).await;
+    assert_eq!(event["event_type"], json!("initiative_routing_updated"));
+    assert_eq!(
+        event["payload"]["delivery_harnesses"],
+        json!(["dsh_desktop", "pi_agent"])
+    );
+    assert_eq!(
+        event["payload"]["previous"]["delivery_harnesses"],
+        json!(["pi_agent", "claude_code"])
+    );
+
+    // 4) max_concurrency + profile switch + delivery override coexist in one PATCH.
+    let (status, updated) = http
+        .patch(
+            &path,
+            Some(json!({
+                "max_concurrency": 5,
+                "profile_id": "mixed",
+                "delivery_harnesses": ["pi_agent"]
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["max_concurrency"], 5);
+    assert_eq!(updated["profile_id"], json!("mixed"));
+    assert_eq!(updated["profile_name"], json!("混合编队"));
+    assert_eq!(updated["architect_harness"], json!("codex_cli"));
+    assert_eq!(updated["delivery_harnesses"], json!(["pi_agent"]));
+    let event = stream.next_event(Duration::from_secs(2)).await;
+    assert_eq!(event["event_type"], json!("initiative_concurrency_updated"));
+    assert_eq!(event["payload"]["from"], json!(3));
+    assert_eq!(event["payload"]["to"], json!(5));
+    let event = stream.next_event(Duration::from_secs(2)).await;
+    assert_eq!(event["event_type"], json!("initiative_routing_updated"));
+    assert_eq!(event["payload"]["profile_id"], json!("mixed"));
+    assert_eq!(event["payload"]["profile_name"], json!("混合编队"));
+    assert_eq!(event["payload"]["architect_harness"], json!("codex_cli"));
+    assert_eq!(event["payload"]["delivery_harnesses"], json!(["pi_agent"]));
+    assert_eq!(event["payload"]["previous"]["profile_id"], json!("pure-pi"));
+    assert_eq!(
+        event["payload"]["previous"]["delivery_harnesses"],
+        json!(["dsh_desktop", "pi_agent"])
+    );
+
+    // Routing timeline contains the emitted events in order.
+    let (status, timeline) = http.get(&format!("{path}/timeline")).await;
+    assert_eq!(status, StatusCode::OK);
+    let routing_events: Vec<&Value> = timeline
+        .as_array()
+        .expect("timeline array")
+        .iter()
+        .filter(|event| event["event_type"] == "initiative_routing_updated")
+        .collect();
+    assert_eq!(routing_events.len(), 4, "{timeline}");
+    assert_eq!(
+        routing_events.last().unwrap()["payload"]["delivery_harnesses"],
+        json!(["pi_agent"])
+    );
+    drop(stream);
+
+    // Invalid PATCH bodies are rejected and change nothing.
+    let (_, before) = http.get(&path).await;
+    let invalid_bodies = [
+        json!({}),
+        json!({"profile_id": "ghost"}),
+        json!({"profile_id": ""}),
+        json!({"delivery_harnesses": []}),
+        json!({"delivery_harnesses": ["bogus_harness"]}),
+        json!({"max_concurrency": 0, "profile_id": "pure-dsh"}),
+        json!({"max_concurrency": 7, "profile_id": "ghost"}),
+    ];
+    for invalid in invalid_bodies {
+        let (status, error) = http.patch(&path, Some(invalid.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}: {error}");
+    }
+    let (status, after) = http.get(&path).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(after, before, "invalid PATCHes must not partially mutate");
+
+    // Allowed on PAUSED, rejected on COMPLETED.
+    let (status, _) = http.post(&format!("{path}/pause"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, paused_update) = http
+        .patch(&path, Some(json!({"profile_id": "pure-dsh"})))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{paused_update}");
+    assert_eq!(paused_update["profile_id"], json!("pure-dsh"));
+    assert_eq!(paused_update["max_concurrency"], 5);
+    let (status, _) = http.post(&format!("{path}/resume"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = http.post(&format!("{path}/complete"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, err) = http
+        .patch(&path, Some(json!({"delivery_harnesses": ["pi_agent"]})))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claim_hard_routing_rejects_foreign_or_anonymous_seats_with_403() {
+    let repo = GitRepo::new();
+    let server = TestServer::start().await;
+    let http = &server.http;
+    let repo_path = repo.repo.to_string_lossy().into_owned();
+    write_routing_profiles(&server, routing_profiles_fixture());
+
+    let initiative = create_routed_initiative(
+        http,
+        &repo_path,
+        "REQ-ROUTE-403",
+        json!({"profile_id": "pure-dsh", "max_concurrency": 1}),
+        true,
+    )
+    .await;
+    let initiative_id = initiative["id"].as_i64().unwrap();
+    assert_eq!(initiative["delivery_harnesses"], json!(["dsh_desktop"]));
+
+    let forbidden_pkg = add_work_package(http, initiative_id, "ROUTE-FORBID-PI").await;
+    let forbidden_id = forbidden_pkg["id"].as_i64().unwrap();
+    for (label, body) in [
+        ("foreign harness", Some(json!({"harness": "pi_agent"}))),
+        ("unknown harness", Some(json!({"harness": "antigravity"}))),
+        ("anonymous empty body", None),
+        ("anonymous null harness", Some(json!({"harness": null}))),
+        ("anonymous blank harness", Some(json!({"harness": "   "}))),
+    ] {
+        let (status, rejected) = http
+            .post(&format!("/api/work-packages/{forbidden_id}/claim"), body)
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{label}: {rejected}");
+        assert_eq!(
+            rejected["error"]["code"],
+            json!("forbidden"),
+            "{label}: {rejected}"
+        );
+        let message = rejected["error"]["message"].as_str().expect("message");
+        assert!(message.contains("REQ-ROUTE-403"), "{label}: {message}");
+        let (status, fetched) = http.get(&format!("/api/work-packages/{forbidden_id}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(fetched["status"], json!("READY_FOR_DEV"), "{label}: {fetched}");
+        assert!(fetched["claimed_harness"].is_null(), "{label}: {fetched}");
+        assert!(fetched["worktree_path"].is_null(), "{label}: {fetched}");
+        assert!(fetched["branch_name"].is_null(), "{label}: {fetched}");
+    }
+    let (_, events) = http
+        .get(&format!("/api/work-packages/{forbidden_id}/timeline"))
+        .await;
+    assert!(
+        !events
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["event_type"] == "work_package_claimed"),
+        "rejected claims must not record work_package_claimed: {events}"
+    );
+
+    // Rejected claims did not consume the single slot: the allowed seat can claim.
+    let (status, claimed) = http
+        .post(
+            &format!("/api/work-packages/{forbidden_id}/claim"),
+            Some(json!({"harness": "  dsh_desktop "})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{claimed}");
+    assert_eq!(claimed["status"], json!("IN_DEV"));
+    assert_eq!(claimed["claimed_harness"], json!("dsh_desktop"));
+    assert!(claimed["worktree_path"].is_string());
+
+    // Switching the bound profile changes which harnesses may claim.
+    let switch_init = create_routed_initiative(
+        http,
+        &repo_path,
+        "REQ-ROUTE-SWITCH",
+        json!({"profile_id": "pure-pi"}),
+        true,
+    )
+    .await;
+    let switch_id = switch_init["id"].as_i64().unwrap();
+    let switch_pkg = add_work_package(http, switch_id, "ROUTE-SWITCH-PKG").await;
+    let switch_pkg_id = switch_pkg["id"].as_i64().unwrap();
+    let (status, rejected) = http
+        .post(
+            &format!("/api/work-packages/{switch_pkg_id}/claim"),
+            Some(json!({"harness": "dsh_desktop"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{rejected}");
+    let (status, switched) = http
+        .patch(
+            &format!("/api/initiatives/{switch_id}"),
+            Some(json!({"profile_id": "纯 DSH 闭环"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{switched}");
+    assert_eq!(switched["profile_id"], json!("pure-dsh"));
+    assert_eq!(switched["delivery_harnesses"], json!(["dsh_desktop"]));
+    let (status, rejected) = http
+        .post(
+            &format!("/api/work-packages/{switch_pkg_id}/claim"),
+            Some(json!({"harness": "pi_agent"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{rejected}");
+    let (status, claimed) = http
+        .post(
+            &format!("/api/work-packages/{switch_pkg_id}/claim"),
+            Some(json!({"harness": "dsh_desktop"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{claimed}");
+    assert_eq!(claimed["claimed_harness"], json!("dsh_desktop"));
+
+    // PATCHing delivery_harnesses alone changes the allow-list without a profile switch.
+    let list_init = create_routed_initiative(
+        http,
+        &repo_path,
+        "REQ-ROUTE-LIST",
+        json!({"profile_id": "pure-dsh"}),
+        true,
+    )
+    .await;
+    let list_id = list_init["id"].as_i64().unwrap();
+    let list_pkg = add_work_package(http, list_id, "ROUTE-LIST-PKG").await;
+    let list_pkg_id = list_pkg["id"].as_i64().unwrap();
+    let (status, rejected) = http
+        .post(
+            &format!("/api/work-packages/{list_pkg_id}/claim"),
+            Some(json!({"harness": "pi_agent"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{rejected}");
+    let (status, updated) = http
+        .patch(
+            &format!("/api/initiatives/{list_id}"),
+            Some(json!({"delivery_harnesses": ["pi_agent"]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["profile_id"], json!("pure-dsh"));
+    assert_eq!(updated["delivery_harnesses"], json!(["pi_agent"]));
+    let (status, claimed) = http
+        .post(
+            &format!("/api/work-packages/{list_pkg_id}/claim"),
+            Some(json!({"harness": "pi_agent"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{claimed}");
+    assert_eq!(claimed["claimed_harness"], json!("pi_agent"));
+
+    // Legacy initiative without a snapshot (NULL) stays unrestricted: anonymous claim works.
+    let legacy = create_locked_initiative(http, &repo_path).await;
+    let legacy_id = legacy["id"].as_i64().unwrap();
+    assert!(legacy["delivery_harnesses"].is_null());
+    let legacy_pkg = add_work_package(http, legacy_id, "ROUTE-LEGACY-PKG").await;
+    let legacy_pkg_id = legacy_pkg["id"].as_i64().unwrap();
+    let (status, claimed) = http
+        .post(&format!("/api/work-packages/{legacy_pkg_id}/claim"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{claimed}");
+    assert_eq!(claimed["status"], json!("IN_DEV"));
+    assert!(claimed["claimed_harness"].is_null());
+}

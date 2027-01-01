@@ -1,6 +1,6 @@
 # Agent Hub
 
-Agent Hub 是本地优先的多执行端研发协同中台：把“定蓝图、拍板、验收”留给主人，把拆解、实现、门禁、审阅与接力交给审阅席和交付席自动闭环。默认只监听 `http://127.0.0.1:7788`，**永不自动 `git push`，也不替你合并主干**。
+Agent Hub 是本机运行的多执行端研发协同工具：主人定蓝图、拍板、验收，审阅席负责拆 WBS、审阅裁定，交付席在独立 worktree 里实现、自测并过机械门禁。默认只监听 `http://127.0.0.1:7788`，**永不自动 `git push`，也不替你合并主干**。
 
 ## 产品定位与双席架构
 
@@ -9,11 +9,22 @@ Agent Hub 把**席位**和**执行端**解耦：席位规定职责，执行端�
 | 角色 | 默认执行端与入口 | 职责 |
 |---|---|---|
 | 主人（你） | 看板 / 悬浮窗 / DSH 会话 | 起点定蓝图，红线点拍板（技术项先由审阅席处置），终点验收合主干 |
-| 审阅席（Architect） | Antigravity + `hub-architect` Skill + 12 个 `hub_*` MCP 工具（也兼容其他 MCP 客户端） | 拆 WBS、锁蓝图、低 Token `wait` 休眠、审阅 `approve / reject`、自主处置 ARCHITECT 层级技术裁决、升级裁决单 |
+| 审阅席（Architect） | 工作流编队可选 5 端（Antigravity / DSH Desktop / Pi Agent / Codex / Claude Code）+ `hub-architect` Skill + 13 个 `hub_*` MCP 工具（也兼容其他 MCP 客户端） | 拆 WBS、锁蓝图、低 Token `wait` 休眠、审阅 `approve / reject`、自主处置 ARCHITECT 层级技术裁决、升级裁决单 |
 | 交付席（Lead） | 自动交付执行池四端：DSH Desktop + `dsh-hub-bridge`、Pi Agent + `pi-hub-bridge`、Codex（Desktop / CLI）+ `codex-hub-bridge`、Claude Code + `claude-hub-bridge`，四端均可入池；配 `hub-tech-lead` Skill + 4 个 `hub_*` 交付工具 | 自动认领、独立 worktree 实现与自测、交工过机械门禁、按水位保存接力单 |
 | Agent Hub 中台 | `agent-hub.exe` / 桌面端（含本地 Worker 托管器） | 需求单与 WBS DAG 调度、持久化、SSE 推送、Git 隔离与清理、机械门禁、MCP 代理、托管 CLI 桥接 Worker |
 
 主链路：`需求单 → 只读蓝图 → 工作包（独立 worktree）→ hub_submit 机械门禁 → 审阅 approve → 集成分支 hub/<REQ> → 人工最终验收`。工作包卡住或遇到蓝图未覆盖的分叉时，会生成结构化裁决单：纯技术/环境故障先由审阅席在预算内自主处置（默认每工作包最多 2 次），超出预算或遇到蓝图越界、审阅打回熔断、DSH 弹窗阻塞、高风险等主人层红线时才进入「待主人拍板」；审阅席升级时生成「人话视图」（发生了什么 / 影响范围 / 为什么需要你拍板 / 选项后果）。
+
+## v0.7.0 新特性
+
+- **多套工作流编队（`WorkflowProfile`）**：执行端装配升级为「工作流编队（可自由新增多套）+ 执行端底座装配（每个客户端只装一次）」双层结构。每套编队 = 1 个审阅席 + 1~N 个交付席，全部 5 端（Antigravity / DSH Desktop / Pi Agent / Claude Code / Codex）均可作审阅席，允许同一客户端跨套复用与同端双席（如「纯 DSH 闭环」「纯 Pi 闭环」）。新增 `GET/PUT /api/harness/profiles` 读写命名编队：`GET` 返回 `{profiles, seats, prefs_path}`，`PUT` 接受 `{profiles: [...]}` 或裸数组并保留其它偏好；列表第一套为默认编队（缺省 `id="default"`、名称「默认编队」）。缺 `profiles` 的旧 `harness-prefs.json` 自动合成 1 套默认编队保持向后兼容；`profiles` 非空时有效交付席池 `effective_tech_leads()` 取全部编队 `delivery_harnesses` 的有序去重并集，确保本地 Worker 托管器自动维持所有被引用 CLI 交付席在线。`PUT /api/harness/profiles` 校验至少 1 套、名称非空、id 唯一（留空按名称生成）、交付席去重保序且至少 1 项；非法请求返回 `400` 且不改动已存偏好；`PUT /api/harness/seats` 未带 `profiles` 时保留已有自定义编队。
+- **全 5 端审阅席 MCP 原生装配（补齐 DSH Desktop 与 Pi Agent）**：DSH Desktop 作为审阅席时读写 `<dsh_home>/profiles/desktop/cordis.patch.yml` 中 `@deepseek-ai/dsh-mcp-manager/server` 的受管围栏块（`# >>> agent-hub-mcp (managed by Agent Hub) >>>` … `# <<< agent-hub-mcp <<<`，YAML 单引号路径、原子写、写前 `.bak` 备份），`probe` 同时兼容识别手动在 DSH UI 添加的 `agent-hub` 条目；DSH 交付席装配/卸载仍不触碰 `cordis.patch.yml` 与 `package.json`。Pi Agent 作为审阅席时读写 `<pi_agent_dir>/mcp.json` 的 `mcpServers["agent-hub"]`（`exposure: "direct"`，保留其他条目并做 `.bak` 备份）；Pi 交付席仍只管理 `hub-tech-lead` 与 `pi-hub-bridge` 扩展，不写 `mcp.json`。Antigravity / Codex / Claude 的审阅席 MCP 装配路径保持既有契约；各桥接运行期嵌入文件数保持不变：DSH 17、Pi 10、Codex 9、Claude 9。
+- **需求单编队快照与认领硬拦截**：SQLite Migration 7 仅对 `initiatives` 做可空列增量迁移（`profile_id` / `profile_name` / `architect_harness` / `delivery_harnesses`）。建单（`POST /api/initiatives` / `hub_create_initiative`）与切换（`PATCH /api/initiatives/:id`）时按编队快照审阅席与允许的交付席列表，并广播 `initiative_routing_updated` SSE；`POST /api/work-packages/:id/claim` 对非允许交付席（含不带 `harness` 的匿名认领）返回 HTTP `403` 硬拦截；旧需求单 `delivery_harnesses IS NULL` 不设限保持兼容。
+- **四端桥接路由预过滤与同端双席隔离**：DSH / Pi / Codex / Claude 四套桥接在抢单前按需求单 `delivery_harnesses` 预过滤，并监听 `initiative_routing_updated` 重新平衡；`delivery_harnesses` 缺失或为空的历史需求单保持兼容放行。同端双席场景下，`dsh-hub-bridge` 在托管 `[WP-*]` 会话的 `tools.guard` 中阻止调用审阅席 MCP 工具（用户手开的非 `[WP-*]` 会话不受限），`pi-hub-bridge` 启动 `pi --mode rpc` 交付子进程时传入 `--exclude-tools mcp__agent-hub__*`（保留其他 MCP 与 4 个交付工具）。
+- **审阅席 MCP 由 12 个扩展为 13 个工具**：新增 `hub_list_profiles`（无入参、拒绝多余字段，薄代理 `GET /api/harness/profiles`）；`hub_create_initiative` 支持可选 `profile_id`（编队 id 或显示名，按 id 优先、再按显示名精确匹配）与 `delivery_harnesses`（覆盖编队交付席列表，取值限 5 端且至少 1 项）。`hub-architect` Skill 同步更新为 13 个 MCP 工具，并约定**多套工作流编队识别**：开场带编队口令（`你是 Agent Hub【〈编队名〉】编队的审阅席，本次需求按该编队推进。`）直接匹配编队；未指定且 `hub_list_profiles` 返回多套编队时，先向主人列出编队并询问选择，得到答复后再建单。
+- **看板侧边栏开关、双层装配与编队切换**：Topbar 最左固定 `◧` 侧边栏开关（`Ctrl+B`，输入框内不触发），移除侧边栏 `<` 与顶部 `≡ 需求单`，修复「全部全部」→「全部需求」；执行端装配弹窗改为「工作流编队（可自由新增多套）」+「执行端底座装配（每个客户端只装一次）」双层，支持新建/编辑/复制/删除/设为默认编队与复制开场口令；需求单卡片与工具栏展示编队胶囊，新建需求单弹窗可选择编队，卡片/工具栏可切换编队或仅覆盖交付席（`PATCH /api/initiatives/:id`）。
+- **高并发 WBS 拆单规范、双席 Skill 升级与冲突自解次数调宽**：`hub-architect` Skill 阶段 0 新增**契约先行**（跨模块共享 API 路径 / JSON 字段 / 事件名在蓝图正文写死，解除前端 / 桥接等后端的假依赖）与**WBS 并行度自检**（呈报 WBS 必须显式标出首波并行数 `RootCount` 与关键路径波次 `Waves`，并逐条核验每条 `depends_on` 是否离开它就无法实现或无法跑通 `verify_cmd`）；拆单规则重构为 4 条高并发铁律（① 默认并行，只加真阻塞边，严禁因可能改到同一文件或可能 Merge Conflict 把可并行任务串行化；② 优先垂直切片；③ 公共强前置极薄化（Expand 思路：极轻最小可编译骨架根包快速合入释放宽并行）；④ 消灭无扇出的 1→1 串行链）；`hub_create_initiative` 示例不再锚定 `max_concurrency=1`，改为按首波并行数设置或省略默认 `3`。`hub-tech-lead` Skill 在「实现、自检与交工」与「合入冲突」强调高并发退回解冲突时先 `git merge <integration>` 同步最新集成分支再重跑 `verify_cmd` 到绿后提交，降低二次冲突概率；默认 `max_conflict_retries` 由 `1` 提升为 `3`，前 3 次冲突退回 `IN_DEV` 自解，第 4 次冲突才进入 `BLOCKED_ON_HUMAN` 并生成 `MERGE_CONFLICT` 裁决单。
+- **版本统一 0.7.0**：`Cargo.toml`、`Cargo.lock`（仅 root `agent-hub` 条目）、四个桥接 `package.json` 与 `scripts/agent-hub.iss` 统一为 `0.7.0`；v0.4 / v0.5 / v0.6 历史特性与契约段落保持不变。
 
 ## v0.6.1 新特性
 
@@ -52,7 +63,7 @@ Agent Hub 把**席位**和**执行端**解耦：席位规定职责，执行端�
 
 ### 安装版（推荐）
 
-1. 双击 `AgentHub-Setup-win-x64.exe`（0.6.0；由 `scripts\build-installer.ps1` 默认生成到 `%LOCALAPPDATA%\agent-hub-dist\`；直接编译 `scripts\agent-hub.iss` 时输出到 `dist\`）。
+1. 双击 `AgentHub-Setup-win-x64.exe`（0.7.0；由 `scripts\build-installer.ps1` 默认生成到 `%LOCALAPPDATA%\agent-hub-dist\`；直接编译 `scripts\agent-hub.iss` 时输出到 `dist\`）。
 2. 按向导完成安装：按当前用户安装，不需要管理员权限，默认目录为 `%LOCALAPPDATA%\Programs\agent-hub`；可按需勾选桌面图标与安装后启动。
 3. 启动后确认右下角系统托盘图标已出现。数据默认存放在 `%LOCALAPPDATA%\agent-hub\`（`agent-hub.db`、`worktrees\`、`webview2\`、`desktop.log`）。
 
@@ -158,7 +169,7 @@ icacls "$env:LOCALAPPDATA\Programs\agent-hub\agent-hub-desktop.exe"
 1. **起点：聊清需求与蓝图（主人 + 审阅席）** — 在审阅席执行端说明目标仓库、基准分支和需求背景，先澄清边界、架构约束与可检查的验收准则，再产出蓝图与 WBS 拆分建议。
 2. **拍板并放行（审阅席 → 中台 → 交付席）** — 确认各工作包的 `scope`、`non_goals`、`verify_cmd` 与依赖后，审阅席创建需求单、原子创建工作包、锁定蓝图，并启动 `agent-hub wait --initiative <ID> --until IN_REVIEW,BLOCKED_ON_HUMAN,BLOCKED_ON_ARCHITECT --format markdown` 进入 0 Token 休眠。交付席在并发上限内自动认领，在独立 `git worktree` 实现、自测并 `hub_submit` 过机械门禁；门禁失败由原会话自修；达到统一阈值 400,000 tokens 或 3 轮时提示保存接力单并轮转。
 3. **过程围观** — 左键点托盘图标看悬浮小窗，或打开主看板。查看默认「进行中」需求单、工作包 5 阶段、并发占用、移交证据；用左侧常驻需求单侧边栏的搜索与状态分段快速定位，切到「已结束 / 全部」查看历史，并在看板 / 列表双视图间切换（已结束需求单自动进入列表视图）。点开工作包卡片可看只读蓝图、时间轴、会话链与接力单；点开 DSH 会话标题可看完整实现过程。
-4. **红线拍板与急停（两级裁决）** — 纯技术/环境故障（门禁连败、合入冲突、执行异常/超时）先由审阅席在预算内用 `hub_handle_technical_decision` 处置（重试带指引或升级主人）；审阅 3 次打回、DSH 弹窗阻塞、蓝图越界、高风险以及超出干预预算的技术项永远直达主人。主人层裁决置顶在「待主人拍板」并展示人话视图，审阅席处置中的在下方折叠区；支持采纳建议、指令批示、重置重试、取消工作包或放行高风险。看板顶栏支持全局急停/恢复，工作包卡片支持单包暂停/恢复。
+4. **红线拍板与急停（两级裁决）** — 纯技术/环境故障（门禁连败、合入冲突、执行异常/超时）先由审阅席在预算内用 `hub_handle_technical_decision` 处置（重试带指引或升级主人）；合入冲突默认给交付席 3 轮（`max_conflict_retries=3`）在 worktree 内自解，累计第 4 次冲突才升级；审阅 3 次打回、DSH 弹窗阻塞、蓝图越界、高风险以及超出干预预算的技术项永远直达主人。主人层裁决置顶在「待主人拍板」并展示人话视图，审阅席处置中的在下方折叠区；支持采纳建议、指令批示、重置重试、取消工作包或放行高风险。看板顶栏支持全局急停/恢复，工作包卡片支持单包暂停/恢复。
 5. **终点：最终验收与合入主干（主人）** — 审阅席 `approve` 后工作包合入集成分支 `hub/<REQ>` 并解锁下游；全部工作包完成后，审阅席先调用 `POST /api/usage/sync-architect` 同步审阅席 Token，再在全局复核无误后收口（中台清空临时 worktree 与 `hub-wp/` 分支，但保留集成分支）。由你检查后再自行合并/推送：
 
 ```powershell
@@ -194,7 +205,7 @@ node --test pi-hub-bridge/test/*.test.mjs
 node --test codex-hub-bridge/test/*.test.mjs
 node --test claude-hub-bridge/test/*.test.mjs
 cargo test --lib
-# 完整验收（v0.6.0）
+# 完整验收（v0.7.0）
 cargo test --quiet && cargo test --features desktop --lib desktop:: --quiet
 cargo test --test runners
 cargo test --test ux01_subscribers_sse
@@ -211,7 +222,7 @@ cargo test --test http_api
 - [Agent Hub 使用指南（HTML）](docs/agent-hub-使用指南.html) — 图文心智模型、首次装配、日常 5 步、试飞与排障 FAQ
 - [全局规格说明 SPEC](docs/SPEC.md) — 产品问题、解决方案、用户故事与系统规格
 - [领域术语表 GLOSSARY](GLOSSARY.md) — 需求单、蓝图、工作包、席位、执行端、接力单等标准用语
-- [端到端试飞 Runbook](docs/E2E-RUNBOOK.md) — 临时测试仓上的微型闭环与验收步骤
+- [端到端试飞 Runbook](docs/E2E-RUNBOOK.md) — 临时测试仓上的端到端演练与验收步骤
 - [DSH 桥接插件说明](dsh-hub-bridge/README.md) — 插件配置、设置 API、运行行为与本地测试
 - [Pi Agent 桥接说明](pi-hub-bridge/README.md) — Extension 工具、SSE/RPC Worker、托管交付与零依赖边界
 - [Codex 桥接说明](codex-hub-bridge/README.md) — `codex exec / resume` 协议、沙箱档位、Token 4 桶与托管模式

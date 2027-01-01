@@ -1,6 +1,6 @@
 # Agent Hub 真机端到端联调 Runbook（WP-06A）
 
-这份手册让**主人**用本机的 Antigravity、DSH Desktop 和 `agent-hub.exe` 在 10 分钟内跑完一条微型真机闭环。它同时是操作步骤和验收底稿，不替代 [GLOSSARY.md](../GLOSSARY.md) 的用语、[SPEC.md](./SPEC.md) 的约定；遇到不一致时，先以源码核对结果为准。
+这份手册让**主人**用本机的 Antigravity、DSH Desktop 和 `agent-hub.exe` 在 10 分钟内跑完一条微型真机演练。它同时是操作步骤和验收底稿，不替代 [GLOSSARY.md](../GLOSSARY.md) 的用语、[SPEC.md](./SPEC.md) 的约定；遇到不一致时，先以源码核对结果为准。
 
 时间口径：从「三端已装配、临时仓库已建好、服务已就绪」开始计时；首次 `cargo build`、安装插件、配置执行端和模型排队不算在 10 分钟内。成功路径的预算是 10 分钟；`agent-hub wait` 超时是正常退出语义，不是失败。
 

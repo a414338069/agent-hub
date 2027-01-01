@@ -132,7 +132,7 @@ async fn mcp_stdio_handshake_proxies_all_tools_and_reports_errors() {
 
     let list = mcp.request(2, "tools/list", json!({})).await;
     let tools = list["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 13);
     let names: HashSet<&str> = tools
         .iter()
         .map(|tool| tool["name"].as_str().expect("tool name"))
@@ -150,8 +150,34 @@ async fn mcp_stdio_handshake_proxies_all_tools_and_reports_errors() {
         "hub_list_decisions",
         "hub_handle_technical_decision",
         "hub_complete_initiative",
+        "hub_list_profiles",
     ]);
     assert_eq!(names, expected);
+    let profiles_tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "hub_list_profiles")
+        .expect("list profiles tool definition");
+    assert_eq!(
+        profiles_tool["inputSchema"]["required"],
+        json!([])
+    );
+    assert_eq!(
+        profiles_tool["inputSchema"]["additionalProperties"],
+        json!(false)
+    );
+    let create_tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "hub_create_initiative")
+        .expect("create initiative tool definition");
+    let create_properties = create_tool["inputSchema"]["properties"]
+        .as_object()
+        .expect("create initiative properties");
+    assert!(create_properties.contains_key("profile_id"));
+    assert!(create_properties.contains_key("delivery_harnesses"));
+    assert_eq!(
+        create_tool["inputSchema"]["required"],
+        json!(["title", "repo_path", "base_branch", "blueprint_markdown"])
+    );
     let technical_tool = tools
         .iter()
         .find(|tool| tool["name"] == "hub_handle_technical_decision")
@@ -214,6 +240,34 @@ async fn mcp_stdio_handshake_proxies_all_tools_and_reports_errors() {
     let initiative = success_text(&created);
     let initiative_id = initiative["id"].as_i64().expect("initiative id");
     assert_eq!(initiative["status"], "ACTIVE");
+    assert!(initiative["profile_id"].is_null());
+    assert!(initiative["profile_name"].is_null());
+    assert!(initiative["architect_harness"].is_null());
+    assert!(initiative["delivery_harnesses"].is_null());
+
+    // The 13th reviewer tool proxies GET /api/harness/profiles. Without a
+    // stored prefs file the synthesized default formation is returned.
+    let listed_profiles = mcp
+        .request(
+            27,
+            "tools/call",
+            json!({"name": "hub_list_profiles", "arguments": {}}),
+        )
+        .await;
+    let listed_profiles = success_text(&listed_profiles);
+    let profiles = listed_profiles["profiles"]
+        .as_array()
+        .expect("profiles array");
+    assert_eq!(profiles.len(), 1, "{listed_profiles}");
+    assert_eq!(profiles[0]["id"], json!("default"));
+    assert_eq!(profiles[0]["name"], json!("默认编队"));
+    assert_eq!(profiles[0]["architect_harness"], json!("antigravity"));
+    assert_eq!(profiles[0]["delivery_harnesses"], json!(["dsh_desktop"]));
+    assert_eq!(
+        listed_profiles["seats"]["profiles"][0]["id"],
+        json!("default"),
+        "the proxy returns the full GET /api/harness/profiles payload: {listed_profiles}"
+    );
 
     let got_initiative = mcp
         .request(
@@ -482,12 +536,17 @@ async fn mcp_stdio_handshake_proxies_all_tools_and_reports_errors() {
                     "title": "MCP decision flow",
                     "repo_path": repo_path,
                     "base_branch": "main",
-                    "blueprint_markdown": "# Decision flow\n"
+                    "blueprint_markdown": "# Decision flow\n",
+                    "profile_id": "默认编队"
                 }
             }),
         )
         .await;
     let second = success_text(&second);
+    assert_eq!(second["profile_id"], json!("default"));
+    assert_eq!(second["profile_name"], json!("默认编队"));
+    assert_eq!(second["architect_harness"], json!("antigravity"));
+    assert_eq!(second["delivery_harnesses"], json!(["dsh_desktop"]));
     let second_id = second["id"].as_i64().unwrap();
     let second_locked = mcp
         .request(
@@ -591,6 +650,89 @@ async fn mcp_stdio_handshake_proxies_all_tools_and_reports_errors() {
     let decisions = listed.as_array().expect("decisions array");
     assert_eq!(decisions.len(), 1);
     assert_eq!(decisions[0]["id"], decision["id"]);
+
+    // hub_create_initiative accepts profile_id (matched by id or name) and an
+    // explicit delivery_harnesses override; the snapshot is persisted.
+    let routed = mcp
+        .request(
+            28,
+            "tools/call",
+            json!({
+                "name": "hub_create_initiative",
+                "arguments": {
+                    "code": "REQ-MCP-ROUTED",
+                    "title": "MCP routed initiative",
+                    "repo_path": repo_path,
+                    "base_branch": "main",
+                    "blueprint_markdown": "# Routed flow\n",
+                    "profile_id": "default",
+                    "delivery_harnesses": ["pi_agent", "pi_agent"]
+                }
+            }),
+        )
+        .await;
+    let routed = success_text(&routed);
+    assert_eq!(routed["profile_id"], json!("default"));
+    assert_eq!(routed["profile_name"], json!("默认编队"));
+    assert_eq!(routed["architect_harness"], json!("antigravity"));
+    assert_eq!(routed["delivery_harnesses"], json!(["pi_agent"]));
+    let (status, fetched_routed) = http
+        .get(&format!("/api/initiatives/{}", routed["id"].as_i64().unwrap()))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fetched_routed["profile_id"], json!("default"));
+    assert_eq!(fetched_routed["delivery_harnesses"], json!(["pi_agent"]));
+
+    // Unknown profiles surface as backend tool errors; malformed arguments
+    // remain JSON-RPC invalid-params errors before any HTTP call.
+    let unknown_profile = mcp
+        .request(
+            29,
+            "tools/call",
+            json!({
+                "name": "hub_create_initiative",
+                "arguments": {
+                    "code": "REQ-MCP-BAD-PROFILE",
+                    "title": "bad profile",
+                    "repo_path": repo_path,
+                    "base_branch": "main",
+                    "blueprint_markdown": "# Bad\n",
+                    "profile_id": "ghost-profile"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(unknown_profile["result"]["isError"], true, "{unknown_profile}");
+    let message = unknown_profile["result"]["content"][0]["text"]
+        .as_str()
+        .expect("error text");
+    assert!(message.contains("400"), "{message}");
+    assert!(message.contains("unknown workflow profile"), "{message}");
+    let bad_harness = mcp
+        .request(
+            30,
+            "tools/call",
+            json!({
+                "name": "hub_create_initiative",
+                "arguments": {
+                    "title": "bad harness",
+                    "repo_path": repo_path,
+                    "base_branch": "main",
+                    "blueprint_markdown": "# Bad\n",
+                    "delivery_harnesses": ["not_a_harness"]
+                }
+            }),
+        )
+        .await;
+    assert_eq!(bad_harness["error"]["code"], -32602, "{bad_harness}");
+    let bad_profiles_args = mcp
+        .request(
+            31,
+            "tools/call",
+            json!({"name": "hub_list_profiles", "arguments": {"unexpected": true}}),
+        )
+        .await;
+    assert_eq!(bad_profiles_args["error"]["code"], -32602, "{bad_profiles_args}");
 
     assert_eq!(mcp.shutdown().await, Some(0));
 }

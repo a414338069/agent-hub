@@ -1,19 +1,22 @@
 /* ==========================================================================
-   Agent Hub · 折纸蜂巢设计令牌（唯一事实来源）
+   Agent Hub · 产品设计令牌（唯一事实来源）
    --------------------------------------------------------------------------
+   面向“双席接力、红线刹车、本地隔离”的研发协同中台：中性表面承载内容，
+   品牌绿只标识主操作与进度，状态色与五类红线色只用于对应语义信号；
+   装饰不进入信息层，卡片只靠描边与留白分组。
+
    主看板 `/`、悬浮小窗 `/panel`、使用指南 docs/agent-hub-使用指南.html
    三端共用本文件：品牌色、8 级字号、5 档圆角、4px 栅格、11 个 WP 状态
    与 5 类红线语义色均不得在别处另起一套。
    ========================================================================== */
-
 :root {
   color-scheme: light;
 
   /* 字体 */
-  --font-sans: "Inter", "SF Pro Text", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  --font-sans: "SF Pro Text", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
   --font-mono: "Cascadia Code", "JetBrains Mono", "SFMono-Regular", Consolas, "Liberation Mono", monospace;
 
-  /* 品牌：折纸蜂巢翠绿 + 琥珀金 */
+  /* 品牌：翠绿主操作 + 琥珀金提示；不再把未落地的具象叙事当设计语言 */
   --brand-green: #0b7a62;
   --brand-green-bright: #52d1b3;
   --brand-gold: #d99b1e;
@@ -53,7 +56,7 @@
   --bg: #f4f6f2;
   --bg-glow-a: rgba(11, 122, 98, 0.10);
   --bg-glow-b: rgba(217, 155, 30, 0.08);
-  --topbar-bg: rgba(244, 246, 242, 0.88);
+  --topbar-bg: #f4f6f2;
   --surface: #ffffff;
   --surface-2: #f8faf7;
   --surface-3: #f5f7f4;
@@ -112,6 +115,11 @@
   --slate-soft: #edf2ef;
   --slate-line: #d4dfda;
 
+  /* 桥接中性灰：未配置 / 未启用交付席或 0 连接未知态，不与红色离线混淆 */
+  --bridge-idle-fg: #556760;
+  --bridge-idle-soft: #edf2ef;
+  --bridge-idle-line: #d4dfda;
+
   /* Token 水位：0–74% 翠绿 / 75–94% 琥珀 / ≥95% 橙红 / ≥100% 轮转 */
   --token-normal: var(--accent);
   --token-warn: #a86608;
@@ -124,7 +132,8 @@
   --token-rotate-soft: var(--danger-soft);
   --token-rotate-line: var(--danger-line);
 
-  /* 阴影（Light） */
+  /* 阴影（Light）：主工作台只用描边表面（L1）与 shadow-lg 浮层（L2）；
+     shadow-md 保留给悬浮小窗兼容既有令牌，主工作台不再叠加第三层阴影。 */
   --shadow-sm: 0 1px 2px rgba(18, 37, 31, 0.035), 0 10px 26px -22px rgba(18, 37, 31, 0.28);
   --shadow-md: 0 16px 36px -24px rgba(18, 37, 31, 0.35);
   --shadow-lg: 0 30px 72px -30px rgba(10, 24, 20, 0.44), 0 2px 8px rgba(10, 24, 20, 0.07);
@@ -192,7 +201,7 @@
   --bg: #0b1214;
   --bg-glow-a: rgba(82, 209, 179, 0.10);
   --bg-glow-b: rgba(244, 185, 66, 0.07);
-  --topbar-bg: rgba(11, 18, 20, 0.88);
+  --topbar-bg: #0b1214;
   --surface: #121b1e;
   --surface-2: #162327;
   --surface-3: #1c2d30;
@@ -236,6 +245,10 @@
   --slate: #9cb3ad;
   --slate-soft: #1c2c2c;
   --slate-line: #334747;
+
+  --bridge-idle-fg: #9cb3ad;
+  --bridge-idle-soft: #1c2c2c;
+  --bridge-idle-line: #334747;
 
   --token-normal: var(--accent);
   --token-warn: var(--brand-gold-bright);
@@ -310,7 +323,7 @@
     --bg: #0b1214;
     --bg-glow-a: rgba(82, 209, 179, 0.10);
     --bg-glow-b: rgba(244, 185, 66, 0.07);
-    --topbar-bg: rgba(11, 18, 20, 0.88);
+    --topbar-bg: #0b1214;
     --surface: #121b1e;
     --surface-2: #162327;
     --surface-3: #1c2d30;
@@ -354,6 +367,10 @@
     --slate: #9cb3ad;
     --slate-soft: #1c2c2c;
     --slate-line: #334747;
+
+    --bridge-idle-fg: #9cb3ad;
+    --bridge-idle-soft: #1c2c2c;
+    --bridge-idle-line: #334747;
 
     --token-normal: var(--accent);
     --token-warn: var(--brand-gold-bright);

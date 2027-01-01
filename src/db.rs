@@ -325,6 +325,20 @@ CREATE INDEX IF NOT EXISTS idx_token_usage_ledger_initiative
     ON token_usage_ledger(initiative_id, work_package_id);
 "#;
 
+// v7 is additive so databases already at v6 upgrade automatically: initiatives
+// gain a nullable workflow-profile snapshot and delivery-routing allow-list.
+// Legacy rows keep NULL in all four columns, which means "unrestricted".
+const MIGRATION_7_COLUMNS: &[(&str, &str, &str)] = &[
+    ("initiatives", "profile_id", "profile_id TEXT"),
+    ("initiatives", "profile_name", "profile_name TEXT"),
+    ("initiatives", "architect_harness", "architect_harness TEXT"),
+    (
+        "initiatives",
+        "delivery_harnesses",
+        "delivery_harnesses TEXT",
+    ),
+];
+
 const MIGRATIONS: &[(i64, &str, &str)] = &[
     (1, "initial_schema", MIGRATION_1),
     (2, "global_pause_control", MIGRATION_2),
@@ -332,6 +346,7 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
     (4, "performance_engine", MIGRATION_4),
     (5, "two_tier_decisions_and_usage_ledger", MIGRATION_5_TABLES),
     (6, "claimed_harness_and_nullable_usage_harness", ""),
+    (7, "workflow_profiles_and_delivery_routing", ""),
 ];
 
 fn configure(conn: &Connection, require_wal: bool) -> Result<(), HubError> {
@@ -379,6 +394,8 @@ fn migrate(conn: &mut Connection) -> Result<(), HubError> {
             apply_migration_5(&tx)?;
         } else if *version == 6 {
             apply_migration_6(&tx)?;
+        } else if *version == 7 {
+            apply_migration_7(&tx)?;
         } else if *version == 3 && column_exists(&tx, "decisions", "recommended_action")? {
             // Column already present; just record the version below.
         } else {
@@ -441,6 +458,15 @@ fn apply_migration_6(conn: &Connection) -> Result<(), HubError> {
                  ALTER TABLE token_usage_ledger_v6 RENAME TO token_usage_ledger;"
             ))?;
             conn.execute_batch(MIGRATION_6_LEDGER_INDEXES)?;
+        }
+    }
+    Ok(())
+}
+
+fn apply_migration_7(conn: &Connection) -> Result<(), HubError> {
+    for (table, column, ddl) in MIGRATION_7_COLUMNS {
+        if !column_exists(conn, table, column)? {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {ddl};"))?;
         }
     }
     Ok(())

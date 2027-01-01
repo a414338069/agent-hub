@@ -9,5 +9,5 @@
 
 ## Consequences
 
-- 等待期间双方均消耗 0 Token，轮转只在安静的**推进轮**边界发生，零竞态且早于 550K 内置压缩线完成高质量交接。
+- 等待期间双方均消耗 0 Token，轮转只在**推进轮**边界发生，无竞态，并早于 550K 内置压缩线完成交接。
 - 因 DSH 0.4.0-alpha.1 Host 运行时（Node 24 / Electron 44）不含全局 `EventSource`，`dsh-hub-bridge` 必须基于 `fetch` + `ReadableStream` 解析 SSE 流并自行实现断线重连。

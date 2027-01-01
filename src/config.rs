@@ -88,7 +88,7 @@ impl Default for HubConfig {
             max_concurrency: 3,
             max_review_rounds: 3,
             max_gate_retries: 3,
-            max_conflict_retries: 1,
+            max_conflict_retries: 3,
             max_architect_interventions: 2,
             handoff_token_threshold: 400_000,
             handoff_round_threshold: 3,

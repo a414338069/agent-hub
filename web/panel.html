@@ -10,9 +10,7 @@
   <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/assets/tokens.css">
   <link rel="stylesheet" href="/assets/panel.css">
-  <link rel="stylesheet" href="/assets/styles.css">
   <script src="/assets/panel.js" defer></script>
-  <script src="/assets/app.js" defer></script>
 </head>
 <body>
   <div class="panel-shell">
@@ -35,76 +33,99 @@
         </svg>
         <div class="brand-copy">
           <span class="brand-name">Agent Hub</span>
-          <span class="brand-sub">本地研发协同中台</span>
         </div>
       </div>
       <div class="top-actions">
-        <span id="status-pill" class="status-pill pill--running" role="status" aria-live="polite" title="自动流转运行中"><span class="pill-dot" aria-hidden="true"></span><span id="status-pill-text">运行中</span></span>
-        <button id="global-control" class="btn btn--sm btn--danger" type="button" data-action="global-control" title="冻结全部自动流转">全局急停</button>
-        <button id="theme-btn" class="icon-btn" type="button" data-action="toggle-theme" aria-label="切换亮色或暗色主题" title="切换主题">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 14.2A8.5 8.5 0 0 1 9.8 3.5a8.5 8.5 0 1 0 10.7 10.7Z"/></svg>
-        </button>
-        <button id="refresh-btn" class="icon-btn" type="button" data-action="refresh" aria-label="刷新全部数据" title="刷新全部数据">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M20 11a8 8 0 0 0-14.48-4.58"/><path d="M4.5 4.5v4h4"/>
-            <path d="M4 13a8 8 0 0 0 14.48 4.58"/><path d="M19.5 19.5v-4h-4"/>
-          </svg>
-        </button>
+        <div class="top-actions-utility">
+          <button id="help-btn" class="icon-btn" type="button" data-action="toggle-help" aria-label="帮助与快捷键（?）" aria-haspopup="dialog" aria-expanded="false" aria-controls="help-popover" title="帮助与快捷键（?）">?</button>
+          <div class="menu-wrap">
+            <button id="more-btn" class="icon-btn" type="button" data-action="toggle-more" aria-label="更多操作" aria-haspopup="menu" aria-expanded="false" aria-controls="more-menu" title="更多操作">
+              <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="6" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="18" cy="12" r="1.6"/></svg>
+            </button>
+            <div id="more-menu" class="menu-popover" role="menu" aria-label="更多操作" hidden>
+              <button id="refresh-btn" class="menu-item" type="button" role="menuitem" data-action="refresh" title="刷新全部数据">刷新数据</button>
+              <button id="theme-btn" class="menu-item" type="button" role="menuitem" data-action="toggle-theme" title="切换主题">切换主题</button>
+              <div class="menu-sep" role="separator"></div>
+              <a id="guide-link" class="menu-item" href="/guide" target="_blank" rel="noopener" role="menuitem" title="在新窗口打开完整使用指南">使用指南</a>
+              <button id="quit-btn" class="menu-item" type="button" role="menuitem" data-action="quit" title="退出桌面端" hidden>退出</button>
+            </div>
+          </div>
+        </div>
+        <div class="top-actions-control">
+          <button id="global-control" class="btn btn--sm btn--stop btn--danger" type="button" data-action="global-control" title="立即冻结全部自动流转（单击即生效）">全局急停</button>
+        </div>
       </div>
     </header>
 
-    <div class="bridge-strip bridge-strip--quad" title="四端桥接在线连接数（DSH / Pi / Codex / Claude，按桥接事件流连接数判断）">
-      <span id="bridge-badge" class="bridge-badge bridge-badge--unknown" role="status" aria-live="polite" title="DSH 桥接连接状态（旧版兜底，已由四端徽标接管）">
+    <div class="system-status bridge-strip bridge-strip--quad">
+      <span id="status-pill" class="status-pill pill--running" role="status" aria-live="off" title="自动流转运行中"><span class="pill-dot" aria-hidden="true"></span><span id="status-pill-text">运行中</span></span>
+      <span id="sse-indicator" class="sse sse--connecting" title="实时事件流：连接中"><span class="sse-dot" aria-hidden="true"></span><span id="sse-label">连接中</span></span>
+      <span id="bridge-badge" class="bridge-badge bridge-badge--unknown" role="status" aria-live="off" title="DSH 桥接连接状态（旧版兜底，已由四端徽标接管）">
         <span class="bridge-badge-dot" aria-hidden="true"></span>
         <span id="bridge-badge-label">DSH 桥接未知</span>
       </span>
-      <span id="panel-bridge-cluster" class="panel-bridge-cluster" role="status" aria-live="polite" title="等待读取四端桥接连接数">
-        <span class="panel-bridge-end panel-bridge-end--unknown" data-panel-bridge="dsh_bridge"><span class="panel-bridge-end-dot" aria-hidden="true"></span><span class="panel-bridge-end-name">DSH</span><span class="panel-bridge-end-count">—</span></span>
-        <span class="panel-bridge-end panel-bridge-end--unknown" data-panel-bridge="pi_bridge"><span class="panel-bridge-end-dot" aria-hidden="true"></span><span class="panel-bridge-end-name">Pi</span><span class="panel-bridge-end-count">—</span></span>
-        <span class="panel-bridge-end panel-bridge-end--unknown" data-panel-bridge="codex_bridge"><span class="panel-bridge-end-dot" aria-hidden="true"></span><span class="panel-bridge-end-name">Codex</span><span class="panel-bridge-end-count">—</span></span>
-        <span class="panel-bridge-end panel-bridge-end--unknown" data-panel-bridge="claude_bridge"><span class="panel-bridge-end-dot" aria-hidden="true"></span><span class="panel-bridge-end-name">Claude</span><span class="panel-bridge-end-count">—</span></span>
+      <span id="panel-bridge-cluster" class="panel-bridge-cluster" role="status" aria-live="polite" aria-label="四端桥接连接状态" title="等待读取四端桥接连接数">
+        <span class="panel-bridge-end panel-bridge-end--unknown" data-panel-bridge="dsh_bridge" aria-label="DSH 桥接状态未知"><span class="panel-bridge-end-dot" aria-hidden="true"></span><span class="panel-bridge-end-name">DSH</span><span class="panel-bridge-end-count">—</span></span>
+        <span class="panel-bridge-end panel-bridge-end--unknown" data-panel-bridge="pi_bridge" aria-label="Pi 桥接状态未知"><span class="panel-bridge-end-dot" aria-hidden="true"></span><span class="panel-bridge-end-name">Pi</span><span class="panel-bridge-end-count">—</span></span>
+        <span class="panel-bridge-end panel-bridge-end--unknown" data-panel-bridge="codex_bridge" aria-label="Codex 桥接状态未知"><span class="panel-bridge-end-dot" aria-hidden="true"></span><span class="panel-bridge-end-name">Codex</span><span class="panel-bridge-end-count">—</span></span>
+        <span class="panel-bridge-end panel-bridge-end--unknown" data-panel-bridge="claude_bridge" aria-label="Claude 桥接状态未知"><span class="panel-bridge-end-dot" aria-hidden="true"></span><span class="panel-bridge-end-name">Claude</span><span class="panel-bridge-end-count">—</span></span>
       </span>
       <span id="bridge-strip-note" class="bridge-strip-note">等待按端统计</span>
     </div>
 
-    <div id="tabs" class="panel-tabs" role="tablist" aria-label="面板视图">
-      <button id="tab-btn-overview" class="tab-btn" type="button" role="tab" aria-selected="true" aria-controls="tab-overview" tabindex="0" data-action="switch-tab" data-tab="overview">概览</button>
-      <button id="tab-btn-decisions" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="tab-decisions" tabindex="-1" data-action="switch-tab" data-tab="decisions">待裁决 (<span id="tab-decisions-count">0</span>)</button>
-      <button id="tab-btn-running" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="tab-running" tabindex="-1" data-action="switch-tab" data-tab="running">运行中</button>
+    <div id="frozen-banner" class="frozen-banner" role="status" aria-live="polite" hidden>
+      <span id="frozen-banner-text" class="banner-text"></span>
     </div>
-
+    <div id="readonly-banner" class="readonly-banner" role="status" aria-live="polite" hidden>
+      <span id="readonly-banner-text" class="banner-text"></span>
+    </div>
+    <div id="stale-banner" class="stale-banner" role="status" aria-live="polite" hidden>
+      <span id="stale-banner-text" class="banner-text"></span>
+      <button id="stale-retry" class="btn btn--xs" type="button" data-action="retry-sse">重试</button>
+    </div>
     <div id="connection-banner" class="conn-banner" role="status" aria-live="polite" hidden>
       <span id="connection-banner-text" class="conn-banner-text"></span>
       <button id="connection-retry" class="btn btn--xs" type="button" data-action="refresh">重试</button>
     </div>
+    <div id="global-error" class="inline-error inline-error--banner" role="alert" hidden></div>
+
+    <div id="tabs" class="panel-tabs" role="tablist" aria-label="面板视图">
+      <button id="tab-btn-overview" class="tab-btn" type="button" role="tab" aria-selected="true" aria-controls="tab-overview" tabindex="0" data-action="switch-tab" data-tab="overview">概览</button>
+      <button id="tab-btn-decisions" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="tab-decisions" tabindex="-1" data-action="switch-tab" data-tab="decisions" aria-label="待裁决，正在读取">待裁决 <span id="tab-decisions-count" class="tab-count">…</span><span id="tab-decisions-architect" class="tab-count-sub" hidden></span></button>
+      <button id="tab-btn-running" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="tab-running" tabindex="-1" data-action="switch-tab" data-tab="running">在途工作包</button>
+    </div>
 
     <main class="panel-main" id="panel-main">
       <section id="tab-overview" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-overview" tabindex="0">
-        <div class="stat-grid">
-          <div class="stat-card">
-            <span class="stat-label">活跃需求单</span>
-            <div class="stat-value" id="stat-active">—</div>
-            <div class="stat-note" id="stat-active-note">状态为 ACTIVE 的需求单</div>
-          </div>
+        <button id="stat-hero" class="stat-hero" type="button" data-action="hero-decisions" title="查看待裁决" aria-label="待拍板，正在读取">
+          <span class="stat-hero-main">
+            <span class="stat-label">待拍板</span>
+            <span class="stat-value stat-value--hero" id="stat-decisions">—</span>
+          </span>
+          <span class="stat-hero-note" id="stat-decisions-note">等你看 — · 审阅席在处理 —</span>
+        </button>
+        <div class="stat-row">
           <div class="stat-card stat-card--slots">
             <span class="stat-label">并发槽位</span>
             <div class="stat-value" id="stat-slots">—</div>
-            <div class="stat-meter" id="stat-slots-meter" role="progressbar" aria-label="并发槽位占用" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0"><span id="stat-slots-fill"></span></div>
-            <div class="stat-note" id="stat-slots-note">占用槽位 / 并发上限</div>
+            <div class="slot-cells" id="stat-slots-cells" role="img" aria-label="并发槽位占用，正在读取">
+              <span class="slot-cell" aria-hidden="true"></span><span class="slot-cell" aria-hidden="true"></span><span class="slot-cell" aria-hidden="true"></span><span class="slot-cell" aria-hidden="true"></span>
+            </div>
+            <div class="stat-note" id="stat-slots-note">正在跑 — 个 · 最多 — 个</div>
           </div>
-          <div class="stat-card stat-card--decisions">
-            <span class="stat-label">待主人拍板 HUMAN</span>
-            <div class="stat-value" id="stat-decisions">—</div>
-            <div class="stat-note" id="stat-decisions-note">待主人拍板 · 审阅席处置中</div>
-          </div>
-          <div class="stat-card stat-card--attention">
-            <span class="stat-label">需要关注</span>
-            <div class="stat-value" id="stat-attention">—</div>
-            <div class="stat-note" id="stat-attention-note">待主人拍板 + Token ≥75% 临近轮转</div>
+          <div class="stat-card stat-card--initiatives">
+            <span class="stat-label">未结需求单</span>
+            <div class="stat-value" id="stat-open-initiatives">—</div>
+            <div class="stat-note" id="stat-open-initiatives-note">进行中 — 个 · 已急停 — 个</div>
           </div>
         </div>
+        <div class="attention-strip" id="attention-strip">
+          <span class="attention-label">需要关注</span>
+          <span class="attention-value" id="stat-attention">—</span>
+          <span class="attention-note" id="stat-attention-note">正在读取…</span>
+        </div>
         <div class="list-head">
-          <h2 class="list-title">活跃需求单进度</h2>
+          <h2 class="list-title">未结需求单进度</h2>
           <span class="list-meta" id="initiatives-meta">—</span>
         </div>
         <div id="initiatives-list" class="card-list"></div>
@@ -115,12 +136,30 @@
           <h2 class="list-title">裁决收件箱</h2>
           <span class="list-meta" id="decisions-meta">—</span>
         </div>
+        <div class="dec-filters" role="group" aria-label="筛选裁决单">
+          <label class="filter-label" for="dec-filter-tier">层级</label>
+          <select id="dec-filter-tier" class="filter-select" data-role="decision-filter-tier">
+            <option value="all">全部层级</option>
+            <option value="human">待主人拍板</option>
+            <option value="architect">审阅席处置中</option>
+          </select>
+          <label class="filter-label" for="dec-filter-kind">类型</label>
+          <select id="dec-filter-kind" class="filter-select" data-role="decision-filter-kind">
+            <option value="all">全部类型</option>
+            <option value="REWORK_BREAKER">返工熔断</option>
+            <option value="BLUEPRINT_BOUNDARY">蓝图边界</option>
+            <option value="MERGE_CONFLICT">合入冲突</option>
+            <option value="EXECUTION_ANOMALY">执行异常</option>
+            <option value="HIGH_RISK">高风险</option>
+          </select>
+        </div>
+        <div id="decision-notices" class="dec-notices" role="status" aria-live="polite" hidden></div>
         <div id="decisions-list" class="card-list"></div>
       </section>
 
       <section id="tab-running" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-running" tabindex="0" hidden>
         <div class="list-head">
-          <h2 class="list-title">运行中工作包</h2>
+          <h2 class="list-title">在途工作包</h2>
           <span class="list-meta" id="running-meta">—</span>
         </div>
         <div id="running-list" class="card-list"></div>
@@ -129,23 +168,39 @@
 
     <footer class="panel-foot">
       <div class="foot-info">
-        <span id="host-address" class="foot-addr" title="当前服务地址">127.0.0.1</span>
-        <span class="foot-sep" aria-hidden="true">·</span>
-        <span id="service-mode" class="foot-mode">本机服务</span>
-        <span class="foot-sep" aria-hidden="true">·</span>
-        <span id="sse-indicator" class="sse sse--connecting" role="status" aria-live="polite" title="实时事件流：连接中"><span class="sse-dot" aria-hidden="true"></span><span id="sse-label">连接中</span></span>
+        <span id="host-address" class="foot-addr" title="当前服务地址">:—</span>
+        <span id="service-mode" class="foot-mode" hidden>附着模式</span>
       </div>
       <div class="foot-actions">
         <button id="open-harness-btn" class="btn btn--sm" type="button" data-action="open-harness-main" title="在主窗口中打开执行端装配">执行端装配</button>
-        <button id="open-main-btn" class="btn btn--sm" type="button" data-action="open-main" title="在主窗口中打开看板">打开主窗口</button>
-        <button id="quit-btn" class="btn btn--sm" type="button" data-action="quit" title="退出桌面端">退出</button>
+        <button id="open-main-btn" class="btn btn--sm btn--primary" type="button" data-action="open-main" title="在主窗口中打开看板">打开主窗口</button>
       </div>
     </footer>
 
+    <div id="help-popover" class="help-popover" role="dialog" aria-labelledby="help-title" tabindex="-1" hidden>
+      <div class="help-head">
+        <h2 id="help-title">帮助与快捷操作</h2>
+        <button class="icon-btn" type="button" data-action="toggle-help" aria-label="关闭帮助">×</button>
+      </div>
+      <div class="help-body">
+        <p><strong>待拍板</strong>：待主人拍板的裁决单，需要你一句话决定；返工熔断、蓝图边界、合入冲突、执行异常与高风险都算在内。</p>
+        <p><strong>审阅席处置中</strong>：由审阅席先按权限处置的技术事项；需要时也可由主人接管。</p>
+        <p><strong>需要关注</strong>：在途工作包中活跃会话 Token 用量达到 75% 的临近轮转数量；与待拍板分开统计，不重复叠加，Token 水位未取到时显示 —。</p>
+        <p><strong>全局急停 / 恢复运行</strong>：全局急停单击立即生效并冻结全部自动流转；恢复运行前会列出将恢复的活跃需求单与在途工作包数，确认后才解冻。单包「暂停」可在 5 秒内撤销。</p>
+        <p><strong>并发槽位</strong>：已占槽位 / 未结需求单并发上限；正在跑只统计开发、门禁、审阅、合入中的工作包。</p>
+        <p><strong>四端桥接</strong>：DSH / Pi / Codex / Claude 的实时事件流连接数；未启用为交付席的端显示中性灰，只有已配置交付席离线才标红。</p>
+        <p><strong>快捷键</strong>（在待裁决 Tab 聚焦裁决卡时）：<span class="help-key">A</span> 采纳建议 · <span class="help-key">D</span> 指令批示（需批注） · <span class="help-key">R</span> 重置计数继续 · <span class="help-key">C</span> 取消工作包（保留确认） · <span class="help-key">?</span> 打开帮助 · <span class="help-key">Esc</span> 关闭。</p>
+        <p><strong>只读模式</strong>：收到 HTTP 401 / 403 时进入只读态，禁用批复、急停等写操作。</p>
+        <p><a class="help-link" href="/guide" target="_blank" rel="noopener">打开完整使用指南</a></p>
+      </div>
+    </div>
+
+    <div id="panel-announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
     <div id="toast-region" class="toast-region" role="status" aria-live="polite" aria-atomic="false"></div>
   </div>
 
   <dialog id="confirm-dialog" class="panel-dialog" aria-labelledby="confirm-title"></dialog>
   <dialog id="blueprint-dialog" class="panel-dialog" aria-labelledby="blueprint-title"></dialog>
+  <dialog id="control-dialog" class="panel-dialog" aria-labelledby="control-title"></dialog>
 </body>
 </html>

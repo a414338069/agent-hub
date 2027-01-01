@@ -2,6 +2,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::cli::client::{ApiClient, ClientError};
+use crate::harness::HarnessId;
 
 use super::{LeadBinding, McpRole};
 
@@ -61,7 +62,15 @@ struct CreateInitiativeArgs {
     blueprint_markdown: String,
     #[serde(default)]
     max_concurrency: Option<u32>,
+    #[serde(default)]
+    profile_id: Option<String>,
+    #[serde(default)]
+    delivery_harnesses: Option<Vec<HarnessId>>,
 }
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ListProfilesArgs {}
 
 #[derive(Debug, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -340,11 +349,17 @@ async fn call_architect_tool(
                 "integration_branch": args.integration_branch,
                 "blueprint_markdown": args.blueprint_markdown,
                 "max_concurrency": args.max_concurrency,
+                "profile_id": args.profile_id,
+                "delivery_harnesses": args.delivery_harnesses,
             });
             client
                 .post("/api/initiatives", Some(&body))
                 .await
                 .map_err(backend)
+        }
+        "hub_list_profiles" => {
+            let _: ListProfilesArgs = parse_args(arguments)?;
+            client.get("/api/harness/profiles").await.map_err(backend)
         }
         "hub_upsert_work_packages" => {
             let args: UpsertWorkPackagesArgs = parse_args(arguments)?;
@@ -696,7 +711,14 @@ fn architect_definitions() -> Vec<Value> {
                 "base_branch": { "type": "string" },
                 "integration_branch": { "type": "string" },
                 "blueprint_markdown": { "type": "string" },
-                "max_concurrency": { "type": "integer", "minimum": 1 }
+                "max_concurrency": { "type": "integer", "minimum": 1 },
+                "profile_id": { "type": "string", "description": "Optional workflow profile id or display name to snapshot onto the initiative" },
+                "delivery_harnesses": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": { "type": "string", "enum": ["antigravity", "dsh_desktop", "claude_code", "codex_cli", "pi_agent"] },
+                    "description": "Optional allowed delivery-seat harnesses; overrides the profile's delivery_harnesses when both are given"
+                }
             }), &["title", "repo_path", "base_branch", "blueprint_markdown"])
         }),
         json!({
@@ -796,6 +818,11 @@ fn architect_definitions() -> Vec<Value> {
             "inputSchema": schema_object(json!({
                 "id": { "type": "integer" }
             }), &["id"])
+        }),
+        json!({
+            "name": "hub_list_profiles",
+            "description": "List the stored workflow profiles (named formations of one reviewer seat plus one or more delivery seats) from GET /api/harness/profiles.",
+            "inputSchema": schema_object(json!({}), &[])
         }),
     ]
 }
@@ -1025,8 +1052,9 @@ mod tests {
     }
 
     #[test]
-    fn mcp_architect_definitions_stay_unchanged_with_twelve_tools() {
+    fn mcp_architect_definitions_expose_thirteen_tools_with_profile_arguments() {
         let tools = definitions(McpRole::Architect);
+        assert_eq!(tools.len(), 13);
         let names: Vec<&str> = tools
             .iter()
             .map(|tool| tool["name"].as_str().expect("tool name"))
@@ -1046,7 +1074,32 @@ mod tests {
                 "hub_list_decisions",
                 "hub_handle_technical_decision",
                 "hub_complete_initiative",
+                "hub_list_profiles",
             ]
+        );
+        let profiles = tool(&tools, "hub_list_profiles");
+        assert_eq!(
+            profiles["inputSchema"],
+            json!({
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": false
+            })
+        );
+        let create = tool(&tools, "hub_create_initiative");
+        let create_properties = create["inputSchema"]["properties"]
+            .as_object()
+            .expect("create initiative properties");
+        assert!(create_properties.contains_key("profile_id"));
+        assert!(create_properties.contains_key("delivery_harnesses"));
+        assert_eq!(
+            create["inputSchema"]["required"],
+            json!(["title", "repo_path", "base_branch", "blueprint_markdown"])
+        );
+        assert_eq!(
+            create_properties["delivery_harnesses"]["items"]["enum"],
+            json!(["antigravity", "dsh_desktop", "claude_code", "codex_cli", "pi_agent"])
         );
         let review = tool(&tools, "hub_review_work_package");
         assert_eq!(
@@ -1086,6 +1139,7 @@ mod tests {
             "hub_create_decision",
             "hub_list_decisions",
             "hub_complete_initiative",
+            "hub_list_profiles",
             "hub_unknown_tool",
         ] {
             let error = call_tool(&client, McpRole::Lead, Some(&binding), name, json!({}))

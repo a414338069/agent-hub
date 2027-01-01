@@ -18,8 +18,8 @@ use crate::harness::adapters::{
 };
 use crate::harness::{
     ApplyOutcome, ChangePlan, HarnessEnv, HarnessError, HarnessId, HarnessStatus, RunnerConfig,
-    SeatPrefs, SeatRole, UninstallOutcome, apply as apply_harness, load_prefs, plan_apply, probe,
-    save_prefs, uninstall as uninstall_harness, validate_dsh_home,
+    SeatPrefs, SeatRole, UninstallOutcome, WorkflowProfile, apply as apply_harness, load_prefs,
+    plan_apply, probe, save_prefs, uninstall as uninstall_harness, validate_dsh_home,
 };
 
 const TOKEN_HEADER: &str = "x-agent-hub-desktop-token";
@@ -73,11 +73,35 @@ struct SeatsRequest {
     claude_config_dir: Option<String>,
     #[serde(default)]
     runner_configs: Option<BTreeMap<HarnessId, RunnerConfig>>,
+    /// Optional full profile list; when provided it replaces the stored
+    /// profiles, when omitted custom profiles already stored are preserved.
+    #[serde(default)]
+    profiles: Option<Vec<WorkflowProfile>>,
 }
 
 impl SeatsRequest {
     fn parse(body: &Bytes) -> Result<Self, ApiError> {
         parse_body(body)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ProfilesRequest {
+    List(Vec<WorkflowProfile>),
+    Object { profiles: Vec<WorkflowProfile> },
+}
+
+impl ProfilesRequest {
+    fn parse(body: &Bytes) -> Result<Self, ApiError> {
+        parse_body(body)
+    }
+
+    fn into_profiles(self) -> Vec<WorkflowProfile> {
+        match self {
+            ProfilesRequest::List(profiles) => profiles,
+            ProfilesRequest::Object { profiles } => profiles,
+        }
     }
 }
 
@@ -87,6 +111,7 @@ pub(crate) struct HarnessSeatsPayload {
     /// Mirror of `tech_leads[0]` for older clients.
     tech_lead: HarnessId,
     tech_leads: Vec<HarnessId>,
+    profiles: Vec<WorkflowProfile>,
     dsh_home: Option<PathBuf>,
     pi_agent_dir: Option<PathBuf>,
     codex_home: Option<PathBuf>,
@@ -149,6 +174,13 @@ fn probe_all_isolated(env: &HarnessEnv, dsh_home: Option<&Path>) -> Vec<HarnessS
 
 #[derive(Debug, Serialize)]
 pub(crate) struct SaveSeatsPayload {
+    seats: HarnessSeatsPayload,
+    prefs_path: PathBuf,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct ProfilesPayload {
+    profiles: Vec<WorkflowProfile>,
     seats: HarnessSeatsPayload,
     prefs_path: PathBuf,
 }
@@ -218,6 +250,7 @@ fn build_status(
         .first()
         .copied()
         .unwrap_or(resolved.prefs.tech_lead);
+    let profiles = resolved.prefs.effective_profiles();
     HarnessStatusPayload {
         write_enabled: state.options().desktop_write_token.is_some(),
         hub_url: resolved.env.hub_url.clone(),
@@ -229,9 +262,10 @@ fn build_status(
         sse_subscribers: state.sse_subscribers(),
         sse_subscribers_by_client: state.sse_subscribers_by_client(),
         seats: HarnessSeatsPayload {
-            architect: resolved.prefs.architect,
+            architect: resolved.prefs.effective_architect(),
             tech_lead,
             tech_leads,
+            profiles,
             dsh_home: effective_dsh_home.map(Path::to_path_buf),
             pi_agent_dir: Some(resolved.effective_pi_agent_dir.clone()),
             codex_home: Some(resolved.env.codex_home.clone()),
@@ -291,9 +325,10 @@ fn stored_seats_payload(prefs: &SeatPrefs) -> HarnessSeatsPayload {
     let tech_leads = prefs.effective_tech_leads();
     let tech_lead = tech_leads.first().copied().unwrap_or(prefs.tech_lead);
     HarnessSeatsPayload {
-        architect: prefs.architect,
+        architect: prefs.effective_architect(),
         tech_lead,
         tech_leads,
+        profiles: prefs.effective_profiles(),
         dsh_home: prefs.dsh_home.clone(),
         pi_agent_dir: prefs.pi_agent_dir.clone(),
         codex_home: prefs.codex_home.clone(),
@@ -377,12 +412,76 @@ pub(crate) async fn save_seats(
     prefs.codex_home = codex_home;
     prefs.claude_config_dir = claude_config_dir;
     prefs.runner_configs = runner_configs;
+    let requested_profiles = request.profiles;
     let reconcile_state = state.clone();
     let payload = tokio::task::spawn_blocking(move || -> Result<SaveSeatsPayload, ApiError> {
         let (env, _) = state.harness_env(None);
+        if let Some(profiles) = requested_profiles {
+            prefs = prefs
+                .with_profiles(profiles)
+                .map_err(ApiError::bad_request)?;
+        } else {
+            // Profiles live in their own layer: when the caller omitted them
+            // and custom profiles are already stored, keep them instead of
+            // resetting the assemblies while saving base directories/runners.
+            let existing = load_prefs(&env.prefs_path);
+            if !existing.profiles.is_empty() && !existing.profiles_are_legacy_default() {
+                prefs = prefs
+                    .with_profiles(existing.profiles)
+                    .map_err(ApiError::bad_request)?;
+            }
+        }
         save_prefs(&env.prefs_path, &prefs).map_err(harness_error)?;
         Ok(SaveSeatsPayload {
             seats: stored_seats_payload(&prefs),
+            prefs_path: env.prefs_path,
+        })
+    })
+    .await
+    .map_err(harness_task_join_error)??;
+    reconcile_state.reconcile_runners().await;
+    Ok(Json(payload))
+}
+
+pub(crate) async fn get_profiles(
+    State(state): State<AppState>,
+) -> Result<Json<ProfilesPayload>, ApiError> {
+    let payload = tokio::task::spawn_blocking(move || {
+        let (env, _) = state.harness_env(None);
+        let prefs = load_prefs(&env.prefs_path);
+        let seats = stored_seats_payload(&prefs);
+        ProfilesPayload {
+            profiles: seats.profiles.clone(),
+            seats,
+            prefs_path: env.prefs_path,
+        }
+    })
+    .await
+    .map_err(harness_task_join_error)?;
+    Ok(Json(payload))
+}
+
+pub(crate) async fn save_profiles(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<ProfilesPayload>, ApiError> {
+    check_write_gate(state.options(), &headers)?;
+    let request = ProfilesRequest::parse(&body)?;
+    let profiles =
+        SeatPrefs::normalize_profiles(request.into_profiles()).map_err(ApiError::bad_request)?;
+    let reconcile_state = state.clone();
+    let payload = tokio::task::spawn_blocking(move || -> Result<ProfilesPayload, ApiError> {
+        let (env, _) = state.harness_env(None);
+        let prefs = load_prefs(&env.prefs_path);
+        let prefs = prefs
+            .with_profiles(profiles)
+            .map_err(ApiError::bad_request)?;
+        save_prefs(&env.prefs_path, &prefs).map_err(harness_error)?;
+        let seats = stored_seats_payload(&prefs);
+        Ok(ProfilesPayload {
+            profiles: seats.profiles.clone(),
+            seats,
             prefs_path: env.prefs_path,
         })
     })

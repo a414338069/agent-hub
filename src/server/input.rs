@@ -4,7 +4,7 @@ use serde_json::Value;
 
 use super::ApiError;
 use crate::{
-    AnomalyKind, HubError, NewHandoff, NewInitiative, NewWorkPackage, ResolutionAction,
+    AnomalyKind, HarnessId, HubError, NewHandoff, NewInitiative, NewWorkPackage, ResolutionAction,
     ResolutionActionKind, Seat,
 };
 
@@ -56,6 +56,14 @@ pub struct CreateInitiativeRequest {
     pub blueprint_markdown: String,
     #[serde(default)]
     pub max_concurrency: Option<u32>,
+    /// Workflow profile selected by id or display name; resolved against
+    /// harness preferences and snapshotted onto the new initiative.
+    #[serde(default)]
+    pub profile_id: Option<String>,
+    /// Optional explicit allowed delivery-seat list. When a profile is also
+    /// selected this overrides the profile's own `delivery_harnesses`.
+    #[serde(default)]
+    pub delivery_harnesses: Option<Vec<HarnessId>>,
 }
 
 impl CreateInitiativeRequest {
@@ -72,6 +80,10 @@ impl CreateInitiativeRequest {
             integration_branch: self.integration_branch,
             blueprint_markdown: self.blueprint_markdown,
             max_concurrency: self.max_concurrency,
+            profile_id: None,
+            profile_name: None,
+            architect_harness: None,
+            delivery_harnesses: self.delivery_harnesses,
         }
     }
 }
@@ -532,6 +544,14 @@ impl UpdateBlueprintRequest {
 pub struct PatchInitiativeRequest {
     #[serde(default)]
     pub max_concurrency: Option<u32>,
+    /// Workflow profile selected by id or display name; re-snapshots
+    /// `profile_id` / `profile_name` / `architect_harness` / `delivery_harnesses`.
+    #[serde(default)]
+    pub profile_id: Option<String>,
+    /// Explicit replacement allowed delivery-seat list (non-empty after
+    /// deduplication). Can be combined with `profile_id` or set alone.
+    #[serde(default)]
+    pub delivery_harnesses: Option<Vec<HarnessId>>,
 }
 
 impl PatchInitiativeRequest {

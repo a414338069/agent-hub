@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, broadcast, watch};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, broadcast, oneshot, watch};
 
 use super::ApiError;
 use crate::config::{ConfigOverrides, RuntimeConfigPatch};
@@ -118,6 +118,30 @@ pub(crate) struct DshSessionsCleanupCommand {
     pub(crate) action: String,
     pub(crate) session_ids: Vec<String>,
     pub(crate) work_package_codes: Vec<String>,
+    /// Correlation id echoed by the bridge on `POST /api/dsh-sessions/cleanup-result`.
+    pub(crate) request_id: Option<String>,
+}
+
+/// Receipt posted back by a connected DSH bridge after it ran a cleanup
+/// command. `results` is forwarded to the waiting HTTP caller verbatim so the
+/// per-session status/reason shape stays identical to the bridge contract.
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+pub(crate) struct DshSessionsCleanupReceipt {
+    pub(crate) request_id: String,
+    #[serde(default)]
+    pub(crate) initiative_id: Option<i64>,
+    #[serde(default)]
+    pub(crate) action: String,
+    #[serde(default)]
+    pub(crate) requested: usize,
+    #[serde(default)]
+    pub(crate) succeeded: usize,
+    #[serde(default)]
+    pub(crate) skipped: usize,
+    #[serde(default)]
+    pub(crate) failed: usize,
+    #[serde(default)]
+    pub(crate) results: Vec<serde_json::Value>,
 }
 
 #[derive(Clone)]
@@ -366,6 +390,9 @@ struct StateInner {
     events: EventBus,
     git: SharedGitEngine,
     repo_locks: Mutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>,
+    /// One-shot waiters for `dsh_sessions_cleanup` receipts keyed by
+    /// `request_id`; only populated while a request waits with `wait_ms > 0`.
+    dsh_cleanup_waiters: Mutex<HashMap<String, oneshot::Sender<DshSessionsCleanupReceipt>>>,
     runners: OnceLock<Arc<RunnerSupervisor>>,
     options: ServerOptions,
     db_path: PathBuf,
@@ -415,6 +442,7 @@ impl AppState {
                 events,
                 git,
                 repo_locks: Mutex::new(HashMap::new()),
+                dsh_cleanup_waiters: Mutex::new(HashMap::new()),
                 runners: OnceLock::new(),
                 options,
                 db_path,
@@ -574,6 +602,56 @@ impl AppState {
 
     pub(crate) fn subscribe_dsh_cleanup(&self) -> broadcast::Receiver<Arc<str>> {
         self.inner.events.subscribe_dsh_cleanup()
+    }
+
+    /// Register the one-shot waiter for a cleanup receipt. The caller must
+    /// register *before* publishing the command so an immediate bridge receipt
+    /// cannot race ahead of the waiter.
+    pub(crate) fn register_dsh_cleanup_waiter(
+        &self,
+        request_id: String,
+    ) -> oneshot::Receiver<DshSessionsCleanupReceipt> {
+        let (sender, receiver) = oneshot::channel();
+        let mut waiters = self
+            .inner
+            .dsh_cleanup_waiters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A duplicate id replaces the stale waiter: dropping the old sender
+        // closes its channel so the older request degrades to a timeout
+        // instead of consuming a receipt meant for the newer one.
+        waiters.insert(request_id, sender);
+        receiver
+    }
+
+    /// Remove a waiter that stopped waiting (timeout or closed channel) so a
+    /// late receipt reports `accepted: false` instead of vanishing silently.
+    pub(crate) fn cancel_dsh_cleanup_waiter(&self, request_id: &str) {
+        let mut waiters = self
+            .inner
+            .dsh_cleanup_waiters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        waiters.remove(request_id);
+    }
+
+    /// Deliver a bridge receipt to its waiting request. Returns `true` when a
+    /// live waiter accepted it, `false` when nobody was waiting (or the
+    /// receiver was already dropped); the HTTP layer maps that to
+    /// `200 { accepted: false }`.
+    pub(crate) fn resolve_dsh_cleanup_waiter(&self, receipt: DshSessionsCleanupReceipt) -> bool {
+        let sender = {
+            let mut waiters = self
+                .inner
+                .dsh_cleanup_waiters
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            waiters.remove(&receipt.request_id)
+        };
+        match sender {
+            Some(sender) => sender.send(receipt).is_ok(),
+            None => false,
+        }
     }
 
     pub(crate) fn sse_subscribers(&self) -> usize {
@@ -987,7 +1065,7 @@ mod tests {
             "read waited for the writer lock: {:?}",
             started.elapsed()
         );
-        assert_eq!(summary.storage.schema_version, 6);
+        assert_eq!(summary.storage.schema_version, 7);
         holding_writer
             .await
             .expect("join writer")

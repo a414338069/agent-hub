@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import {
   PiBridgeWorker,
   buildPiArgs,
+  initiativeAllowsHarness,
   resolvePiLaunch,
 } from '../worker.mjs'
 import {
@@ -196,6 +197,8 @@ test('claiming requires pi_agent in seats.tech_leads with legacy fallback and ha
           '--session-id',
           session.session_id,
           '--approve',
+          '--exclude-tools',
+          'mcp__agent-hub__*',
         ],
         scenario.name,
       )
@@ -487,7 +490,17 @@ test('waterline rotation: update_usage -> rotation prompt -> handoff -> successo
     assert.equal(starts[1].sessionId, sessions[1].session_id)
     assertSubsequence(
       starts[1].argv,
-      ['--mode', 'rpc', '--extension', INDEX_JS, '--session-id', sessions[1].session_id, '--approve'],
+      [
+        '--mode',
+        'rpc',
+        '--extension',
+        INDEX_JS,
+        '--session-id',
+        sessions[1].session_id,
+        '--approve',
+        '--exclude-tools',
+        'mcp__agent-hub__*',
+      ],
       'successor args',
     )
     assert.ok(
@@ -703,6 +716,150 @@ test('resolvePiLaunch honors explicit piCommand and supports model/thinking args
       'm1',
       '--thinking',
       'high',
+      '--exclude-tools',
+      'mcp__agent-hub__*',
     ],
   )
+})
+
+test('initiativeAllowsHarness admits missing/empty lists and only listed harnesses', () => {
+  assert.equal(initiativeAllowsHarness({}, 'pi_agent'), true)
+  assert.equal(initiativeAllowsHarness({ delivery_harnesses: null }, 'pi_agent'), true)
+  assert.equal(initiativeAllowsHarness({ delivery_harnesses: [] }, 'pi_agent'), true)
+  assert.equal(initiativeAllowsHarness({ delivery_harnesses: ['dsh_desktop'] }, 'pi_agent'), false)
+  assert.equal(
+    initiativeAllowsHarness({ delivery_harnesses: ['dsh_desktop', 'pi_agent'] }, 'pi_agent'),
+    true,
+  )
+  assert.equal(initiativeAllowsHarness({ delivery_harnesses: [' PI_AGENT '] }, 'pi_agent'), true)
+  assert.equal(
+    initiativeAllowsHarness({ delivery_harnesses: ['codex_cli', 'claude_code'] }, 'pi_agent'),
+    false,
+  )
+})
+
+test('initiative delivery_harnesses pre-filters claims and initiative_routing_updated rebalances', async () => {
+  const temp = setupTemp()
+  const initiative = makeInitiative({
+    id: 1,
+    code: 'REQ-PI-ROUTING',
+    max_concurrency: 3,
+    delivery_harnesses: ['dsh_desktop', 'codex_cli'],
+  })
+  const pkg = makeWorkPackage({
+    id: 1,
+    code: 'WP-ROUTING',
+    initiative_id: 1,
+    description: 'FAKE:ROUTING',
+  })
+  prepareWorktree(initiative, pkg)
+  const server = await startMockHub({
+    initiatives: [initiative],
+    packages: [pkg],
+    harnessStatus: { seats: { tech_leads: ['pi_agent', 'dsh_desktop'] } },
+  })
+  const worker = createWorker(server, temp.logPath)
+  try {
+    worker.start()
+    await waitFor(
+      () =>
+        server.sseClients.length >= 1 &&
+        server.requests.some((item) => item.method === 'GET' && item.path === '/api/initiatives'),
+      { message: 'initial reconcile and SSE connection' },
+    )
+    await delay(120)
+    assert.equal(
+      server.requests.filter((item) => item.method === 'POST' && item.path.endsWith('/claim'))
+        .length,
+      0,
+      'initiative routing snapshot excludes pi_agent; no /claim may be issued',
+    )
+    assert.equal(server.findPackage(1).status, 'READY_FOR_DEV')
+    assert.equal(readLog(temp.logPath).length, 0, 'no pi child may be spawned before routing allows it')
+
+    server.findInitiative(1).delivery_harnesses = ['pi_agent']
+    server.emit({
+      initiative_id: 1,
+      work_package_id: null,
+      event_type: 'initiative_routing_updated',
+      actor: 'owner',
+      payload: {
+        code: initiative.code,
+        delivery_harnesses: ['pi_agent'],
+        previous: { delivery_harnesses: ['dsh_desktop', 'codex_cli'] },
+      },
+    })
+    await waitFor(
+      () =>
+        server.findPackage(1).status === 'IN_DEV' &&
+        server.sessionList(1).length === 1 &&
+        readLog(temp.logPath).some((entry) => entry.event === 'turn-done'),
+      { message: 'initiative_routing_updated must reconcile and claim for the newly allowed harness' },
+    )
+    const claims = server.requests.filter(
+      (item) => item.method === 'POST' && item.path.endsWith('/claim'),
+    )
+    assert.deepEqual(
+      claims.map((item) => item.path),
+      ['/api/work-packages/1/claim'],
+    )
+    assert.deepEqual(claims[0].body, { harness: 'pi_agent' })
+    assert.equal(server.findPackage(1).claimed_harness, 'pi_agent')
+    assert.equal(server.sseConnections.length, 1)
+    const start = readLog(temp.logPath).find((entry) => entry.event === 'start')
+    assertSubsequence(
+      start.argv,
+      ['--mode', 'rpc', '--approve', '--exclude-tools', 'mcp__agent-hub__*'],
+      'routing test launch args',
+    )
+  } finally {
+    await worker.stop()
+    await server.close()
+    temp.cleanup()
+  }
+})
+
+test('missing or empty initiative delivery_harnesses keeps backward-compatible Pi claims', async () => {
+  for (const delivery_harnesses of [undefined, [], null]) {
+    const name = delivery_harnesses === undefined ? 'missing' : JSON.stringify(delivery_harnesses)
+    const temp = setupTemp()
+    const initiative = makeInitiative({
+      id: 1,
+      code: 'REQ-PI-LEGACY',
+      max_concurrency: 3,
+      delivery_harnesses,
+    })
+    const pkg = makeWorkPackage({
+      id: 1,
+      code: 'WP-ROUTING-LEGACY',
+      initiative_id: 1,
+      description: 'FAKE:LEGACY',
+    })
+    prepareWorktree(initiative, pkg)
+    const server = await startMockHub({
+      initiatives: [initiative],
+      packages: [pkg],
+      harnessStatus: { seats: { tech_leads: ['pi_agent'] } },
+    })
+    const worker = createWorker(server, temp.logPath)
+    try {
+      worker.start()
+      await waitFor(
+        () =>
+          server.findPackage(1).status === 'IN_DEV' &&
+          server.sessionList(1).length === 1 &&
+          readLog(temp.logPath).some((entry) => entry.event === 'turn-done'),
+        { message: `${name}: legacy routing snapshot must still claim and prompt` },
+      )
+      const claims = server.requests.filter(
+        (item) => item.method === 'POST' && item.path.endsWith('/claim'),
+      )
+      assert.equal(claims.length, 1, name)
+      assert.deepEqual(claims[0].body, { harness: 'pi_agent' }, name)
+    } finally {
+      await worker.stop()
+      await server.close()
+      temp.cleanup()
+    }
+  }
 })

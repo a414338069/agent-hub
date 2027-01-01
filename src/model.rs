@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::HubError;
+use crate::harness::HarnessId;
 
 pub type Timestamp = i64;
 
@@ -470,6 +471,7 @@ pub enum TimelineEventType {
     InitiativeCompleted,
     InitiativeCancelled,
     InitiativeConcurrencyUpdated,
+    InitiativeRoutingUpdated,
 }
 
 impl TimelineEventType {
@@ -502,6 +504,7 @@ impl TimelineEventType {
             Self::InitiativeCompleted => "initiative_completed",
             Self::InitiativeCancelled => "initiative_cancelled",
             Self::InitiativeConcurrencyUpdated => "initiative_concurrency_updated",
+            Self::InitiativeRoutingUpdated => "initiative_routing_updated",
         }
     }
 
@@ -534,6 +537,7 @@ impl TimelineEventType {
             "initiative_completed" => Ok(Self::InitiativeCompleted),
             "initiative_cancelled" => Ok(Self::InitiativeCancelled),
             "initiative_concurrency_updated" => Ok(Self::InitiativeConcurrencyUpdated),
+            "initiative_routing_updated" => Ok(Self::InitiativeRoutingUpdated),
             other => Err(HubError::CorruptData(format!(
                 "unknown timeline event type: {other}"
             ))),
@@ -609,6 +613,20 @@ pub struct Initiative {
     pub blueprint_locked: bool,
     pub status: InitiativeStatus,
     pub max_concurrency: u32,
+    /// Workflow-profile identifier snapshotted when the initiative was created
+    /// or switched. `None` for legacy initiatives created before v0.7.
+    #[serde(default)]
+    pub profile_id: Option<String>,
+    /// Display name of the snapshotted workflow profile.
+    #[serde(default)]
+    pub profile_name: Option<String>,
+    /// Reviewer-seat harness of the snapshotted workflow profile.
+    #[serde(default)]
+    pub architect_harness: Option<HarnessId>,
+    /// Hard allow-list of delivery-seat harnesses for `claim`. `None` keeps the
+    /// legacy unrestricted routing; `Some` rejects anonymous or other seats.
+    #[serde(default)]
+    pub delivery_harnesses: Option<Vec<HarnessId>>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }
@@ -625,6 +643,19 @@ pub struct NewInitiative {
     pub blueprint_markdown: String,
     /// Defaults to [`crate::HubConfig::max_concurrency`].
     pub max_concurrency: Option<u32>,
+    /// Resolved workflow-profile snapshot to bind at creation time. The server
+    /// resolves the requested `profile_id` (by id or name) against harness
+    /// preferences before calling the Hub.
+    #[serde(default)]
+    pub profile_id: Option<String>,
+    #[serde(default)]
+    pub profile_name: Option<String>,
+    #[serde(default)]
+    pub architect_harness: Option<HarnessId>,
+    /// Explicit allowed delivery-seat harnesses; `None` leaves the initiative
+    /// unrestricted unless a bound profile supplies its snapshot list.
+    #[serde(default)]
+    pub delivery_harnesses: Option<Vec<HarnessId>>,
 }
 
 impl NewInitiative {
@@ -642,6 +673,10 @@ impl NewInitiative {
             integration_branch: None,
             blueprint_markdown: blueprint_markdown.into(),
             max_concurrency: None,
+            profile_id: None,
+            profile_name: None,
+            architect_harness: None,
+            delivery_harnesses: None,
         }
     }
 }

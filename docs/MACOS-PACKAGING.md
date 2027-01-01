@@ -1,9 +1,9 @@
 # Agent Hub macOS 打包与制品构建指南
 
-本文档面向负责在 macOS 上构建 Agent Hub 桌面端制品（`.app` / `.dmg` / `.tar.gz`）的同事。
+在 macOS 上构建 Agent Hub 桌面端制品（`.app` / `.dmg` / `.tar.gz`）时用这份文档。
 
 > [!IMPORTANT]
-> **首次真机编译提示**：当前 macOS 跨平台适配层（`src/desktop/{app,autostart,config,layout,single_instance}.rs`、`src/harness/env.rs`、`src/runner/` 与 `scripts/package-macos.sh`）是在 Windows 主机上完成编写并经 Windows 回归验证的，尚未在真实 macOS 上做过首轮编译与 GUI 实测。请按文末「首次 macOS 实测清单」逐项核对；如遇小编译/行为差异，回传报错即可快速收口。
+> **首次真机编译提示**：当前 macOS 跨平台适配层（`src/desktop/{app,autostart,config,layout,single_instance}.rs`、`src/harness/env.rs`、`src/runner/` 与 `scripts/package-macos.sh`）是在 Windows 主机上完成编写并经 Windows 回归验证的，尚未在真实 macOS 上做过首轮编译与 GUI 实测。请按文末「首次 macOS 实测清单」逐项核对；遇到编译或行为差异时，按清单记录并修正。
 
 ---
 
@@ -138,7 +138,7 @@ chmod +x scripts/package-macos.sh
 
 ### 团队内测（默认 ad-hoc 签名 `-`）
 
-默认打包使用 ad-hoc 签名。若同事从网盘/IM 下载 `.dmg` 并拖到 `/Applications` 后遇到“已损坏，无法打开”或 Gatekeeper 拦截，执行一次隔离属性移除即可：
+默认打包使用 ad-hoc 签名。如果 `.dmg` 是从网盘或 IM 下载的，拖到 `/Applications` 后遇到“已损坏，无法打开”或 Gatekeeper 拦截，执行一次隔离属性移除即可：
 
 ```bash
 xattr -dr com.apple.quarantine "/Applications/Agent Hub.app"

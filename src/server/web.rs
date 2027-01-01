@@ -35,6 +35,13 @@ const MAX_ASSET_PATH_BYTES: usize = 256;
 const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; \
 style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; \
 font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+/// The owner usage guide (`docs/agent-hub-使用指南.html`) is embedded at compile
+/// time. The source keeps its repo-relative stylesheet link so the file still
+/// works when opened offline from `docs/`; the online route rewrites that one
+/// link to the embedded `/assets/tokens.css`.
+const GUIDE_HTML: &str = include_str!("../../docs/agent-hub-使用指南.html");
+const GUIDE_CSS_HREF_OFFLINE: &str = "href=\"../web/assets/tokens.css\"";
+const GUIDE_CSS_HREF_ONLINE: &str = "href=\"/assets/tokens.css\"";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ContentCoding {
@@ -102,6 +109,97 @@ static ASSETS: LazyLock<HashMap<String, PreparedAsset>> = LazyLock::new(|| {
     assets
 });
 
+struct GuideAsset {
+    asset: PreparedAsset,
+    csp: String,
+}
+
+static GUIDE: LazyLock<GuideAsset> = LazyLock::new(|| {
+    let html = guide_html();
+    let csp = guide_content_security_policy(&html);
+    GuideAsset {
+        asset: PreparedAsset::new("guide.html", Cow::Owned(html.into_bytes())),
+        csp,
+    }
+});
+
+/// The guide as served online: only the shared stylesheet link is rewritten.
+fn guide_html() -> String {
+    GUIDE_HTML.replace(GUIDE_CSS_HREF_OFFLINE, GUIDE_CSS_HREF_ONLINE)
+}
+
+/// Same-origin policy as the dashboard. The guide is a static embedded document
+/// whose theme bootstrap, scrollspy/search and copy helpers are inline scripts;
+/// under `script-src 'self'` those would be silently blocked. Instead of
+/// relaxing the directive with `'unsafe-inline'`, the policy authorises the
+/// SHA-256 hash of every inline `<script>` actually present in the document.
+fn guide_content_security_policy(html: &str) -> String {
+    let mut policy = String::from("default-src 'self'; script-src 'self'");
+    for hash in inline_script_hashes(html) {
+        policy.push(' ');
+        policy.push_str(&hash);
+    }
+    policy.push_str(
+        "; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; \
+         font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+    );
+    policy
+}
+
+/// CSP source expressions (`'sha256-<base64>'`) for every inline script block,
+/// in document order. Scripts with a `src` attribute are already covered by
+/// `'self'` and contribute no hash.
+fn inline_script_hashes(html: &str) -> Vec<String> {
+    let mut hashes = Vec::new();
+    let mut rest = html;
+    while let Some(offset) = rest.find("<script") {
+        let after_open = &rest[offset + "<script".len()..];
+        let Some(open_end) = after_open.find('>') else {
+            break;
+        };
+        let attributes = &after_open[..open_end];
+        let body_start = open_end + 1;
+        let Some(close) = after_open[body_start..].find("</script>") else {
+            break;
+        };
+        let body = &after_open[body_start..body_start + close];
+        if !attributes.contains("src=") {
+            // Browsers normalise CRLF/CR to LF before hashing inline script
+            // text (HTML input stream preprocessing); a Windows checkout of the
+            // guide may carry CRLF, so hash the same normalised text.
+            let normalized = body.replace("\r\n", "\n").replace('\r', "\n");
+            let digest = Sha256::digest(normalized.as_bytes());
+            hashes.push(format!("'sha256-{}'", base64_encode(&digest)));
+        }
+        rest = &after_open[body_start + close + "</script>".len()..];
+    }
+    hashes
+}
+
+/// Minimal RFC 4648 base64 encoder for CSP hashes (32-byte SHA-256 digests).
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let first = chunk[0];
+        let second = *chunk.get(1).unwrap_or(&0);
+        let third = *chunk.get(2).unwrap_or(&0);
+        out.push(TABLE[usize::from(first >> 2)] as char);
+        out.push(TABLE[usize::from(((first & 0x03) << 4) | (second >> 4))] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[usize::from(((second & 0x0f) << 2) | (third >> 6))] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[usize::from(third & 0x3f)] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
 fn compress_gzip(raw: &[u8]) -> Vec<u8> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::new(5));
     encoder
@@ -148,6 +246,16 @@ pub(crate) async fn index(headers: HeaderMap) -> Result<Response, ApiError> {
 /// same headers and same-origin CSP as the full dashboard.
 pub(crate) async fn panel(headers: HeaderMap) -> Result<Response, ApiError> {
     embedded_response("panel.html", &headers)
+}
+
+/// Read-only route for the owner usage guide. It shares the dashboard's
+/// embedded-asset pipeline (gzip/brotli negotiation, ETag/304, same-origin
+/// security headers, `text/html; charset=utf-8`) with one difference: the
+/// stylesheet link is served online (`/assets/tokens.css`) and the CSP carries
+/// the hashes of the guide's inline scripts.
+pub(crate) async fn guide(headers: HeaderMap) -> Result<Response, ApiError> {
+    let guide = &*GUIDE;
+    prepared_response(&guide.asset, &headers, &guide.csp)
 }
 
 pub(crate) async fn asset(
@@ -234,6 +342,14 @@ fn embedded_response(key: &str, request_headers: &HeaderMap) -> Result<Response,
     let Some(asset) = ASSETS.get(key) else {
         return Err(ApiError::not_found("asset not found"));
     };
+    prepared_response(asset, request_headers, CONTENT_SECURITY_POLICY)
+}
+
+fn prepared_response(
+    asset: &PreparedAsset,
+    request_headers: &HeaderMap,
+    csp: &str,
+) -> Result<Response, ApiError> {
     let coding = select_encoding(request_headers.get(header::ACCEPT_ENCODING));
     let (encoded_body, etag) = asset.encoded(coding);
     let not_modified = etag_matches(request_headers.get(header::IF_NONE_MATCH), etag);
@@ -282,7 +398,8 @@ fn embedded_response(key: &str, request_headers: &HeaderMap) -> Result<Response,
     );
     headers.insert(
         HeaderName::from_static("content-security-policy"),
-        HeaderValue::from_static(CONTENT_SECURITY_POLICY),
+        HeaderValue::from_str(csp)
+            .map_err(|_| ApiError::internal("response CSP contains invalid characters"))?,
     );
     Ok(response)
 }
@@ -296,7 +413,10 @@ fn is_textual_mime(mime: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{ContentCoding, etag_matches, is_safe_asset_path, select_encoding};
+    use super::{
+        ContentCoding, GUIDE_HTML, base64_encode, etag_matches, guide_content_security_policy,
+        guide_html, inline_script_hashes, is_safe_asset_path, select_encoding,
+    };
     use axum::http::HeaderValue;
 
     #[test]
@@ -353,5 +473,68 @@ mod tests {
             Some(&HeaderValue::from_static("*")),
             "\"anything\""
         ));
+    }
+
+    #[test]
+    fn guide_html_rewrites_only_the_shared_stylesheet_href() {
+        assert!(GUIDE_HTML.contains("href=\"../web/assets/tokens.css\""));
+        let online = guide_html();
+        assert!(online.contains("href=\"/assets/tokens.css\""));
+        assert!(!online.contains("../web/assets/"));
+        assert_eq!(online.matches("href=\"/assets/tokens.css\"").count(), 1);
+        assert_eq!(online, GUIDE_HTML.replace(
+            "href=\"../web/assets/tokens.css\"",
+            "href=\"/assets/tokens.css\""
+        ));
+    }
+
+    #[test]
+    fn guide_csp_hashes_every_inline_script_and_keeps_other_directives_strict() {
+        let html = "<script>console.log('a')</script><script src=\"/assets/app.js\"></script><script>console.log('b')</script>";
+        let hashes = inline_script_hashes(html);
+        assert_eq!(hashes.len(), 2, "external scripts must not contribute hashes");
+        for hash in &hashes {
+            assert!(hash.starts_with("'sha256-"), "{hash}");
+            assert!(hash.ends_with('\''), "{hash}");
+        }
+        let policy = guide_content_security_policy(html);
+        assert!(policy.starts_with("default-src 'self'; script-src 'self' 'sha256-"));
+        assert!(policy.contains("frame-ancestors 'none'"));
+        assert!(policy.contains("connect-src 'self'"));
+        assert!(!policy.contains("unsafe-eval"));
+        let script_src = policy
+            .split("script-src")
+            .nth(1)
+            .and_then(|rest| rest.split(';').next())
+            .expect("script-src directive");
+        assert!(!script_src.contains("unsafe-inline"), "{script_src}");
+        let embedded = guide_content_security_policy(&guide_html());
+        assert!(
+            embedded.contains("'sha256-"),
+            "the embedded guide must hash its inline scripts: {embedded}"
+        );
+        assert_eq!(
+            inline_script_hashes(&guide_html()).len(),
+            2,
+            "the guide carries exactly the head theme bootstrap and the tail interaction script"
+        );
+    }
+
+    #[test]
+    fn inline_script_hashes_normalise_crlf_line_endings() {
+        let lf = "<script>\nconsole.log('x');\n</script>";
+        let crlf = "<script>\r\nconsole.log('x');\r\n</script>";
+        let bare_cr = "<script>\rconsole.log('x');\r</script>";
+        assert_eq!(inline_script_hashes(lf), inline_script_hashes(crlf));
+        assert_eq!(inline_script_hashes(lf), inline_script_hashes(bare_cr));
+    }
+
+    #[test]
+    fn base64_encoder_matches_rfc4648_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
     }
 }

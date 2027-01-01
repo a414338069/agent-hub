@@ -95,7 +95,7 @@ fn embedded_pi_bridge_ships_ten_runtime_files_without_tests() {
         .find(|(path, _)| path == "package.json")
         .expect("embedded package.json");
     let text = std::str::from_utf8(&package.1).expect("package.json is UTF-8");
-    assert!(text.contains("\"version\": \"0.6.1\""), "{text}");
+    assert!(text.contains("\"version\": \"0.7.0\""), "{text}");
     assert!(text.contains("\"extensions\""), "pi extension manifest is preserved: {text}");
 
     // DSH bridge remains 17 files and never embeds its test trees either.
@@ -220,41 +220,113 @@ fn pi_agent_architect_only_assembly_never_releases_or_removes_delivery_extension
     let temp = tempfile::tempdir().expect("tempdir");
     let env = test_env(&temp);
     let extension_dir = env.pi_agent_dir.join("extensions").join("pi-hub-bridge");
+    let mcp_path = env.pi_agent_dir.join("mcp.json");
+    let skill_path = env
+        .pi_agent_dir
+        .join("skills")
+        .join("hub-architect")
+        .join("SKILL.md");
 
     let plan = plan_apply(&env, HarnessId::PiAgent, SeatRole::Architect, None)
         .expect("plan Pi Agent Architect");
-    assert_eq!(plan.changes.len(), 1, "architect seat assembles only its Skill");
-    assert!(plan.changes[0].path.ends_with("hub-architect/SKILL.md") || plan.changes[0].path.ends_with("hub-architect\\SKILL.md"));
+    assert_eq!(
+        plan.changes.len(),
+        2,
+        "architect seat assembles mcp.json and its Skill"
+    );
+    assert_eq!(plan.changes[0].path, mcp_path);
+    assert_eq!(plan.changes[0].action, ChangeAction::Create);
+    assert!(
+        plan.changes[0]
+            .content
+            .as_deref()
+            .is_some_and(|content| content.contains("\"exposure\": \"direct\"")),
+        "Pi Agent reviewer MCP entry uses direct exposure: {:?}",
+        plan.changes[0].content
+    );
+    assert_eq!(plan.changes[1].path, skill_path);
+    assert_eq!(plan.changes[1].action, ChangeAction::Create);
+    assert!(plan.manual_steps.is_empty());
     let outcome = apply(&env, HarnessId::PiAgent, SeatRole::Architect, None)
         .expect("apply Pi Agent Architect");
-    assert_eq!(outcome.applied.len(), 1);
+    assert_eq!(outcome.applied.len(), 2);
+    assert!(outcome.applied.iter().all(|change| change.changed));
+    assert!(outcome.manual_steps.is_empty());
     assert!(!extension_dir.exists(), "architect assembly must not release the delivery extension");
+    assert!(skill_path.is_file(), "architect Skill is installed");
+    let mcp_json: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(&mcp_path).expect("read Pi Agent mcp.json"),
+    )
+    .expect("parse Pi Agent mcp.json");
+    let entry = &mcp_json["mcpServers"]["agent-hub"];
+    assert_eq!(entry["exposure"], serde_json::json!("direct"));
+    assert_eq!(
+        entry["args"],
+        serde_json::json!(["mcp", "--url", HUB_URL])
+    );
+    assert_eq!(
+        entry["command"],
+        serde_json::json!(env.cli_path.to_string_lossy().into_owned())
+    );
 
-    // Releasing as TechLead and then uninstalling only the Architect seat keeps the extension.
+    // Releasing as TechLead keeps the reviewer mcp.json and then uninstalling
+    // only the Architect seat removes mcp.json's agent-hub entry + its Skill
+    // while the delivery extension stays released.
+    let mcp_bytes = fs::read(&mcp_path).expect("mcp.json bytes before TechLead apply");
     apply(&env, HarnessId::PiAgent, SeatRole::TechLead, None).expect("apply Pi Agent TechLead");
+    assert_eq!(
+        fs::read(&mcp_path).expect("mcp.json bytes after TechLead apply"),
+        mcp_bytes,
+        "TechLead assembly must not rewrite the reviewer mcp.json"
+    );
     assert_eq!(collect_files(&extension_dir).len(), PI_BRIDGE_RUNTIME_FILE_COUNT);
     let removed = uninstall(&env, HarnessId::PiAgent, Some(SeatRole::Architect), None)
         .expect("uninstall Pi Agent Architect");
-    assert_eq!(removed.removed.len(), 1, "only the architect skill is removed");
+    assert_eq!(
+        removed.removed.len(),
+        2,
+        "architect uninstall removes the mcp.json entry and the architect Skill"
+    );
+    assert!(
+        removed
+            .removed
+            .iter()
+            .any(|change| change.path == mcp_path && change.action == ChangeAction::Update),
+        "mcp.json is updated to remove the agent-hub entry: {:?}",
+        removed.removed
+    );
+    assert!(removed.manual_steps.is_empty());
+    assert!(!skill_path.exists(), "architect Skill is removed");
+    let after_mcp: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(&mcp_path).expect("read mcp.json after architect uninstall"),
+    )
+    .expect("parse mcp.json after architect uninstall");
+    assert!(
+        after_mcp["mcpServers"].get("agent-hub").is_none(),
+        "agent-hub entry is removed: {after_mcp}"
+    );
     assert!(extension_dir.exists(), "delivery extension must remain");
+    assert_eq!(collect_files(&extension_dir).len(), PI_BRIDGE_RUNTIME_FILE_COUNT);
     let status = probe(&env, HarnessId::PiAgent, None).expect("probe after architect uninstall");
     assert!(status.extension.expect("extension status").released);
+    assert!(!status.mcp.expect("MCP status").configured);
 }
 
 #[test]
 fn v050_versions_and_packaging_scripts_are_aligned() {
-    assert_eq!(env!("CARGO_PKG_VERSION"), "0.6.1");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "0.7.0");
 
     let cargo_toml = include_str!("../Cargo.toml");
-    assert!(cargo_toml.contains("version = \"0.6.1\""), "Cargo.toml must be 0.6.1");
+    assert!(cargo_toml.contains("version = \"0.7.0\""), "Cargo.toml must be 0.7.0");
+    assert!(!cargo_toml.contains("version = \"0.6.1\""), "Cargo.toml still carries 0.6.1");
     let cargo_lock = include_str!("../Cargo.lock");
     let agent_hub_entry = cargo_lock
         .split("name = \"agent-hub\"")
         .nth(1)
         .expect("Cargo.lock agent-hub entry");
     assert!(
-        agent_hub_entry.trim_start().starts_with("version = \"0.6.1\""),
-        "Cargo.lock agent-hub must be 0.6.1: {:.120}",
+        agent_hub_entry.trim_start().starts_with("version = \"0.7.0\""),
+        "Cargo.lock agent-hub must be 0.7.0: {:.120}",
         agent_hub_entry
     );
     let dsh_pkg = include_str!("../dsh-hub-bridge/package.json");
@@ -267,12 +339,14 @@ fn v050_versions_and_packaging_scripts_are_aligned() {
         ("codex-hub-bridge/package.json", codex_pkg),
         ("claude-hub-bridge/package.json", claude_pkg),
     ] {
-        assert!(source.contains("\"version\": \"0.6.1\""), "{label} must be 0.6.1");
+        assert!(source.contains("\"version\": \"0.7.0\""), "{label} must be 0.7.0");
+        assert!(!source.contains("\"version\": \"0.6.1\""), "{label} still carries 0.6.1");
         assert!(!source.contains("\"version\": \"0.6.0\""), "{label} still carries 0.6.0");
         assert!(!source.contains("\"version\": \"0.5.0\""), "{label} still carries 0.5.0");
     }
     let iss = include_str!("../scripts/agent-hub.iss");
-    assert!(iss.contains("#define MyAppVersion \"0.6.1\""), "installer version must be 0.6.1");
+    assert!(iss.contains("#define MyAppVersion \"0.7.0\""), "installer version must be 0.7.0");
+    assert!(!iss.contains("\"0.6.1\""), "installer must not keep the old 0.6.1 version");
     assert!(!iss.contains("\"0.6.0\""), "installer must not keep the old 0.6.0 version");
     assert!(!iss.contains("\"0.5.0\""), "installer must not keep the old version");
 
@@ -321,6 +395,7 @@ fn v050_versions_and_packaging_scripts_are_aligned() {
         ("README.md", include_str!("../README.md").to_owned()),
         ("docs/SPEC.md", include_str!("../docs/SPEC.md").to_owned()),
         ("docs/agent-hub-使用指南.html", include_str!("../docs/agent-hub-使用指南.html").to_owned()),
+        ("skills/hub-architect/SKILL.md", include_str!("../skills/hub-architect/SKILL.md").to_owned()),
         ("skills/hub-tech-lead/SKILL.md", include_str!("../skills/hub-tech-lead/SKILL.md").to_owned()),
         ("src/harness/adapters.rs", include_str!("../src/harness/adapters.rs").to_owned()),
         ("src/harness/assets.rs", include_str!("../src/harness/assets.rs").to_owned()),
@@ -334,4 +409,99 @@ fn v050_versions_and_packaging_scripts_are_aligned() {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// WP-SLOP-06 · 审查报告指南 F6：使用指南当前版本号必须随 Cargo.toml 的
+// package.version 自动对齐，避免下一次升版只改 Cargo.toml 而指南再次漂移。
+// ---------------------------------------------------------------------------
+
+/// 读取 `Cargo.toml` 的 `[package].version`，作为版本一致性断言的单一事实来源。
+fn cargo_package_version() -> String {
+    let manifest = include_str!("../Cargo.toml");
+    let package = manifest
+        .split("[package]")
+        .nth(1)
+        .expect("Cargo.toml must declare a [package] section");
+    let package = package
+        .split("\n[")
+        .next()
+        .expect("[package] section body");
+    package
+        .lines()
+        .map(str::trim)
+        .find_map(|line| {
+            line.strip_prefix("version = \"")
+                .and_then(|value| value.strip_suffix('"'))
+                .map(str::to_owned)
+        })
+        .expect("Cargo.toml package.version")
+}
+
+#[test]
+fn usage_guide_current_version_matches_cargo_package_version() {
+    let version = cargo_package_version();
+    assert_eq!(
+        version,
+        env!("CARGO_PKG_VERSION"),
+        "Cargo.toml package.version must match the crate version compiled into the binary"
+    );
+
+    let guide = include_str!("../docs/agent-hub-使用指南.html");
+    let tagged = format!("v{version}");
+    for (label, needle) in [
+        ("title", format!("<title>Agent Hub 使用指南 · {tagged}</title>")),
+        (
+            "meta description",
+            format!("content=\"Agent Hub {tagged} 主人使用指南："),
+        ),
+        (
+            "topnav version badge",
+            format!("<span class=\"ver\">{tagged}</span>"),
+        ),
+        ("hero tag", format!("<div class=\"tag\">{tagged} · ")),
+        ("hero pill", format!("<span class=\"pill ok\">{tagged} · ")),
+        (
+            "footer",
+            format!("Agent Hub 使用指南 · {tagged} · 权威源："),
+        ),
+    ] {
+        assert!(
+            guide.contains(&needle),
+            "usage guide {label} must carry the current package version {tagged} from Cargo.toml"
+        );
+    }
+
+    // 英雄区的版本标注必须全部指向当前版本，旧版 0.6.x 的页眉 / 徽标文案不得残留。
+    let hero_start = guide
+        .find("<div class=\"hero\" id=\"hero\">")
+        .expect("usage guide hero section");
+    let hero_end = guide[hero_start..]
+        .find("<section id=\"s1\"")
+        .map(|offset| hero_start + offset)
+        .expect("usage guide hero end");
+    let hero = &guide[hero_start..hero_end];
+    assert!(
+        hero.contains(&tagged),
+        "usage guide hero must advertise the current version {tagged}"
+    );
+    for stale in ["0.6.0", "0.6.1"] {
+        assert!(
+            !hero.contains(stale),
+            "usage guide hero still advertises the stale version {stale}"
+        );
+    }
+    for (label, stale) in [
+        ("v0.6.0 hero tag", "USER GUIDE · 零外部依赖"),
+        ("v0.6.0 hero pill", "0.6.0 本地 Worker 托管器"),
+    ] {
+        assert!(
+            !guide.contains(stale),
+            "usage guide still carries the retired {label}: {stale}"
+        );
+    }
+    assert!(
+        !guide.contains("Agent Hub 使用指南 · v0.6.0"),
+        "usage guide still carries the retired v0.6.0 title / footer label"
+    );
 }

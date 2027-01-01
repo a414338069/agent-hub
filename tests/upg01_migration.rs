@@ -69,7 +69,7 @@ fn v2_database_upgrades_with_null_backfill_and_reapplying_v3_is_idempotent() {
 
     let (initiative_id, old_decision_id, old_background, old_options, old_advice) = {
         let mut hub = Hub::open(&path, HubConfig::default()).expect("create current database");
-        assert_eq!(hub.storage_info().unwrap().schema_version, 6);
+        assert_eq!(hub.storage_info().unwrap().schema_version, 7);
         let initiative = hub
             .create_initiative(initiative_request())
             .expect("create initiative");
@@ -116,7 +116,7 @@ fn v2_database_upgrades_with_null_backfill_and_reapplying_v3_is_idempotent() {
     let new_decision_id;
     {
         let mut hub = Hub::open(&path, HubConfig::default()).expect("upgrade v2 to v3");
-        assert_eq!(hub.storage_info().unwrap().schema_version, 6);
+        assert_eq!(hub.storage_info().unwrap().schema_version, 7);
         let old = hub
             .get_decision(old_decision_id)
             .expect("old decision still readable");
@@ -223,7 +223,7 @@ fn v2_database_upgrades_with_null_backfill_and_reapplying_v3_is_idempotent() {
 
     let reopened =
         Hub::open(&path, HubConfig::default()).expect("retry v3 without duplicate ALTER");
-    assert_eq!(reopened.storage_info().unwrap().schema_version, 6);
+    assert_eq!(reopened.storage_info().unwrap().schema_version, 7);
     assert_eq!(
         reopened
             .get_decision(old_decision_id)
@@ -267,7 +267,7 @@ fn v2_database_upgrades_with_null_backfill_and_reapplying_v3_is_idempotent() {
 
     // A normal subsequent reopen is a no-op and remains healthy.
     let stable = Hub::open(&path, HubConfig::default()).expect("stable reopen");
-    assert_eq!(stable.storage_info().unwrap().schema_version, 6);
+    assert_eq!(stable.storage_info().unwrap().schema_version, 7);
     assert_eq!(
         stable
             .get_decision(old_decision_id)
@@ -290,7 +290,7 @@ fn v5_migration_is_replay_safe_and_adds_two_tier_usage_schema() {
     let path = dir.path().join("agent-hub-v5.sqlite3");
     {
         let hub = Hub::open(&path, HubConfig::default()).expect("open v5 database");
-        assert_eq!(hub.storage_info().unwrap().schema_version, 6);
+        assert_eq!(hub.storage_info().unwrap().schema_version, 7);
     }
     let conn = Connection::open(&path).unwrap();
     for column in [
@@ -372,7 +372,7 @@ fn v5_migration_is_replay_safe_and_adds_two_tier_usage_schema() {
     drop(conn);
     {
         let reopened = Hub::open(&path, HubConfig::default()).expect("replay v5");
-        assert_eq!(reopened.storage_info().unwrap().schema_version, 6);
+        assert_eq!(reopened.storage_info().unwrap().schema_version, 7);
     }
 
     // Half-applied v5: columns exist, but the ledger table/index and the v5+v6
@@ -386,7 +386,7 @@ fn v5_migration_is_replay_safe_and_adds_two_tier_usage_schema() {
     .expect("simulate half-applied v5");
     drop(conn);
     let hub = Hub::open(&path, HubConfig::default()).expect("replay half-applied v5");
-    assert_eq!(hub.storage_info().unwrap().schema_version, 6);
+    assert_eq!(hub.storage_info().unwrap().schema_version, 7);
     drop(hub);
 
     let conn = Connection::open(&path).unwrap();
@@ -522,6 +522,10 @@ fn v4_database_upgrades_to_v5_preserving_rows_and_backfilling_defaults() {
             ALTER TABLE work_packages DROP COLUMN claimed_harness;
             ALTER TABLE hub_control DROP COLUMN handoff_token_threshold;
             ALTER TABLE hub_control DROP COLUMN handoff_round_threshold;
+            ALTER TABLE initiatives DROP COLUMN delivery_harnesses;
+            ALTER TABLE initiatives DROP COLUMN architect_harness;
+            ALTER TABLE initiatives DROP COLUMN profile_name;
+            ALTER TABLE initiatives DROP COLUMN profile_id;
             DROP TABLE IF EXISTS token_usage_ledger;
             DELETE FROM schema_migrations WHERE version >= 5;
             "#,
@@ -550,7 +554,7 @@ fn v4_database_upgrades_to_v5_preserving_rows_and_backfilling_defaults() {
 
     {
         let hub = Hub::open(&path, HubConfig::default()).expect("upgrade v4 to v5");
-        assert_eq!(hub.storage_info().unwrap().schema_version, 6);
+        assert_eq!(hub.storage_info().unwrap().schema_version, 7);
 
         let old = hub
             .get_decision(decision_id)
@@ -611,7 +615,7 @@ fn v4_database_upgrades_to_v5_preserving_rows_and_backfilling_defaults() {
     }
     {
         let hub = Hub::open(&path, HubConfig::default()).expect("reopen upgraded database");
-        assert_eq!(hub.storage_info().unwrap().schema_version, 6);
+        assert_eq!(hub.storage_info().unwrap().schema_version, 7);
         assert_eq!(hub.get_decision(decision_id).unwrap().id, decision_id);
         let usage = hub
             .initiative_usage(initiative_id)
@@ -677,7 +681,12 @@ CREATE UNIQUE INDEX idx_token_usage_ledger_unique
 CREATE INDEX idx_token_usage_ledger_initiative
     ON token_usage_ledger(initiative_id, work_package_id);
 ALTER TABLE work_packages DROP COLUMN claimed_harness;
+ALTER TABLE initiatives DROP COLUMN delivery_harnesses;
+ALTER TABLE initiatives DROP COLUMN architect_harness;
+ALTER TABLE initiatives DROP COLUMN profile_name;
+ALTER TABLE initiatives DROP COLUMN profile_id;
 DELETE FROM schema_migrations WHERE version = 6;
+DELETE FROM schema_migrations WHERE version = 7;
 COMMIT;
 PRAGMA foreign_keys = ON;
 "#;
@@ -760,7 +769,7 @@ fn v6_migration_rebuilds_not_null_harness_idempotently_and_preserves_v5_rows() {
     let (rebuilt_package, rebuilt_entry);
     {
         let hub = Hub::open(&path, HubConfig::default()).expect("upgrade v5 to v6");
-        assert_eq!(hub.storage_info().unwrap().schema_version, 6);
+        assert_eq!(hub.storage_info().unwrap().schema_version, 7);
         let package = hub.get_work_package(package_id).expect("package survives");
         assert_eq!(package.claimed_harness, None);
         assert_eq!(package.code, "MIG-V6");
@@ -895,7 +904,7 @@ fn v6_migration_rebuilds_not_null_harness_idempotently_and_preserves_v5_rows() {
         .expect("remove v6 marker only");
     drop(conn);
     let replayed = Hub::open(&path, HubConfig::default()).expect("replay v6");
-    assert_eq!(replayed.storage_info().unwrap().schema_version, 6);
+    assert_eq!(replayed.storage_info().unwrap().schema_version, 7);
     let conn = Connection::open(&path).unwrap();
     let applied: i64 = conn
         .query_row(
@@ -921,4 +930,205 @@ fn v6_migration_rebuilds_not_null_harness_idempotently_and_preserves_v5_rows() {
         .unwrap();
     assert_eq!(row_count, 2, "replay must not drop ledger rows");
     assert_eq!(rebuilt_package.claimed_harness, None);
+}
+
+#[test]
+fn v7_migration_adds_nullable_routing_snapshot_and_replays_idempotently() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent-hub-v7.sqlite3");
+
+    let legacy_id = {
+        let mut hub = Hub::open(&path, HubConfig::default()).expect("open current database");
+        assert_eq!(hub.storage_info().unwrap().schema_version, 7);
+        let legacy = hub
+            .create_initiative(initiative_request())
+            .expect("create legacy initiative");
+        assert_eq!(legacy.profile_id, None);
+        assert_eq!(legacy.profile_name, None);
+        assert_eq!(legacy.architect_harness, None);
+        assert_eq!(legacy.delivery_harnesses, None);
+        legacy.id
+    };
+
+    // Rewrite the live schema into the exact v6 shape: the four routing
+    // columns are absent and only migrations 1..=6 are recorded.
+    {
+        let conn = Connection::open(&path).expect("raw v6 connection");
+        for column in [
+            "profile_id",
+            "profile_name",
+            "architect_harness",
+            "delivery_harnesses",
+        ] {
+            assert!(
+                column_names(&conn, "initiatives").contains(column),
+                "fixture missing {column}"
+            );
+        }
+        conn.execute_batch(
+            "ALTER TABLE initiatives DROP COLUMN delivery_harnesses;
+             ALTER TABLE initiatives DROP COLUMN architect_harness;
+             ALTER TABLE initiatives DROP COLUMN profile_name;
+             ALTER TABLE initiatives DROP COLUMN profile_id;
+             DELETE FROM schema_migrations WHERE version = 7;",
+        )
+        .expect("downgrade fixture to v6");
+        let max_version: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(max_version, 6);
+        let names = column_names(&conn, "initiatives");
+        for column in [
+            "profile_id",
+            "profile_name",
+            "architect_harness",
+            "delivery_harnesses",
+        ] {
+            assert!(
+                !names.contains(column),
+                "v6 fixture must not have {column}"
+            );
+        }
+    }
+
+    // Upgrading to v7 adds the four nullable columns and keeps legacy rows
+    // unrestricted (NULL in all four columns).
+    {
+        let mut hub = Hub::open(&path, HubConfig::default()).expect("upgrade v6 to v7");
+        assert_eq!(hub.storage_info().unwrap().schema_version, 7);
+        let legacy = hub
+            .get_initiative(legacy_id)
+            .expect("legacy initiative survives");
+        assert_eq!(legacy.profile_id, None);
+        assert_eq!(legacy.profile_name, None);
+        assert_eq!(legacy.architect_harness, None);
+        assert_eq!(legacy.delivery_harnesses, None);
+
+        hub.lock_blueprint(legacy_id).expect("lock legacy blueprint");
+        let package = hub
+            .create_work_packages(
+                legacy_id,
+                vec![NewWorkPackage::coded("MIG-V7", "v7 迁移前旧需求单工作包")],
+            )
+            .unwrap()
+            .remove(0);
+        assert_eq!(package.status, WorkPackageStatus::ReadyForDev);
+        hub.claim_work_package(package.id)
+            .expect("legacy NULL routing must stay unrestricted");
+
+        let mut profiled = initiative_request();
+        profiled.code = Some("REQ-V7-ROUTED".into());
+        profiled.title = "v7 编队快照需求单".into();
+        profiled.profile_id = Some("pure-dsh".into());
+        profiled.profile_name = Some("纯 DSH 闭环".into());
+        profiled.architect_harness = Some(HarnessId::DshDesktop);
+        profiled.delivery_harnesses = Some(vec![HarnessId::DshDesktop, HarnessId::PiAgent]);
+        let created = hub
+            .create_initiative(profiled)
+            .expect("create routed initiative");
+        assert_eq!(created.profile_id.as_deref(), Some("pure-dsh"));
+        assert_eq!(created.profile_name.as_deref(), Some("纯 DSH 闭环"));
+        assert_eq!(created.architect_harness, Some(HarnessId::DshDesktop));
+        assert_eq!(
+            created.delivery_harnesses,
+            Some(vec![HarnessId::DshDesktop, HarnessId::PiAgent])
+        );
+    }
+
+    // Raw schema metadata: every new column is nullable TEXT with no default.
+    let conn = Connection::open(&path).expect("raw metadata connection");
+    for column in [
+        "profile_id",
+        "profile_name",
+        "architect_harness",
+        "delivery_harnesses",
+    ] {
+        let (column_type, not_null, default_value): (String, i64, Option<String>) = conn
+            .query_row(
+                "SELECT type, \"notnull\", dflt_value FROM pragma_table_info('initiatives')
+                 WHERE name = ?1",
+                rusqlite::params![column],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap_or_else(|error| panic!("missing initiatives.{column}: {error}"));
+        assert_eq!(column_type, "TEXT", "{column}");
+        assert_eq!(not_null, 0, "initiatives.{column} must stay nullable");
+        assert_eq!(
+            default_value, None,
+            "initiatives.{column} must have no default"
+        );
+    }
+    let legacy_raw: Option<String> = conn
+        .query_row(
+            "SELECT delivery_harnesses FROM initiatives WHERE id = ?1",
+            rusqlite::params![legacy_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(legacy_raw, None);
+    let routed_raw: Option<String> = conn
+        .query_row(
+            "SELECT delivery_harnesses FROM initiatives WHERE code = 'REQ-V7-ROUTED'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(routed_raw.as_deref(), Some(r#"["dsh_desktop","pi_agent"]"#));
+    let marker_name: String = conn
+        .query_row(
+            "SELECT name FROM schema_migrations WHERE version = 7",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(marker_name, "workflow_profiles_and_delivery_routing");
+    drop(conn);
+
+    // Replay after a crash between DDL and the marker: the columns already
+    // exist, so the migration converges without duplicate ALTERs.
+    let conn = Connection::open(&path).expect("raw replay connection");
+    conn.execute("DELETE FROM schema_migrations WHERE version = 7", [])
+        .expect("remove v7 marker only");
+    drop(conn);
+    let replayed = Hub::open(&path, HubConfig::default()).expect("replay v7");
+    assert_eq!(replayed.storage_info().unwrap().schema_version, 7);
+    let routed = replayed
+        .list_initiatives()
+        .unwrap()
+        .into_iter()
+        .find(|initiative| initiative.code == "REQ-V7-ROUTED")
+        .expect("routed initiative survives replay");
+    assert_eq!(routed.profile_id.as_deref(), Some("pure-dsh"));
+    assert_eq!(
+        routed.delivery_harnesses,
+        Some(vec![HarnessId::DshDesktop, HarnessId::PiAgent])
+    );
+    drop(replayed);
+    let conn = Connection::open(&path).unwrap();
+    let applied: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM schema_migrations WHERE version = 7",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(applied, 1);
+}
+
+#[test]
+fn initiative_routing_updated_event_type_round_trips() {
+    assert_eq!(
+        TimelineEventType::InitiativeRoutingUpdated.as_str(),
+        "initiative_routing_updated"
+    );
+    assert_eq!(
+        TimelineEventType::parse("initiative_routing_updated").unwrap(),
+        TimelineEventType::InitiativeRoutingUpdated
+    );
+    assert_eq!(
+        serde_json::to_string(&TimelineEventType::InitiativeRoutingUpdated).unwrap(),
+        "\"initiative_routing_updated\""
+    );
 }

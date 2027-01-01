@@ -15,6 +15,7 @@ import { fileURLToPath } from 'node:url'
 import {
   CodexBridgeWorker,
   claimedByCodex,
+  initiativeAllowsHarness,
   isCodexSessionHarness,
 } from '../worker.mjs'
 import {
@@ -184,6 +185,28 @@ test('claimedByCodex/isCodexSessionHarness helpers accept own attribution only',
   assert.equal(isCodexSessionHarness(null), true)
   assert.equal(isCodexSessionHarness('pi'), false)
   assert.equal(isCodexSessionHarness('dsh'), false)
+})
+
+test('initiativeAllowsHarness admits missing/empty lists and only listed harnesses', () => {
+  assert.equal(initiativeAllowsHarness({}, 'codex_cli'), true)
+  assert.equal(initiativeAllowsHarness({ delivery_harnesses: null }, 'codex_cli'), true)
+  assert.equal(initiativeAllowsHarness({ delivery_harnesses: [] }, 'codex_cli'), true)
+  assert.equal(
+    initiativeAllowsHarness({ delivery_harnesses: ['dsh_desktop', 'pi_agent'] }, 'codex_cli'),
+    false,
+  )
+  assert.equal(
+    initiativeAllowsHarness({ delivery_harnesses: ['dsh_desktop', 'codex_cli'] }, 'codex_cli'),
+    true,
+  )
+  assert.equal(
+    initiativeAllowsHarness({ delivery_harnesses: [' CODEX_CLI '] }, 'codex_cli'),
+    true,
+  )
+  assert.equal(
+    initiativeAllowsHarness({ delivery_harnesses: ['claude_code'] }, 'codex_cli'),
+    false,
+  )
 })
 
 test('claiming requires codex_cli in seats.tech_leads with legacy fallback and harness attribution', async () => {
@@ -1184,3 +1207,127 @@ test(
     }
   },
 )
+
+test('initiative delivery_harnesses pre-filters claims and initiative_routing_updated rebalances', async () => {
+  const temp = setupTemp()
+  const initiative = makeInitiative({
+    id: 1,
+    code: 'REQ-CODEX-ROUTING',
+    max_concurrency: 3,
+    delivery_harnesses: ['dsh_desktop', 'pi_agent'],
+  })
+  const pkg = makeWorkPackage({
+    id: 1,
+    code: 'WP-ROUTING',
+    initiative_id: 1,
+    description: 'routing prefilter',
+  })
+  prepareWorktree(initiative, pkg)
+  const server = await startMockHub({
+    initiatives: [initiative],
+    packages: [pkg],
+    harnessStatus: { seats: { tech_leads: ['codex_cli', 'dsh_desktop'] } },
+  })
+  const worker = createWorker(server, temp)
+  try {
+    worker.start()
+    await waitFor(
+      () =>
+        server.sseClients.length >= 1 &&
+        server.requests.some(
+          (item) => item.method === 'GET' && item.path === '/api/harness/status',
+        ),
+      { message: 'initial reconcile and SSE connection' },
+    )
+    await delay(120)
+    assert.equal(
+      server.requests.filter((item) => item.method === 'POST' && item.path.endsWith('/claim'))
+        .length,
+      0,
+      'initiative routing snapshot excludes codex_cli; no /claim may be issued',
+    )
+    assert.equal(server.findPackage(1).status, 'READY_FOR_DEV')
+    assert.equal(readLog(temp.logPath).length, 0, 'no codex child may be spawned before routing allows it')
+
+    server.findInitiative(1).delivery_harnesses = ['codex_cli']
+    server.emit({
+      initiative_id: 1,
+      work_package_id: null,
+      event_type: 'initiative_routing_updated',
+      actor: 'owner',
+      payload: {
+        code: initiative.code,
+        delivery_harnesses: ['codex_cli'],
+        previous: { delivery_harnesses: ['dsh_desktop', 'pi_agent'] },
+      },
+    })
+    await waitFor(
+      () =>
+        server.findPackage(1).status === 'IN_DEV' &&
+        server.sessionList(1).length === 1 &&
+        server.sessionList(1)[0].token_used === 130 &&
+        readLog(temp.logPath).some((entry) => entry.event === 'start'),
+      { message: 'initiative_routing_updated must reconcile and claim for the newly allowed harness' },
+    )
+    const claims = server.requests.filter(
+      (item) => item.method === 'POST' && item.path.endsWith('/claim'),
+    )
+    assert.deepEqual(
+      claims.map((item) => item.path),
+      ['/api/work-packages/1/claim'],
+    )
+    assert.deepEqual(claims[0].body, { harness: 'codex_cli' })
+    assert.equal(server.findPackage(1).claimed_harness, 'codex_cli')
+    assert.equal(server.sseConnections.length, 1)
+  } finally {
+    await worker.stop()
+    await server.close()
+    temp.cleanup()
+  }
+})
+
+test('missing or empty initiative delivery_harnesses keeps backward-compatible Codex claims', async () => {
+  for (const delivery_harnesses of [undefined, [], null]) {
+    const name = delivery_harnesses === undefined ? 'missing' : JSON.stringify(delivery_harnesses)
+    const temp = setupTemp()
+    const initiative = makeInitiative({
+      id: 1,
+      code: 'REQ-CODEX-LEGACY',
+      max_concurrency: 3,
+      delivery_harnesses,
+    })
+    const pkg = makeWorkPackage({
+      id: 1,
+      code: 'WP-ROUTING-LEGACY',
+      initiative_id: 1,
+      description: 'legacy routing snapshot',
+    })
+    prepareWorktree(initiative, pkg)
+    const server = await startMockHub({
+      initiatives: [initiative],
+      packages: [pkg],
+      harnessStatus: { seats: { tech_leads: ['codex_cli'] } },
+    })
+    const worker = createWorker(server, temp)
+    try {
+      worker.start()
+      await waitFor(
+        () =>
+          server.findPackage(1).status === 'IN_DEV' &&
+          server.sessionList(1).length === 1 &&
+          server.sessionList(1)[0].token_used === 130 &&
+          readLog(temp.logPath).some((entry) => entry.event === 'start'),
+        { message: `${name}: legacy routing snapshot must still claim` },
+      )
+      const claims = server.requests.filter(
+        (item) => item.method === 'POST' && item.path.endsWith('/claim'),
+      )
+      assert.equal(claims.length, 1, name)
+      assert.deepEqual(claims[0].body, { harness: 'codex_cli' }, name)
+    } finally {
+      await worker.stop()
+      await server.close()
+      temp.cleanup()
+    }
+  }
+})

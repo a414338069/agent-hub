@@ -4,14 +4,58 @@ import { makeUserMessage } from './messages.js'
 
 const LOCAL_QUESTION_TOOL_NAMES = new Set(['ask_user_question', 'request_user_input'])
 
+// Optional Host services that are only reachable through Cordis dependency
+// injection on the real DSH runtime. They are never part of the plugin's
+// static `inject` list: a missing optional service would leave the whole
+// plugin pending forever.
+const HOST_INJECTED_SERVICES = Object.freeze(['workspaceRegistry', 'sessions'])
+
+// The reviewer seat's MCP surface (13 tools, mirrors src/mcp/tools.rs). A
+// delivery-seat session on the same DSH installation must never be able to
+// call them, even though the reviewer MCP server is configured there.
+export const REVIEWER_MCP_TOOL_NAMES = Object.freeze([
+  'hub_create_initiative',
+  'hub_upsert_work_packages',
+  'hub_get_initiative',
+  'hub_lock_blueprint',
+  'hub_list_work_packages',
+  'hub_get_work_package',
+  'hub_get_work_package_timeline',
+  'hub_review_work_package',
+  'hub_create_decision',
+  'hub_list_decisions',
+  'hub_handle_technical_decision',
+  'hub_complete_initiative',
+  'hub_list_profiles',
+])
+
+// The only four Hub tools a delivery seat owns (native Host Tools).
+export const DELIVERY_TOOL_NAMES = Object.freeze([
+  'hub_get_context',
+  'hub_submit',
+  'hub_save_handoff',
+  'hub_escalate',
+])
+
+const REVIEWER_MCP_PREFIXES = Object.freeze([
+  'mcp__agent-hub__',
+  'mcp__agent_hub__',
+  'agent-hub:',
+  'agent_hub:',
+])
+
 export const AUTONOMOUS_LEAD_SECTION_NAME = 'agent-hub:autonomous-lead'
 
 export const AUTONOMOUS_LEAD_DENIAL =
   '当前是 Agent Hub 无人值守交付席会话，严禁调用本地提问工具等待人工点击；蓝图与 scope 内的实现取舍请自主决策并继续执行；若遇到真正的蓝图缺口、越界或红线，请立即调用 hub_escalate 上报裁决。'
 
+export const REVIEWER_MCP_DENIAL =
+  '当前是 Agent Hub 无人值守交付席（seat=lead）会话，严禁调用审阅席 MCP 工具（mcp__agent-hub__ / agent-hub: 前缀或 13 个审阅席 hub_* 工具）；交付席只允许使用 hub_get_context、hub_submit、hub_save_handoff、hub_escalate 4 个交付工具，审阅与裁决由审阅席负责。'
+
 export const AUTONOMOUS_LEAD_PROMPT = [
   '本会话是 Agent Hub 托管的无人值守交付席（seat=lead）会话，优先遵守已锁定的只读蓝图与 hub-tech-lead 规则。',
   '这是无人值守的正式交付任务，不是个人日常对话：不要套用个人全局对话里“动手前先列清单确认/等待提问”的习惯，严禁调用 ask_user_question 或 request_user_input，也不要在回复里反问等待人工确认。',
+  '本会话只绑定交付席：严禁调用审阅席 MCP 工具（mcp__agent-hub__ / agent-hub: 前缀与 13 个审阅席 hub_* 工具），只使用 hub_get_context / hub_submit / hub_save_handoff / hub_escalate 4 个交付工具。',
   '蓝图与 scope 内的实现取舍请自主拍板并继续执行，并在 hub_submit 的 summary 中说明取舍。',
   '若遇到真正的蓝图缺口、越界、红线或外部阻塞，必须立即调用 hub_escalate 上报裁决，不得以本地提问代替。',
 ].join('\n')
@@ -53,18 +97,31 @@ function agentSessionIds(agent) {
   return ids
 }
 
+function isReviewerMcpTool(name) {
+  const raw = String(name ?? '').trim().toLowerCase()
+  if (raw === '') return false
+  const prefix = REVIEWER_MCP_PREFIXES.find((item) => raw.startsWith(item))
+  const bare = prefix ? raw.slice(prefix.length) : raw
+  if (DELIVERY_TOOL_NAMES.includes(bare)) return false
+  if (prefix) return true
+  return REVIEWER_MCP_TOOL_NAMES.includes(bare)
+}
+
 /**
- * Build the monotonic DSH tools.guard callback. Only the two local question
- * tools are denied, and only when at least one of the calling agent's session
- * identities belongs to this bridge. Every other DSH session is untouched.
+ * Build the monotonic DSH tools.guard callback. Managed sessions (owned by
+ * this bridge) deny the two local question tools and the reviewer-seat MCP
+ * tools, while the four delivery Hub tools stay allowed. Every session not
+ * owned by this bridge is untouched.
  */
 export function createAutonomousLeadGuard(ownedSessionIds) {
   const owned = ownedSessionIds instanceof Set ? ownedSessionIds : new Set(ownedSessionIds ?? [])
   return (execution) => {
     const { agent, name } = execution ?? {}
-    if (typeof name !== 'string' || !LOCAL_QUESTION_TOOL_NAMES.has(name)) return undefined
+    if (typeof name !== 'string') return undefined
     if (!agentSessionIds(agent).some((id) => owned.has(id))) return undefined
-    return AUTONOMOUS_LEAD_DENIAL
+    if (LOCAL_QUESTION_TOOL_NAMES.has(name)) return AUTONOMOUS_LEAD_DENIAL
+    if (isReviewerMcpTool(name)) return REVIEWER_MCP_DENIAL
+    return undefined
   }
 }
 
@@ -93,6 +150,12 @@ export class DshSessionService {
     this.toolGuard = createAutonomousLeadGuard(this.ownedSessionIds)
     this.sessionHooks = new Map()
     this.sessionAliases = new Map()
+    // Services bound through Cordis `ctx.inject`. They take precedence over
+    // anything readable from the root ctx, which keeps both contracts
+    // working: the real Host exposes `workspaceRegistry` only on the injected
+    // child context, while tests and older Hosts hand `ctx.workspaceRegistry`
+    // directly.
+    this.injectedServices = { workspaceRegistry: undefined, sessions: undefined }
   }
 
   #required(name) {
@@ -102,7 +165,50 @@ export class DshSessionService {
   }
 
   #optional(name) {
+    const injected = this.injectedServices?.[name]
+    if (injected !== undefined) return injected
     return optionalService(this.ctx, name)
+  }
+
+  /**
+   * Bind a Host service delivered through Cordis `ctx.inject`. Unknown names
+   * and missing values are ignored so an optional injection can never throw.
+   */
+  bindHostService(name, service) {
+    if (!HOST_INJECTED_SERVICES.includes(name)) return false
+    if (service === undefined || service === null) return false
+    this.injectedServices[name] = service
+    return true
+  }
+
+  /**
+   * Drop a previously bound Host service. Passing the bound reference keeps a
+   * late disposer from an older injection from clearing a newer binding.
+   */
+  releaseHostService(name, service) {
+    if (!HOST_INJECTED_SERVICES.includes(name)) return false
+    const current = this.injectedServices[name]
+    if (current === undefined) return false
+    if (service !== undefined && current !== service) return false
+    this.injectedServices[name] = undefined
+    return true
+  }
+
+  /** Resolve the workspaceRegistry bound via Cordis (or a direct mock ctx). */
+  workspaceRegistry() {
+    return this.#optional('workspaceRegistry')
+  }
+
+  /** Resolve the optional DSH sessions service bound via Cordis. */
+  sessionsService() {
+    return this.#optional('sessions')
+  }
+
+  /** Drop every Host service bound through Cordis injection. */
+  releaseHostServices() {
+    for (const name of HOST_INJECTED_SERVICES) {
+      this.injectedServices[name] = undefined
+    }
   }
 
   #ownSession(sessionId, agent) {
@@ -761,5 +867,68 @@ export class DshSessionService {
       failed,
       results,
     }
+  }
+}
+
+function hostServiceErrorMessage(error) {
+  return error?.message ?? String(error)
+}
+
+/**
+ * Bind the optional DSH Host services that are only reachable through Cordis
+ * dependency injection (`workspaceRegistry`, plus `sessions` when available).
+ *
+ * Both services stay out of the plugin's static `inject` list on purpose so a
+ * Host without them never leaves the plugin pending. Registration is best
+ * effort: a test double without `ctx.inject` is a no-op and the bridge keeps
+ * reading `ctx.workspaceRegistry` / `ctx.sessions` directly.
+ *
+ * Returns a disposer that tears the injections down and unbinds the services.
+ */
+export function registerDshHostServiceInjection({ ctx, bridge, runtime = {} }) {
+  const noop = () => undefined
+  const sessions = bridge?.sessions
+  if (!ctx || typeof ctx.inject !== 'function' || !sessions) return noop
+  const logger = runtime.logger ?? bridge.logger
+  const fibers = []
+  const bind = (name) => {
+    try {
+      const fiber = ctx.inject([name], (child) => {
+        const service = optionalService(child, name)
+        if (service === undefined || service === null) return undefined
+        sessions.bindHostService(name, service)
+        return () => {
+          sessions.releaseHostService(name, service)
+        }
+      })
+      if (fiber && typeof fiber.dispose === 'function') fibers.push(fiber)
+    } catch (error) {
+      logger?.warn?.(
+        `agent-hub: optional ${name} injection skipped: ${hostServiceErrorMessage(error)}`,
+      )
+    }
+  }
+  bind('workspaceRegistry')
+  bind('sessions')
+
+  let disposed = false
+  return () => {
+    if (disposed) return undefined
+    disposed = true
+    // Clear the bindings first so a stopped bridge never observes a stale
+    // service even when the fiber has no async disposer.
+    sessions.releaseHostService('workspaceRegistry')
+    sessions.releaseHostService('sessions')
+    const pending = fibers.splice(0).map((fiber) => {
+      try {
+        return fiber.dispose()
+      } catch (error) {
+        logger?.warn?.(
+          `agent-hub: host service injection disposal failed: ${hostServiceErrorMessage(error)}`,
+        )
+        return undefined
+      }
+    })
+    return Promise.allSettled(pending).then(() => undefined)
   }
 }

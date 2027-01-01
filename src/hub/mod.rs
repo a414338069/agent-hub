@@ -9,6 +9,7 @@ use serde_json::Value;
 use crate::config::HubConfig;
 use crate::db;
 use crate::error::HubError;
+use crate::harness::{HarnessId, SeatPrefs};
 use crate::model::*;
 use crate::notifier::{NoopNotifier, Notifier};
 
@@ -272,7 +273,85 @@ fn parse_json_column<T: DeserializeOwned>(index: usize, raw: &str) -> rusqlite::
 }
 
 const INITIATIVE_COLUMNS: &str = "id, code, title, repo_path, base_branch, integration_branch, \
-    blueprint_markdown, blueprint_version, blueprint_locked, status, max_concurrency, created_at, updated_at";
+    blueprint_markdown, blueprint_version, blueprint_locked, status, max_concurrency, \
+    profile_id, profile_name, architect_harness, delivery_harnesses, created_at, updated_at";
+
+fn corrupt_text_column(index: usize, message: impl Into<String>) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(
+        index,
+        rusqlite::types::Type::Text,
+        Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            message.into(),
+        )),
+    )
+}
+
+pub(crate) fn map_initiative_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Initiative> {
+    let version: i64 = row.get(7)?;
+    let max_concurrency: i64 = row.get(10)?;
+    let architect_raw: Option<String> = row.get(13)?;
+    let architect_harness = architect_raw
+        .map(|raw| {
+            HarnessId::parse(raw.trim())
+                .ok_or_else(|| corrupt_text_column(13, format!("unknown harness id: {raw}")))
+        })
+        .transpose()?;
+    let delivery_raw: Option<String> = row.get(14)?;
+    let delivery_harnesses = delivery_raw
+        .map(|raw| {
+            serde_json::from_str::<Vec<HarnessId>>(&raw).map_err(|error| {
+                corrupt_text_column(14, format!("invalid delivery_harnesses JSON: {error}"))
+            })
+        })
+        .transpose()?;
+    Ok(Initiative {
+        id: row.get(0)?,
+        code: row.get(1)?,
+        title: row.get(2)?,
+        repo_path: row.get(3)?,
+        base_branch: row.get(4)?,
+        integration_branch: row.get(5)?,
+        blueprint_markdown: row.get(6)?,
+        blueprint_version: version as u32,
+        blueprint_locked: row.get(8)?,
+        status: row.get(9)?,
+        max_concurrency: max_concurrency as u32,
+        profile_id: row.get(11)?,
+        profile_name: row.get(12)?,
+        architect_harness,
+        delivery_harnesses,
+        created_at: row.get(15)?,
+        updated_at: row.get(16)?,
+    })
+}
+
+/// Serialize the delivery allow-list into its nullable TEXT column: legacy
+/// `None` stays SQL NULL, while `Some` is a JSON array of harness ids.
+pub(crate) fn delivery_harnesses_to_db(
+    harnesses: Option<&[HarnessId]>,
+) -> Result<Option<String>, HubError> {
+    harnesses
+        .map(|list| {
+            serde_json::to_string(list)
+                .map_err(|error| HubError::Serialization(error.to_string()))
+        })
+        .transpose()
+}
+
+/// Deduplicate an allowed delivery-seat list while keeping order; an empty
+/// list is rejected instead of silently turning into an unrestricted route.
+pub(crate) fn normalize_delivery_harnesses(
+    harnesses: Vec<HarnessId>,
+) -> Result<Vec<HarnessId>, HubError> {
+    let normalized = SeatPrefs::normalize_tech_leads(harnesses);
+    if normalized.is_empty() {
+        return Err(HubError::Validation(
+            "delivery_harnesses must contain at least one harness".into(),
+        ));
+    }
+    Ok(normalized)
+}
 
 pub(crate) fn load_initiative(
     conn: &Connection,
@@ -280,25 +359,7 @@ pub(crate) fn load_initiative(
 ) -> Result<Initiative, HubError> {
     let sql = format!("SELECT {INITIATIVE_COLUMNS} FROM initiatives WHERE id = ?1");
     conn.prepare_cached(&sql)?
-        .query_row(params![initiative_id], |row| {
-            let version: i64 = row.get(7)?;
-            let max_concurrency: i64 = row.get(10)?;
-            Ok(Initiative {
-                id: row.get(0)?,
-                code: row.get(1)?,
-                title: row.get(2)?,
-                repo_path: row.get(3)?,
-                base_branch: row.get(4)?,
-                integration_branch: row.get(5)?,
-                blueprint_markdown: row.get(6)?,
-                blueprint_version: version as u32,
-                blueprint_locked: row.get(8)?,
-                status: row.get(9)?,
-                max_concurrency: max_concurrency as u32,
-                created_at: row.get(11)?,
-                updated_at: row.get(12)?,
-            })
-        })
+        .query_row(params![initiative_id], map_initiative_row)
         .optional()?
         .ok_or_else(|| HubError::NotFound {
             entity: "initiative",

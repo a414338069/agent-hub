@@ -75,6 +75,7 @@ description: >-
    - 相对集成分支有真实新 commit：`git log <integration>..HEAD` 至少一条；`git diff --stat <integration>..HEAD` 显示真实变更。不要用空提交糊弄。
    - `verify_cmd` 是真实命令，必须原样实跑并通过；若 `verify_cmd` 为空，也仍要运行与验收条件对应的本地测试，不能只靠口头说明。测试必须断言真实行为，不能用假输出。
    - 变更不越出 `scope`、不碰 `non_goals`，且没有未提交的残留。
+   - **高并发下被退回解冲突**：先 `git merge <integration>` 同步最新集成分支（把最新集成分支同步进当前临时分支），解决冲突并提交 merge commit，再重跑 `verify_cmd` 至退出码 0 后才提交交工；不要跳过同步直接重交，否则集成分支上其他工作包的新合入会带来二次冲突。
 
 4. 调用 `hub_submit(summary="本次交付做了什么、跑过哪些真实检查、结果如何")`。`summary` 要简洁、可核对；它可以写“另需说明的已知风险”，但不要用它替代证据。返回体把工作包字段平铺在顶层，和 `outcome`、`evidence`、可选的 `decision` 同级；不是 `result.work_package` 嵌套对象。
 
@@ -104,7 +105,7 @@ description: >-
 
 ## 合入冲突：只允许在 worktree 内自解
 
-收到 `merge_conflict` 反馈时，说明审阅通过后的集成分支合入发生冲突，工作包通常已回到 `IN_DEV`，且 worktree 仍是你的。先重读 `hub_get_context()`，按以下顺序做：
+收到 `merge_conflict` 反馈时，说明审阅通过后的集成分支合入发生冲突，工作包通常已回到 `IN_DEV`，且 worktree 仍是你的。先重读 `hub_get_context()`，按以下顺序做。**高并发场景下尤其不要跳步**：退回解冲突时必须先 `git merge <integration>` 同步最新集成分支，把别人刚合入的变更吸收进来，再解决冲突、重跑 `verify_cmd` 至绿后提交，才能降低二次冲突概率。
 
 1. 读反馈里的 `detail` 和冲突文件，确认当前目录仍是绑定的 worktree、工作区状态清楚。
 2. 把**集成分支**合入当前分支，而不是把当前分支合入主干：
@@ -113,9 +114,9 @@ description: >-
    git merge <integration>
    ```
 
-3. 在有冲突的文件中保留双方正确语义，满足蓝图与当前 `scope`；不要未经检查就选 `ours`/`theirs` 或删掉对方工作包成果。解决后 `git add` 相关文件，完成 merge commit；确认没有未合并路径和残留冲突标记。
-4. 重跑 `verify_cmd`，确认工作区干净、相对集成分支仍有真实新 commit，再 `hub_submit(summary="已合入集成分支并解决冲突：...")`。
-5. 若审阅席再次 `approve` 仍然冲突，工作包会按阈值进入 `BLOCKED_ON_HUMAN` 并生成 `MERGE_CONFLICT` 裁决单。v0.4.0 起该类技术裁决默认先路由到 `ARCHITECT` 层级由审阅席处置（每工作包默认最多 2 次干预）；审阅席用 `hub_handle_technical_decision` 给出指引或升级主人后，工作包才回到 `IN_DEV` 或转 `HUMAN`。处于 `BLOCKED_ON_HUMAN` 时不要继续循环合并或提交；等桥接带着 `decision_resolved` 续推并置顶裁决指令，或由主人裁定。
+3. 在有冲突的文件中保留双方正确语义，满足蓝图与当前 `scope`；不要未经检查就选 `ours`/`theirs` 或删掉对方工作包成果。解决后 `git add` 相关文件，完成 merge commit；确认没有未合并路径和残留冲突标记。合并前若 `git status` 显示集成分支又有新提交，重新 `git merge <integration>` 把最新集成分支同步干净再继续。
+4. 先 `git merge <integration>` 同步最新集成分支、解决冲突并提交 merge commit，再重跑 `verify_cmd` 直到退出码 0；确认工作区干净、相对集成分支仍有真实新 commit，然后才 `hub_submit(summary="已合入集成分支并解决冲突：...")`。不要用未同步集成分支的旧代码直接重交，那会把二次冲突留给下一次合入。
+5. 默认最多 3 轮自解重试（`max_conflict_retries=3`）：前 3 次冲突都会退回 `IN_DEV` 让你继续按上述步骤自解；累计超过 3 次（第 4 次冲突）仍冲突时，工作包进入 `BLOCKED_ON_HUMAN` 并生成 `MERGE_CONFLICT` 裁决单。v0.4.0 起该类技术裁决默认先路由到 `ARCHITECT` 层级由审阅席处置（每工作包默认最多 2 次干预）；审阅席用 `hub_handle_technical_decision` 给出指引或升级主人后，工作包才回到 `IN_DEV` 或转 `HUMAN`。处于 `BLOCKED_ON_HUMAN` 时不要继续循环合并或提交；等桥接带着 `decision_resolved` 续推并置顶裁决指令，或由主人裁定。
 
 不 `git rebase` 改写集成分支，不 `git push`，不擅自清理 worktree。
 

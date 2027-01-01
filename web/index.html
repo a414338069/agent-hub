@@ -54,6 +54,9 @@
 
   <div id="app" class="app-shell" hidden>
     <header class="topbar">
+      <button id="sidebar-toggle-btn" class="icon-btn topbar-icon topbar-sidebar-toggle" type="button" data-action="toggle-initiative-sidebar" data-icon="panel-left" aria-controls="initiative-sidebar" aria-expanded="true" aria-label="收起需求单侧边栏" title="收起需求单侧边栏（Ctrl+B）">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/></svg>
+      </button>
       <div class="brand">
         <svg class="brand-mark" viewBox="0 0 36 36" aria-hidden="true">
           <defs>
@@ -76,7 +79,7 @@
         </div>
       </div>
       <div class="topbar-actions">
-        <button id="kpi-toggle" class="btn btn--sm btn--ghost kpi-toggle topbar-ctrl" type="button" aria-controls="kpi-strip" aria-expanded="true" title="折叠或展开 KPI 概览">
+        <button id="kpi-toggle" class="btn btn--sm btn--ghost kpi-toggle topbar-ctrl" type="button" aria-controls="kpi-strip" aria-expanded="true" aria-label="折叠或展开 KPI 概览" title="折叠或展开 KPI 概览">
           <svg class="topbar-btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19h16"/><path d="M7 15v-4"/><path d="M12 15V7"/><path d="M17 15v-6"/></svg>
           <span>KPI</span>
           <svg class="kpi-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
@@ -86,7 +89,7 @@
         <div id="bridge-badge" class="bridge-badge bridge-badge--unknown topbar-ctrl" role="status" aria-live="polite" title="四端桥接连接状态（DSH / Pi / Codex / Claude，按桥接事件流连接数判断）">
           <span class="bridge-badge-dot" aria-hidden="true"></span>
           <span id="bridge-badge-label">DSH / Pi / Codex / Claude 桥接未知</span>
-          <span id="bridge-badge-items" class="bridge-badge-items" aria-hidden="true"></span>
+          <span id="bridge-badge-items" class="bridge-badge-items"></span>
         </div>
         <div id="sse-indicator" class="connection connection--connecting topbar-ctrl" role="status" aria-live="polite" title="实时事件流连接状态">
           <span class="connection-dot" aria-hidden="true"></span>
@@ -118,9 +121,6 @@
           <div class="sidebar-heading">
             <strong class="sidebar-heading-title">需求单</strong>
           </div>
-          <button id="sidebar-collapse-btn" class="icon-btn sidebar-icon-btn" type="button" data-action="toggle-initiative-sidebar" aria-controls="initiative-sidebar" aria-expanded="true" aria-label="收起需求单侧边栏" title="收起需求单侧边栏">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg>
-          </button>
         </header>
         <div class="sidebar-body">
           <button id="new-initiative-btn" class="btn btn--primary sidebar-new-btn" type="button">
@@ -187,6 +187,12 @@
         <button id="sync-retry-btn" class="btn btn--sm" type="button">立即重试</button>
       </div>
 
+      <div id="stale-banner" class="stale-banner" role="status" aria-live="polite" hidden>
+        <button type="button" id="stale-retry-btn" class="stale-banner-btn" data-action="stale-retry" title="立即重新读取数据并重连实时事件流">
+          <span id="stale-banner-text">数据可能过期（上次更新 --:--:--）</span><span aria-hidden="true"> · </span><span>重试</span>
+        </button>
+      </div>
+
           <section id="initiative-toolbar" class="initiative-toolbar" aria-label="当前需求单" hidden></section>
 
           <section class="inbox" id="inbox" aria-labelledby="inbox-title">
@@ -201,9 +207,10 @@
           </button>
         </div>
         <div id="inbox-list" class="inbox-list" hidden>
+          <p id="inbox-human-empty" class="inbox-human-empty" hidden>当前没有需要主人拍板的事项；审阅席正在自行处置技术事项。</p>
           <section id="inbox-human-group" class="inbox-group inbox-group--human" aria-labelledby="inbox-human-title">
             <header class="inbox-group-head">
-              <span id="inbox-human-title" class="tier-badge tier-badge--human">待主人拍板 <span class="kind-code">HUMAN</span></span>
+              <span id="inbox-human-title" class="tier-badge tier-badge--human">待主人拍板</span>
               <span id="inbox-human-count" class="inbox-group-count" title="待主人拍板数量">0</span>
               <span class="inbox-group-hint">置顶：需要主人拍板或放行的事项</span>
             </header>
@@ -214,7 +221,7 @@
               <span class="inbox-group-caret" aria-hidden="true">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
               </span>
-              <span id="inbox-architect-title" class="tier-badge tier-badge--architect">审阅席处置中 <span class="kind-code">ARCHITECT</span></span>
+              <span id="inbox-architect-title" class="tier-badge tier-badge--architect">审阅席处置中</span>
               <span id="inbox-architect-count" class="inbox-group-count" title="审阅席处置中数量">0</span>
               <span class="inbox-group-hint">审阅席先在权限内处置；通常无需主人介入</span>
               <span id="inbox-architect-toggle-label" class="inbox-group-toggle-label">无</span>
@@ -229,10 +236,6 @@
           <section id="board-section" class="board-section" aria-labelledby="board-title">
             <div class="section-head board-head">
               <div class="section-title-row">
-                <button id="sidebar-reopen-btn" class="btn btn--sm btn--ghost sidebar-reopen" type="button" data-action="toggle-initiative-sidebar" aria-controls="initiative-sidebar" aria-expanded="true" title="展开需求单侧边栏">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7h14M5 12h14M5 17h14"/></svg>
-                  <span>需求单</span>
-                </button>
                 <h2 id="board-title" class="section-title">WBS 看板</h2>
                 <span id="board-filter-label" class="filter-label"></span>
               </div>
@@ -289,40 +292,108 @@
           <h3 id="help-keys">快捷键</h3>
           <dl class="help-list">
             <div><dt><kbd>?</kbd></dt><dd>打开或关闭术语与快捷键速查</dd></div>
+            <div><dt><kbd>Ctrl+B</kbd> / <kbd>⌘B</kbd></dt><dd>收起或展开需求单侧边栏（输入框内不触发）</dd></div>
             <div><dt><kbd>J</kbd> / <kbd>K</kbd></dt><dd>切换到下一张 / 上一张待裁决单（自动展开收件箱）</dd></div>
             <div><dt><kbd>Enter</kbd></dt><dd>聚焦当前待裁决单的推荐操作；没有推荐时聚焦第一个操作</dd></div>
             <div><dt><kbd>Esc</kbd></dt><dd>关闭最上层的弹窗、详情抽屉或速查面板</dd></div>
           </dl>
         </section>
         <section class="help-section" aria-labelledby="help-terms">
-          <h3 id="help-terms">术语</h3>
-          <dl class="help-list">
-            <div><dt>主人</dt><dd>定蓝图、批红线、做验收的人；只有主人能批复裁决单</dd></div>
-            <div><dt>审阅席</dt><dd>架构与审阅：拆 WBS、锁蓝图、审阅交工单</dd></div>
-            <div><dt>交付席</dt><dd>编码与交付：在独立 worktree 实现、自检、提交并过机械门禁</dd></div>
-            <div><dt>五类红线</dt><dd>返工熔断 REWORK_BREAKER · 蓝图越界 BLUEPRINT_BOUNDARY · 合入冲突 MERGE_CONFLICT · 执行异常 EXECUTION_ANOMALY · 高风险红线 HIGH_RISK</dd></div>
-            <div><dt>Token 水位</dt><dd>0–74% 正常（翠绿）· 75–94% 临近轮转（琥珀）· 95–99% 即将轮转（橙红）· ≥100% 显示轮转徽标</dd></div>
-            <div><dt>累计 Token 账本</dt><dd>按需求单 / 工作包 / 席位（审阅席 vs 交付席）累计的 4 桶 Token（输入 / 输出 / 缓存读 / 缓存写）与公共开销，区别于活跃会话的「当前上下文水位」</dd></div>
-            <div><dt>两级裁决</dt><dd>待主人拍板（HUMAN）置顶红标；审阅席处置中（ARCHITECT）折叠在下方，必要时可由主人接管裁决</dd></div>
-          </dl>
+          <h3 id="help-terms">术语速查</h3>
+          <div class="help-term-groups">
+            <section class="help-term-group" aria-labelledby="help-term-progress">
+              <h4 id="help-term-progress">进度</h4>
+              <dl class="help-list">
+                <div><dt>需求单</dt><dd>从蓝图、拆包到验收的完整交付主题；侧边栏可按状态与关键词筛选</dd></div>
+                <div><dt>WBS / 工作包</dt><dd>工作分解结构（Work Breakdown Structure）：一个需求单拆成可独立交付的工作包，按看板五列推进</dd></div>
+                <div><dt>推进轮</dt><dd>交付席实现 → 机械门禁 → 审阅席裁定 → 给出下一步的一次完整循环</dd></div>
+                <div><dt>门禁</dt><dd>交工前的自动检查：工作区干净、存在真实提交、验收命令退出码为 0</dd></div>
+              </dl>
+            </section>
+            <section class="help-term-group" aria-labelledby="help-term-decisions">
+              <h4 id="help-term-decisions">裁决</h4>
+              <dl class="help-list">
+                <div><dt>主人</dt><dd>定蓝图、批红线、做最终验收的人；只有主人能批复「待主人拍板」的裁决单</dd></div>
+                <div><dt>审阅席</dt><dd>架构与审阅：拆 WBS、锁蓝图、审阅交工单，并在权限内处置「审阅席处置中」的技术事项</dd></div>
+                <div><dt>两级裁决</dt><dd>待主人拍板置顶红标；审阅席处置中折叠在下方，必要时可由主人接管裁决</dd></div>
+                <div><dt>五类红线</dt><dd>返工熔断 · 蓝图越界 · 合入冲突 · 执行异常 · 高风险红线（原始枚举码收在每张裁决卡片的「技术信息」折叠区）</dd></div>
+              </dl>
+            </section>
+            <section class="help-term-group" aria-labelledby="help-term-token">
+              <h4 id="help-term-token">Token</h4>
+              <dl class="help-list">
+                <div><dt>Token 水位</dt><dd>0–74% 正常（翠绿）· 75–94% 临近轮转（琥珀）· 95–99% 即将轮转（橙红）· ≥100% 显示轮转徽标</dd></div>
+                <div><dt>累计 Token 账本</dt><dd>按需求单 / 工作包 / 席位（审阅席 vs 交付席）累计的 4 桶 Token（输入 / 输出 / 缓存读 / 缓存写）与公共开销，区别于活跃会话的「当前上下文水位」</dd></div>
+              </dl>
+            </section>
+            <section class="help-term-group" aria-labelledby="help-term-execution">
+              <h4 id="help-term-execution">执行端</h4>
+              <dl class="help-list">
+                <div><dt>交付席</dt><dd>编码与交付：在独立 worktree 实现、自检、提交并过机械门禁；受当前工作流编队约束</dd></div>
+                <div><dt>执行端</dt><dd>承载席位的客户端：DSH Desktop、Pi Agent、Codex CLI、Claude Code；Antigravity 走手动 MCP 接入</dd></div>
+                <div><dt>worktree</dt><dd>为每个工作包绑定的独立 Git 工作目录与临时分支，让并行交付互不覆盖</dd></div>
+                <div><dt>接力单</dt><dd>上下文或推进轮达到水位时保存的结构化交接单，新会话据此继续交付</dd></div>
+                <div><dt>编队装配</dt><dd>每套编队 = 1 个审阅席 + 1~N 个交付席；执行端底座按客户端安装一次</dd></div>
+              </dl>
+            </section>
+            <section class="help-term-group" aria-labelledby="help-term-merge">
+              <h4 id="help-term-merge">合入</h4>
+              <dl class="help-list">
+                <div><dt>集成分支</dt><dd>各工作包审阅通过后先合入的共享分支（hub/&lt;需求单编号&gt;），不会自动进入主干</dd></div>
+                <div><dt>已合入集成分支</dt><dd>工作包已合入需求单集成分支，仍需主人本地验收后手动合入主干（main）；手动合入主干后才算「已合入主干」</dd></div>
+                <div><dt>合入主干</dt><dd>主人最终验收后才合入 main；「已合入集成分支」不等于「已合入主干」</dd></div>
+                <div><dt>合入冲突</dt><dd>集成分支有新提交导致冲突时，交付席先在 worktree 内同步并自解，上限 3 轮</dd></div>
+              </dl>
+            </section>
+          </div>
         </section>
         <section class="help-section" aria-labelledby="help-statuses">
-          <h3 id="help-statuses">11 个工作包状态</h3>
-          <div class="help-statuses">
-            <span class="status-pill status-pill--draft">草稿</span>
-            <span class="status-pill status-pill--blocked_by_dep">等待依赖</span>
-            <span class="status-pill status-pill--ready_for_dev">待开发</span>
-            <span class="status-pill status-pill--in_dev">开发中</span>
-            <span class="status-pill status-pill--gate_checking">门禁检查中</span>
-            <span class="status-pill status-pill--in_review">待审阅</span>
-            <span class="status-pill status-pill--merging">合入中</span>
-            <span class="status-pill status-pill--done">已完成</span>
-            <span class="status-pill status-pill--blocked_on_human">待裁决</span>
-            <span class="status-pill status-pill--paused">已暂停</span>
-            <span class="status-pill status-pill--cancelled">已取消</span>
+          <h3 id="help-statuses">11 个工作包状态图例 · 按看板五列分组</h3>
+          <p class="help-status-note">状态标签保留文字；颜色按语义色族归并，同色族不表示状态相同。</p>
+          <div class="help-status-legend" role="list" aria-label="工作包状态图例（按看板五列分组）">
+            <div class="help-status-column" role="listitem">
+              <span class="help-status-column-title">待开发</span>
+              <div class="help-status-column-pills">
+                <span class="status-pill status-pill--draft">草稿</span>
+                <span class="status-pill status-pill--blocked_by_dep">等待依赖</span>
+                <span class="status-pill status-pill--ready_for_dev">待开发</span>
+              </div>
+            </div>
+            <div class="help-status-column" role="listitem">
+              <span class="help-status-column-title">开发中</span>
+              <div class="help-status-column-pills">
+                <span class="status-pill status-pill--in_dev">开发中</span>
+                <span class="status-pill status-pill--gate_checking">门禁检查中</span>
+              </div>
+            </div>
+            <div class="help-status-column" role="listitem">
+              <span class="help-status-column-title">待审阅</span>
+              <div class="help-status-column-pills">
+                <span class="status-pill status-pill--in_review">待审阅</span>
+                <span class="status-pill status-pill--merging">合入中</span>
+              </div>
+            </div>
+            <div class="help-status-column" role="listitem">
+              <span class="help-status-column-title">待裁决</span>
+              <div class="help-status-column-pills">
+                <span class="status-pill status-pill--blocked_on_human">待裁决</span>
+                <span class="status-pill status-pill--paused">已暂停</span>
+              </div>
+            </div>
+            <div class="help-status-column" role="listitem">
+              <span class="help-status-column-title">已合入集成分支</span>
+              <div class="help-status-column-pills">
+                <span class="status-pill status-pill--done">已合入集成分支 · 待主人合入主干</span>
+                <span class="status-pill status-pill--cancelled">已取消</span>
+              </div>
+            </div>
           </div>
         </section>
       </div>
+      <footer class="help-foot">
+        <span class="help-foot-note">速查只覆盖常用口径；完整流程、执行端装配与排障见使用指南。</span>
+        <a class="btn btn--sm btn--primary help-guide-link" href="/guide" target="_blank" rel="noopener">完整使用指南</a>
+      </footer>
     </div>
   </dialog>
 </body>

@@ -57,6 +57,17 @@ function claimedByThisBridge(pkg) {
   return value === '' || value === BRIDGE_HARNESS
 }
 
+// An initiative may snapshot the delivery-seat harnesses allowed to claim its
+// work packages. A missing or empty list keeps the legacy behavior (any
+// delivery seat may claim); a non-empty list only admits the listed harnesses.
+export function initiativeAllowsHarness(initiative, harness) {
+  const allowed = initiative?.delivery_harnesses
+  if (!Array.isArray(allowed) || allowed.length === 0) return true
+  const target = String(harness ?? '').trim().toLowerCase()
+  if (target === '') return false
+  return allowed.some((item) => String(item ?? '').trim().toLowerCase() === target)
+}
+
 function messageOf(error) {
   return error?.message ?? String(error)
 }
@@ -196,6 +207,7 @@ export class HubBridge {
     this._disposeTurnEnd = null
     this.sessionActivity.clear()
     this.usageStepLastReportedAt.clear()
+    this.sessions.releaseHostServices()
     this.watchdog.stop()
     this._stopPromise = (async () => {
       await Promise.allSettled([...this.queues.values(), ...this._runs])
@@ -436,6 +448,7 @@ export class HubBridge {
         ? initiatives.find((item) => Number(item.id) === Number(current.initiative_id))
         : undefined
       if (!initiative || initiative.status !== 'ACTIVE') continue
+      if (!initiativeAllowsHarness(initiative, BRIDGE_HARNESS)) continue
       const occupied = [...this.packages.values()].filter(
         (pkg) => Number(pkg.initiative_id) === Number(initiative.id) && occupiesSlot(pkg),
       ).length
@@ -1186,6 +1199,7 @@ export class HubBridge {
   async #handleDshSessionsCleanup(command) {
     const action = command?.action
     if (action !== 'archive' && action !== 'delete') return
+    const requestId = typeof command?.request_id === 'string' ? command.request_id.trim() : ''
     const targetIds = new Set(
       (Array.isArray(command?.session_ids) ? command.session_ids : [])
         .filter((id) => typeof id === 'string' && id.trim() !== '')
@@ -1197,7 +1211,11 @@ export class HubBridge {
         .map((code) => code.trim().toUpperCase()),
     )
     if (codeSet.size > 0) {
-      const registry = this.ctx?.workspaceRegistry
+      // Read the services through the session service: on the real Host they
+      // are bound via Cordis `ctx.inject` and are not properties of the root
+      // ctx. A test double that hands `ctx.workspaceRegistry` directly still
+      // resolves through the same accessor.
+      const registry = this.sessions.workspaceRegistry()
       if (typeof registry?.listStoredHeaders === 'function') {
         try {
           const headers = await registry.listStoredHeaders()
@@ -1211,7 +1229,7 @@ export class HubBridge {
           this.#logWarning('listStoredHeaders failed during dsh_sessions_cleanup', error)
         }
       }
-      const sessionsService = this.ctx?.sessions
+      const sessionsService = this.sessions.sessionsService()
       if (typeof sessionsService?.list === 'function') {
         try {
           for (const item of sessionsService.list() ?? []) {
@@ -1226,14 +1244,74 @@ export class HubBridge {
         }
       }
     }
-    const summary = await this.sessions.cleanupSessions({
-      action,
-      sessionIds: [...targetIds],
-    })
     const label = command?.initiative_code ?? command?.initiative_id ?? 'unknown'
+    let summary
+    try {
+      summary = await this.sessions.cleanupSessions({
+        action,
+        sessionIds: [...targetIds],
+      })
+    } catch (error) {
+      this.#logWarning(`dsh_sessions_cleanup (${action}) for ${label} failed`, error)
+      if (requestId === '') return
+      await this.#reportDshCleanupResult(command, action, {
+        requested: targetIds.size,
+        succeeded: 0,
+        skipped: 0,
+        failed: targetIds.size,
+        results: [...targetIds].map((sessionId) => ({
+          sessionId,
+          status: 'failed',
+          reason: messageOf(error),
+        })),
+      })
+      return
+    }
     this.logger?.info?.(
       `agent-hub: dsh_sessions_cleanup (${action}) for ${label}: succeeded=${summary.succeeded} skipped=${summary.skipped} failed=${summary.failed}`,
     )
+    if (requestId !== '') {
+      await this.#reportDshCleanupResult(command, action, summary)
+    }
+  }
+
+  /**
+   * Post the real cleanup outcome back to the Hub so a request waiting on
+   * `wait_ms` resolves with the counts and per-session failure reasons
+   * instead of a fake success.
+   */
+  async #reportDshCleanupResult(command, action, summary) {
+    const requestId = typeof command?.request_id === 'string' ? command.request_id.trim() : ''
+    if (requestId === '') return false
+    const countOf = (value) => {
+      const number = Number(value)
+      return Number.isFinite(number) && number > 0 ? Math.trunc(number) : 0
+    }
+    const payload = {
+      request_id: requestId,
+      initiative_id: command?.initiative_id ?? null,
+      action,
+      requested: countOf(summary?.requested),
+      succeeded: countOf(summary?.succeeded),
+      skipped: countOf(summary?.skipped),
+      failed: countOf(summary?.failed),
+      results: Array.isArray(summary?.results) ? summary.results : [],
+    }
+    const timeoutSignal =
+      typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(5000) : undefined
+    let signal = timeoutSignal
+    if (this.signal && timeoutSignal && typeof AbortSignal.any === 'function') {
+      signal = AbortSignal.any([this.signal, timeoutSignal])
+    } else if (!signal) {
+      signal = this.signal
+    }
+    try {
+      await this.client.post('/api/dsh-sessions/cleanup-result', payload, { signal })
+      return true
+    } catch (error) {
+      this.#logWarning(`POST /api/dsh-sessions/cleanup-result failed for ${requestId}`, error)
+      return false
+    }
   }
 
   async #onTimelineEvent(event, message) {
@@ -1279,6 +1357,7 @@ export class HubBridge {
       } else if (
         type === 'initiative_resumed' ||
         type === 'initiative_concurrency_updated' ||
+        type === 'initiative_routing_updated' ||
         type === 'blueprint_locked' ||
         (type === 'work_package_state_changed' && event?.payload?.to === 'READY_FOR_DEV') ||
         (type === 'work_package_resumed' && event?.payload?.to === 'READY_FOR_DEV')

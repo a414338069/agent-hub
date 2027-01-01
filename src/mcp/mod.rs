@@ -464,12 +464,17 @@ mod tests {
         )
         .await
         .expect("architect tools/list response");
-        assert_eq!(
-            architect_list["result"]["tools"]
-                .as_array()
-                .expect("tools array")
-                .len(),
-            12
+        let architect_tools = architect_list["result"]["tools"]
+            .as_array()
+            .expect("tools array");
+        assert_eq!(architect_tools.len(), 13);
+        let architect_names: Vec<&str> = architect_tools
+            .iter()
+            .map(|tool| tool["name"].as_str().expect("tool name"))
+            .collect();
+        assert!(
+            architect_names.contains(&"hub_list_profiles"),
+            "architect toolset must expose hub_list_profiles: {architect_names:?}"
         );
     }
 }

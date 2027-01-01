@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { createBridge } from '../lib/bridge.js'
+import { createBridge, initiativeAllowsHarness } from '../lib/bridge.js'
 import { delay, createFakeCordis, silentLogger, waitFor } from '../test-kit/fake-cordis.js'
 import {
   makeInitiative,
@@ -916,5 +916,117 @@ test('mock hub keeps claimed_harness null when an older client claims with no bo
     assert.equal(server.findPackage(51).claimed_harness, null)
   } finally {
     await server.close()
+  }
+})
+
+test('initiativeAllowsHarness admits missing/empty lists and only listed harnesses', () => {
+  assert.equal(initiativeAllowsHarness({}, 'dsh_desktop'), true)
+  assert.equal(initiativeAllowsHarness({ delivery_harnesses: null }, 'dsh_desktop'), true)
+  assert.equal(initiativeAllowsHarness({ delivery_harnesses: [] }, 'dsh_desktop'), true)
+  assert.equal(initiativeAllowsHarness({ delivery_harnesses: ['pi_agent'] }, 'dsh_desktop'), false)
+  assert.equal(
+    initiativeAllowsHarness({ delivery_harnesses: ['pi_agent', 'dsh_desktop'] }, 'dsh_desktop'),
+    true,
+  )
+  assert.equal(
+    initiativeAllowsHarness({ delivery_harnesses: [' DSH_DESKTOP '] }, 'dsh_desktop'),
+    true,
+  )
+  assert.equal(
+    initiativeAllowsHarness({ delivery_harnesses: ['codex_cli', 'claude_code'] }, 'dsh_desktop'),
+    false,
+  )
+  assert.equal(initiativeAllowsHarness({ delivery_harnesses: [''] }, 'dsh_desktop'), false)
+})
+
+test('initiative delivery_harnesses pre-filters claims and initiative_routing_updated rebalances', async () => {
+  const initiative = makeInitiative({
+    id: 1,
+    max_concurrency: 3,
+    delivery_harnesses: ['pi_agent', 'codex_cli'],
+  })
+  const pkg = makeWorkPackage({ id: 1, code: 'WP-ROUTING', initiative_id: 1 })
+  const server = await startMockHub({ initiatives: [initiative], packages: [pkg] })
+  const ctx = createFakeCordis()
+  const bridge = createBridge({
+    ctx,
+    config: {
+      baseUrl: server.url,
+      reconnectBaseDelayMs: 5,
+      reconnectMaxDelayMs: 20,
+      heartbeatIntervalMs: 1000,
+    },
+    runtime: { logger: silentLogger() },
+  })
+  try {
+    bridge.start()
+    await waitFor(
+      () =>
+        server.sseClients.length === 1 &&
+        server.requests.some((item) => item.path === '/api/initiatives'),
+      { message: 'initial reconcile and SSE connection' },
+    )
+    await delay(80)
+    assert.equal(
+      postRequests(server, '/claim').length,
+      0,
+      'initiative routing snapshot excludes dsh_desktop; no /claim may be issued',
+    )
+    assert.equal(server.findPackage(1).status, 'READY_FOR_DEV')
+    assert.equal(ctx.followups.length, 0)
+
+    server.findInitiative(1).delivery_harnesses = ['dsh_desktop']
+    server.emit({
+      initiative_id: 1,
+      work_package_id: null,
+      event_type: 'initiative_routing_updated',
+      actor: 'owner',
+      payload: {
+        code: initiative.code,
+        delivery_harnesses: ['dsh_desktop'],
+        previous: { delivery_harnesses: ['pi_agent', 'codex_cli'] },
+      },
+    })
+    await waitFor(() => ctx.followups.length === 1, {
+      message: 'initiative_routing_updated must reconcile and claim for the newly allowed harness',
+    })
+    const claims = postRequests(server, '/claim')
+    assert.equal(claims.length, 1)
+    assert.equal(claims[0].path, '/api/work-packages/1/claim')
+    assert.deepEqual(claims[0].body, { harness: 'dsh_desktop' })
+    assert.equal(server.findPackage(1).status, 'IN_DEV')
+    assert.equal(server.findPackage(1).claimed_harness, 'dsh_desktop')
+    assert.equal(server.sseConnections.length, 1)
+  } finally {
+    await bridge.stop()
+    await server.close()
+    await ctx.dispose()
+  }
+})
+
+test('missing or empty initiative delivery_harnesses keeps backward-compatible DSH claims', async () => {
+  for (const delivery_harnesses of [undefined, [], null]) {
+    const name = delivery_harnesses === undefined ? 'missing' : JSON.stringify(delivery_harnesses)
+    const initiative = makeInitiative({ id: 1, delivery_harnesses })
+    const pkg = makeWorkPackage({ id: 1, code: 'WP-ROUTING-LEGACY', initiative_id: 1 })
+    const server = await startMockHub({ initiatives: [initiative], packages: [pkg] })
+    const ctx = createFakeCordis()
+    const bridge = createBridge({
+      ctx,
+      config: { baseUrl: server.url, reconnectBaseDelayMs: 5, reconnectMaxDelayMs: 20 },
+      runtime: { logger: silentLogger() },
+    })
+    try {
+      await bridge.reconcile({ initial: true })
+      const claims = postRequests(server, '/claim')
+      assert.equal(claims.length, 1, `${name}: legacy routing snapshot must still claim`)
+      assert.deepEqual(claims[0].body, { harness: 'dsh_desktop' }, name)
+      assert.equal(server.findPackage(1).status, 'IN_DEV', name)
+      assert.equal(ctx.followups.length, 1, name)
+    } finally {
+      await bridge.stop()
+      await server.close()
+      await ctx.dispose()
+    }
   }
 })

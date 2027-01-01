@@ -5,7 +5,10 @@ import { apply } from '../index.js'
 import {
   AUTONOMOUS_LEAD_DENIAL,
   AUTONOMOUS_LEAD_SECTION_NAME,
+  DELIVERY_TOOL_NAMES,
   DshSessionService,
+  REVIEWER_MCP_DENIAL,
+  REVIEWER_MCP_TOOL_NAMES,
 } from '../lib/dsh-sessions.js'
 import { buildTaskText } from '../lib/messages.js'
 import {
@@ -120,7 +123,7 @@ function makePackage(id = 1, code = 'WP-GUARD') {
   }
 }
 
-test('managed session guard blocks both local question tools and lets Hub and ordinary tools through', async () => {
+test('managed session guard blocks local question tools and reviewer MCP tools while letting delivery Hub tools through', async () => {
   const host = createHost()
   const service = makeService(host)
   let created
@@ -146,7 +149,44 @@ test('managed session guard blocks both local question tools and lets Hub and or
       assert.match(reason, /上报裁决/)
     }
 
-    for (const name of ['hub_submit', 'hub_escalate', 'hub_get_context', 'pwsh']) {
+    assert.equal(REVIEWER_MCP_TOOL_NAMES.length, 13)
+    for (const toolName of REVIEWER_MCP_TOOL_NAMES) {
+      for (const name of [toolName, `mcp__agent-hub__${toolName}`, `agent-hub:${toolName}`]) {
+        const reason = state.sessionGuards[0]({
+          agent: created.agent,
+          name,
+          arguments: {},
+        })
+        assert.equal(
+          reason,
+          REVIEWER_MCP_DENIAL,
+          `${name} must be denied in a managed delivery session`,
+        )
+        assert.match(reason, /审阅席 MCP 工具/)
+        assert.match(reason, /交付席只允许使用/)
+      }
+    }
+    assert.equal(
+      state.sessionGuards[0]({
+        agent: created.agent,
+        name: 'mcp__agent-hub__hub_unknown_reviewer_tool',
+        arguments: {},
+      }),
+      REVIEWER_MCP_DENIAL,
+      'any tool from the agent-hub MCP server is denied unless it is one of the 4 delivery tools',
+    )
+
+    for (const name of [
+      ...DELIVERY_TOOL_NAMES,
+      'hub_submit',
+      'hub_escalate',
+      'hub_get_context',
+      'mcp__agent-hub__hub_submit',
+      'mcp__agent-hub__hub_save_handoff',
+      'agent-hub:hub_get_context',
+      'mcp__other-server__hub_review_work_package',
+      'pwsh',
+    ]) {
       assert.equal(
         state.sessionGuards[0]({ agent: created.agent, name, arguments: {} }),
         undefined,
@@ -179,6 +219,18 @@ test('guard recognizes all managed agent identity fields and ignores ordinary DS
           `managed identity ${JSON.stringify(agent)} must be denied for ${name}`,
         )
       }
+      for (const name of [
+        'hub_review_work_package',
+        'hub_list_profiles',
+        'mcp__agent-hub__hub_complete_initiative',
+        'agent-hub:hub_lock_blueprint',
+      ]) {
+        assert.equal(
+          guard({ agent, name, arguments: {} }),
+          REVIEWER_MCP_DENIAL,
+          `managed identity ${JSON.stringify(agent)} must be denied for ${name}`,
+        )
+      }
     }
 
     const ordinaryAgents = [
@@ -193,8 +245,24 @@ test('guard recognizes all managed agent identity fields and ignores ordinary DS
       for (const name of ['ask_user_question', 'request_user_input']) {
         assert.equal(guard({ agent, name, arguments: {} }), undefined)
       }
+      for (const name of [
+        'hub_review_work_package',
+        'hub_create_initiative',
+        'mcp__agent-hub__hub_get_work_package',
+        'agent-hub:hub_list_work_packages',
+      ]) {
+        assert.equal(
+          guard({ agent, name, arguments: {} }),
+          undefined,
+          `ordinary DSH session must stay untouched for ${name}`,
+        )
+      }
     }
     assert.equal(guard({ name: 'ask_user_question', arguments: {} }), undefined)
+    assert.equal(
+      guard({ name: 'mcp__agent-hub__hub_review_work_package', arguments: {} }),
+      undefined,
+    )
   } finally {
     if (created) await service.dispose(created.sessionId)
     await host.ctx.dispose()
@@ -222,6 +290,10 @@ test('createSession injects the scoped prompt section and dispose releases hooks
       '动手前先列清单确认/等待提问',
       'ask_user_question',
       'request_user_input',
+      '审阅席 MCP 工具',
+      'mcp__agent-hub__',
+      '13 个审阅席 hub_* 工具',
+      'hub_save_handoff',
       'hub_submit',
       'hub_escalate',
     ]) {
@@ -398,6 +470,16 @@ test('apply registers the plugin-level guard and stop disposes it together with 
         AUTONOMOUS_LEAD_DENIAL,
       )
     }
+    for (const name of [
+      'hub_review_work_package',
+      'mcp__agent-hub__hub_list_work_packages',
+      'agent-hub:hub_create_decision',
+    ]) {
+      assert.equal(
+        pluginGuard({ agent, name, arguments: {} }),
+        REVIEWER_MCP_DENIAL,
+      )
+    }
     assert.equal(
       pluginGuard({ agent, name: 'hub_submit', arguments: {} }),
       undefined,
@@ -410,6 +492,14 @@ test('apply registers the plugin-level guard and stop disposes it together with 
       pluginGuard({
         agent: { id: 'ordinary-dsh-session' },
         name: 'ask_user_question',
+        arguments: {},
+      }),
+      undefined,
+    )
+    assert.equal(
+      pluginGuard({
+        agent: { id: 'ordinary-dsh-session' },
+        name: 'mcp__agent-hub__hub_review_work_package',
         arguments: {},
       }),
       undefined,

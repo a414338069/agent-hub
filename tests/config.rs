@@ -54,7 +54,7 @@ fn defaults_match_spec_and_serde_fills_missing_fields() {
     assert_eq!(config.max_concurrency, 3);
     assert_eq!(config.max_review_rounds, 3);
     assert_eq!(config.max_gate_retries, 3);
-    assert_eq!(config.max_conflict_retries, 1);
+    assert_eq!(config.max_conflict_retries, 3);
     assert_eq!(config.max_architect_interventions, 2);
     assert_eq!(config.handoff_token_threshold, 400_000);
     assert_eq!(config.handoff_round_threshold, 3);
@@ -66,6 +66,7 @@ fn defaults_match_spec_and_serde_fills_missing_fields() {
         serde_json::from_str(r#"{"max_concurrency": 5}"#).expect("partial serde config");
     assert_eq!(decoded.max_concurrency, 5);
     assert_eq!(decoded.max_review_rounds, 3);
+    assert_eq!(decoded.max_conflict_retries, 3);
     assert_eq!(decoded.max_architect_interventions, 2);
     assert_eq!(decoded.handoff_token_threshold, 400_000);
     assert_eq!(decoded.stall_timeout_minutes, 25);

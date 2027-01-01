@@ -1,3 +1,6 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
 use axum::{
     Json,
     body::Bytes,
@@ -9,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use url::form_urlencoded;
 
 use crate::hub::TimelineEventJson;
+use crate::harness::{SeatPrefs, WorkflowProfile, load_prefs};
 
 use super::{
     ApiError, AppState,
@@ -19,7 +23,7 @@ use super::{
         parse_id, parse_seat, parse_work_packages,
     },
     operations,
-    state::{DshSessionsCleanupCommand, SseSubscribersByClient},
+    state::{DshSessionsCleanupCommand, DshSessionsCleanupReceipt, SseSubscribersByClient},
 };
 use crate::{
     CLIENT_KIND_HEADER, CleanupReport, Decision, DecisionStatus, GateEvidence, GateOutcome, Handoff,
@@ -55,13 +59,60 @@ pub(crate) async fn health() -> Json<HealthResponse> {
     })
 }
 
+/// Resolve a requested workflow profile by exact id first, then by display
+/// name, against the stored harness preferences.
+fn resolve_workflow_profile(
+    state: &AppState,
+    requested: &str,
+) -> Result<WorkflowProfile, ApiError> {
+    let trimmed = requested.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::bad_request("profile_id must not be empty"));
+    }
+    let (env, _) = state.harness_env(None);
+    let prefs = load_prefs(&env.prefs_path);
+    let profiles = prefs.effective_profiles();
+    if let Some(profile) = profiles
+        .iter()
+        .find(|profile| profile.id == trimmed)
+        .or_else(|| profiles.iter().find(|profile| profile.name == trimmed))
+    {
+        return Ok(profile.clone());
+    }
+    let available: Vec<String> = profiles
+        .iter()
+        .map(|profile| format!("{} ({})", profile.id, profile.name))
+        .collect();
+    Err(ApiError::bad_request(format!(
+        "unknown workflow profile {trimmed:?}; available profiles: {}",
+        if available.is_empty() {
+            "(none)".to_owned()
+        } else {
+            available.join(", ")
+        }
+    )))
+}
+
 pub(crate) async fn create_initiative(
     State(state): State<AppState>,
     body: Bytes,
 ) -> Result<Json<Initiative>, ApiError> {
     let request = CreateInitiativeRequest::parse(&body)?;
+    let profile = match request.profile_id.as_deref() {
+        Some(requested) => Some(resolve_workflow_profile(&state, requested)?),
+        None => None,
+    };
+    let mut input = request.into_model();
+    if let Some(profile) = profile {
+        input.profile_id = Some(profile.id);
+        input.profile_name = Some(profile.name);
+        input.architect_harness = Some(profile.architect_harness);
+        if input.delivery_harnesses.is_none() {
+            input.delivery_harnesses = Some(profile.delivery_harnesses);
+        }
+    }
     let initiative = state
-        .with_hub(move |hub| hub.create_initiative(request.into_model()))
+        .with_hub(move |hub| hub.create_initiative(input))
         .await?;
     Ok(Json(initiative))
 }
@@ -108,13 +159,49 @@ pub(crate) async fn patch_initiative(
 ) -> Result<Json<Initiative>, ApiError> {
     let id = parse_id(&raw_id)?;
     let request = PatchInitiativeRequest::parse(&body)?;
-    let Some(max_concurrency) = request.max_concurrency else {
+    if request.max_concurrency.is_none()
+        && request.profile_id.is_none()
+        && request.delivery_harnesses.is_none()
+    {
         return Err(ApiError::from(HubError::Validation(
-            "max_concurrency is required".into(),
+            "at least one of max_concurrency, profile_id, delivery_harnesses is required".into(),
         )));
+    }
+    let profile = match request.profile_id.as_deref() {
+        Some(requested) => Some(resolve_workflow_profile(&state, requested)?),
+        None => None,
     };
+    let delivery_harnesses = request
+        .delivery_harnesses
+        .map(|list| {
+            let normalized = SeatPrefs::normalize_tech_leads(list);
+            if normalized.is_empty() {
+                Err(ApiError::bad_request(
+                    "delivery_harnesses must contain at least one harness",
+                ))
+            } else {
+                Ok(normalized)
+            }
+        })
+        .transpose()?;
+    let max_concurrency = request.max_concurrency;
+    let has_routing = profile.is_some() || delivery_harnesses.is_some();
     let initiative = state
-        .with_hub(move |hub| hub.update_max_concurrency(id, max_concurrency))
+        .with_hub(move |hub| {
+            let mut updated = None;
+            if let Some(max_concurrency) = max_concurrency {
+                updated = Some(hub.update_max_concurrency(id, max_concurrency)?);
+            }
+            if has_routing {
+                updated = Some(hub.update_initiative_routing(id, profile, delivery_harnesses)?);
+            }
+            updated.ok_or_else(|| {
+                HubError::Validation(
+                    "at least one of max_concurrency, profile_id, delivery_harnesses is required"
+                        .into(),
+                )
+            })
+        })
         .await?;
     Ok(Json(initiative))
 }
@@ -224,6 +311,73 @@ pub(crate) struct DshSessionsCleanupResponse {
     action: String,
     session_count: usize,
     work_package_count: usize,
+    completed: bool,
+    timed_out: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requested: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    succeeded: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skipped: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failed: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    results: Option<Vec<serde_json::Value>>,
+}
+
+/// Maximum time `POST .../dsh-sessions/cleanup` waits for the bridge receipt
+/// when the caller supplies a larger `wait_ms` (blueprint contract §3.1).
+const DSH_CLEANUP_MAX_WAIT_MS: u64 = 30_000;
+
+/// Monotonic suffix that keeps `request_id` unique even for two requests
+/// generated in the same millisecond.
+static DSH_CLEANUP_REQUEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_dsh_cleanup_request_id() -> String {
+    let millis = crate::model::now_millis();
+    let seq = DSH_CLEANUP_REQUEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("dsh-cleanup-{millis}-{seq}")
+}
+
+/// Optional `wait_ms` wait budget of a cleanup request. Parsed alongside the
+/// legacy `input::DshSessionsCleanupRequest` because `input.rs` is outside
+/// this work package's write scope; the JSON contract is unchanged (the legacy
+/// parser ignores unknown fields).
+#[derive(Debug, Deserialize, Default)]
+struct DshSessionsCleanupWait {
+    #[serde(default)]
+    wait_ms: Option<u64>,
+}
+
+/// Removes a registered cleanup waiter when the handler is dropped before a
+/// response (for example the HTTP client disconnects while waiting), so
+/// cancelled requests cannot leak entries in the waiter map.
+struct DshCleanupWaiterGuard {
+    state: AppState,
+    request_id: String,
+    armed: bool,
+}
+
+impl DshCleanupWaiterGuard {
+    fn new(state: AppState, request_id: String) -> Self {
+        Self {
+            state,
+            request_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DshCleanupWaiterGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.state.cancel_dsh_cleanup_waiter(&self.request_id);
+        }
+    }
 }
 
 pub(crate) async fn cleanup_dsh_sessions(
@@ -233,6 +387,7 @@ pub(crate) async fn cleanup_dsh_sessions(
 ) -> Result<Json<DshSessionsCleanupResponse>, ApiError> {
     let id = parse_id(&raw_id)?;
     let request = DshSessionsCleanupRequest::parse(&body)?;
+    let wait_request: DshSessionsCleanupWait = parse_body(&body)?;
     let action = request.action.trim().to_ascii_lowercase();
     if action != "archive" && action != "delete" {
         return Err(ApiError::from(HubError::Validation(format!(
@@ -240,6 +395,10 @@ pub(crate) async fn cleanup_dsh_sessions(
             request.action
         ))));
     }
+    let wait_ms = wait_request
+        .wait_ms
+        .unwrap_or(0)
+        .min(DSH_CLEANUP_MAX_WAIT_MS);
     let (initiative, session_ids, work_package_codes) = state
         .with_read(move |hub| {
             let initiative = hub.get_initiative(id)?;
@@ -285,14 +444,64 @@ pub(crate) async fn cleanup_dsh_sessions(
     let session_count = session_ids.len();
     let work_package_count = work_package_codes.len();
     let initiative_code = initiative.code.clone();
+    let request_id = next_dsh_cleanup_request_id();
+    // Register the waiter before publishing so a fast bridge receipt can
+    // never race ahead of the oneshot registration.
+    let waiter = (wait_ms > 0).then(|| {
+        let receiver = state.register_dsh_cleanup_waiter(request_id.clone());
+        let guard = DshCleanupWaiterGuard::new(state.clone(), request_id.clone());
+        (receiver, guard)
+    });
     let command = DshSessionsCleanupCommand {
         initiative_id: initiative.id,
         initiative_code: initiative_code.clone(),
         action: action.clone(),
         session_ids,
         work_package_codes,
+        request_id: Some(request_id.clone()),
     };
     state.publish_dsh_cleanup(&command);
+    if let Some((receiver, mut waiter_guard)) = waiter {
+        match tokio::time::timeout(Duration::from_millis(wait_ms), receiver).await {
+            Ok(Ok(receipt)) => {
+                waiter_guard.disarm();
+                return Ok(Json(DshSessionsCleanupResponse {
+                    dispatched: true,
+                    initiative_id: initiative.id,
+                    initiative_code,
+                    action,
+                    session_count,
+                    work_package_count,
+                    completed: true,
+                    timed_out: false,
+                    requested: Some(receipt.requested),
+                    succeeded: Some(receipt.succeeded),
+                    skipped: Some(receipt.skipped),
+                    failed: Some(receipt.failed),
+                    results: Some(receipt.results),
+                }));
+            }
+            Ok(Err(_)) | Err(_) => {
+                waiter_guard.disarm();
+                state.cancel_dsh_cleanup_waiter(&request_id);
+                return Ok(Json(DshSessionsCleanupResponse {
+                    dispatched: true,
+                    initiative_id: initiative.id,
+                    initiative_code,
+                    action,
+                    session_count,
+                    work_package_count,
+                    completed: false,
+                    timed_out: true,
+                    requested: None,
+                    succeeded: None,
+                    skipped: None,
+                    failed: None,
+                    results: None,
+                }));
+            }
+        }
+    }
     Ok(Json(DshSessionsCleanupResponse {
         dispatched: true,
         initiative_id: initiative.id,
@@ -300,7 +509,36 @@ pub(crate) async fn cleanup_dsh_sessions(
         action,
         session_count,
         work_package_count,
+        completed: false,
+        timed_out: false,
+        requested: None,
+        succeeded: None,
+        skipped: None,
+        failed: None,
+        results: None,
     }))
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct DshSessionsCleanupResultAck {
+    accepted: bool,
+}
+
+/// Receive the bridge's cleanup receipt and wake the matching `wait_ms`
+/// waiter. Unknown or expired `request_id`s still answer `200` with
+/// `accepted: false` (contract §3.1), so a late bridge report never errors.
+pub(crate) async fn dsh_sessions_cleanup_result(
+    State(state): State<AppState>,
+    body: Bytes,
+) -> Result<Json<DshSessionsCleanupResultAck>, ApiError> {
+    let mut receipt: DshSessionsCleanupReceipt = parse_body(&body)?;
+    let request_id = receipt.request_id.trim().to_owned();
+    if request_id.is_empty() {
+        return Err(ApiError::bad_request("request_id must not be empty"));
+    }
+    receipt.request_id = request_id;
+    let accepted = state.resolve_dsh_cleanup_waiter(receipt);
+    Ok(Json(DshSessionsCleanupResultAck { accepted }))
 }
 
 pub(crate) async fn create_work_packages(

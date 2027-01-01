@@ -1,5 +1,6 @@
 import { createBridge } from './lib/bridge.js'
 import { defineTool as localDefineTool } from './lib/define-tool.js'
+import { registerDshHostServiceInjection } from './lib/dsh-sessions.js'
 import { registerSettingsApi } from './lib/settings-api.js'
 import { registerHubTools } from './lib/tools.js'
 
@@ -26,11 +27,16 @@ export const inject = [
  * page API is registered through `ctx.inject(['connection'], ...)`.
  * `connection` is intentionally not in the static `inject` list: a missing
  * service would leave the whole plugin pending forever.
+ *
+ * The same optional pattern binds the DSH runtime's `workspaceRegistry` (and
+ * `sessions` when present) to the bridge's session service, so session
+ * archiving/deletion can actually reach the native Host APIs.
  */
 export async function apply(ctx, config = {}, runtime = {}) {
   const defineTool = await resolveDefineTool(runtime)
   const bridge = createBridge({ ctx, config, runtime })
   const disposeSettingsApi = registerSettingsApi({ ctx, bridge, runtime })
+  const disposeHostServices = registerDshHostServiceInjection({ ctx, bridge, runtime })
   const toolDisposers = registerHubTools({ ctx, bridge, defineTool })
   let disposePluginGuard
   try {
@@ -71,7 +77,18 @@ export async function apply(ctx, config = {}, runtime = {}) {
           `agent-hub: settings API disposal failed: ${error?.message ?? error}`,
         )
       })
-    stopping = Promise.allSettled([bridge.stop(), settingsDisposed]).then(() => undefined)
+    const hostServicesDisposed = Promise.resolve()
+      .then(() => disposeHostServices())
+      .catch((error) => {
+        bridge.logger?.warn?.(
+          `agent-hub: host service injection disposal failed: ${error?.message ?? error}`,
+        )
+      })
+    stopping = Promise.allSettled([
+      bridge.stop(),
+      settingsDisposed,
+      hostServicesDisposed,
+    ]).then(() => undefined)
     return stopping
   }
   if (typeof ctx.effect === 'function') {

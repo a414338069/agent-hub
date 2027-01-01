@@ -81,6 +81,10 @@ pub fn router(state: AppState) -> Router {
             post(handlers::cleanup_dsh_sessions),
         )
         .route(
+            "/api/dsh-sessions/cleanup-result",
+            post(handlers::dsh_sessions_cleanup_result),
+        )
+        .route(
             "/api/initiatives/{id}/work-packages",
             get(handlers::list_work_packages_for_initiative).post(handlers::create_work_packages),
         )
@@ -162,6 +166,10 @@ pub fn router(state: AppState) -> Router {
             "/api/harness/seats",
             get(harness::get_seats).put(harness::save_seats),
         )
+        .route(
+            "/api/harness/profiles",
+            get(harness::get_profiles).put(harness::save_profiles),
+        )
         .route("/api/harness/apply", post(harness::apply))
         .route("/api/harness/uninstall", post(harness::uninstall))
         .route("/api/runners/status", get(runners::status))
@@ -174,6 +182,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(web::index))
         .route("/panel", get(web::panel))
+        .route("/guide", get(web::guide))
         .route("/assets/{*path}", get(web::asset))
         .merge(api)
         .method_not_allowed_fallback(handlers::method_not_allowed)

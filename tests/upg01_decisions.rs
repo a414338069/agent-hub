@@ -20,6 +20,48 @@ fn force_counters(t: &TestHub, work_package_id: i64, gate: u32, review: u32, con
     .expect("seed counter history");
 }
 
+/// Drives a package through the default conflict budget: the first three
+/// conflicts keep returning to IN_DEV, the fourth blocks on human and opens a
+/// MERGE_CONFLICT decision.
+fn report_blocking_merge_conflict(t: &mut TestHub, work_package_id: i64, evidence: &str) {
+    for attempt in 1..=3_u32 {
+        let _ = t
+            .submit_work_package(work_package_id, &format!("s{attempt}"))
+            .unwrap();
+        let _ = t
+            .record_gate_passed(work_package_id, &format!("g{attempt}"))
+            .unwrap();
+        let _ = t
+            .approve_review(work_package_id, &format!("ok{attempt}"))
+            .unwrap();
+        let conflict = t
+            .report_merge_conflict(work_package_id, &format!("c{attempt}"))
+            .unwrap();
+        assert_eq!(conflict.status, WorkPackageStatus::InDev);
+        assert_eq!(conflict.blocked_from, None);
+        assert_eq!(conflict.conflict_retries, attempt);
+        assert!(t
+            .open_decision_for_work_package(work_package_id)
+            .unwrap()
+            .is_none());
+    }
+    let _ = t
+        .submit_work_package(work_package_id, "s4")
+        .unwrap();
+    let _ = t
+        .record_gate_passed(work_package_id, "g4")
+        .unwrap();
+    let _ = t
+        .approve_review(work_package_id, "ok4")
+        .unwrap();
+    let conflict = t
+        .report_merge_conflict(work_package_id, evidence)
+        .unwrap();
+    assert_eq!(conflict.status, WorkPackageStatus::BlockedOnHuman);
+    assert_eq!(conflict.blocked_from, Some(WorkPackageStatus::Merging));
+    assert_eq!(conflict.conflict_retries, 4);
+}
+
 fn resolved_event(t: &TestHub, work_package_id: i64, decision_id: i64) -> TimelineEvent {
     t.timeline_for_work_package(work_package_id)
         .expect("timeline")
@@ -244,19 +286,40 @@ fn merge_conflict_copy_is_chinese_and_reset_clears_only_conflict_budget() {
     let mut t = TestHub::new();
     let (_initiative, package) = create_initiative_with_package(&mut t.hub);
     let wp = t.claim_work_package(package.id).expect("claim");
-    let _ = t.submit_work_package(wp.id, "首次提交").unwrap();
-    let _ = t.record_gate_passed(wp.id, "首次门禁").unwrap();
-    let merging = t.approve_review(wp.id, "首次审阅").unwrap();
-    assert_eq!(merging.status, WorkPackageStatus::Merging);
-    let first = t.report_merge_conflict(wp.id, "第一次冲突").unwrap();
-    assert_eq!(first.status, WorkPackageStatus::InDev);
-    assert_eq!(first.conflict_retries, 1);
+
+    // Default max_conflict_retries=3: the first three conflicts stay
+    // self-resolvable and return to IN_DEV without opening a decision.
+    for attempt in 1..=3_u32 {
+        let _ = t
+            .submit_work_package(wp.id, &format!("第 {attempt} 次提交"))
+            .unwrap();
+        let _ = t
+            .record_gate_passed(wp.id, &format!("第 {attempt} 次门禁"))
+            .unwrap();
+        let merging = t
+            .approve_review(wp.id, &format!("第 {attempt} 次审阅"))
+            .unwrap();
+        assert_eq!(merging.status, WorkPackageStatus::Merging);
+        assert_eq!(merging.conflict_retries, attempt - 1);
+        let conflict = t
+            .report_merge_conflict(wp.id, &format!("第 {attempt} 次冲突"))
+            .unwrap();
+        assert_eq!(conflict.status, WorkPackageStatus::InDev);
+        assert_eq!(conflict.blocked_from, None);
+        assert_eq!(conflict.conflict_retries, attempt);
+        assert!(
+            t.open_decision_for_work_package(wp.id).unwrap().is_none(),
+            "conflict {attempt} within the default budget must not open a decision"
+        );
+    }
+
     let _ = t.submit_work_package(wp.id, "冲突自解后提交").unwrap();
     let _ = t.record_gate_passed(wp.id, "再次门禁通过").unwrap();
     let _ = t.approve_review(wp.id, "再次审阅通过").unwrap();
-    let second = t.report_merge_conflict(wp.id, "同一文件重复冲突").unwrap();
-    assert_eq!(second.status, WorkPackageStatus::BlockedOnHuman);
-    assert_eq!(second.blocked_from, Some(WorkPackageStatus::Merging));
+    let fourth = t.report_merge_conflict(wp.id, "同一文件重复冲突").unwrap();
+    assert_eq!(fourth.status, WorkPackageStatus::BlockedOnHuman);
+    assert_eq!(fourth.blocked_from, Some(WorkPackageStatus::Merging));
+    assert_eq!(fourth.conflict_retries, 4);
     let decision = t.open_decision_for_work_package(wp.id).unwrap().unwrap();
     assert_eq!(decision.kind, DecisionKind::MergeConflict);
     assert_eq!(
@@ -265,7 +328,7 @@ fn merge_conflict_copy_is_chinese_and_reset_clears_only_conflict_budget() {
     );
     assert_eq!(
         decision.background,
-        "合入集成分支时冲突持续存在，已尝试 2 次（max_conflict_retries=1）。最新证据：同一文件重复冲突"
+        "合入集成分支时冲突持续存在，已尝试 4 次（max_conflict_retries=3）。最新证据：同一文件重复冲突"
     );
     assert_eq!(
         decision.options,
@@ -853,15 +916,7 @@ fn merge_conflict_directive_and_architect_reset_return_to_in_dev() {
     let mut t = TestHub::new();
     let (_i1, p1) = create_initiative_with_package(&mut t.hub);
     let wp = t.claim_work_package(p1.id).unwrap();
-    let _ = t.submit_work_package(wp.id, "s1").unwrap();
-    let _ = t.record_gate_passed(wp.id, "g1").unwrap();
-    let _ = t.approve_review(wp.id, "ok").unwrap();
-    let _ = t.report_merge_conflict(wp.id, "c1").unwrap();
-    let _ = t.submit_work_package(wp.id, "s2").unwrap();
-    let _ = t.record_gate_passed(wp.id, "g2").unwrap();
-    let _ = t.approve_review(wp.id, "ok2").unwrap();
-    let conflict = t.report_merge_conflict(wp.id, "c2").unwrap();
-    assert_eq!(conflict.status, WorkPackageStatus::BlockedOnHuman);
+    let _ = report_blocking_merge_conflict(&mut t, wp.id, "c4");
     let decision = t.open_decision_for_work_package(wp.id).unwrap().unwrap();
     assert_eq!(decision.kind, DecisionKind::MergeConflict);
     assert_eq!(decision.owner_tier, OwnerTier::Architect);
@@ -884,19 +939,12 @@ fn merge_conflict_directive_and_architect_reset_return_to_in_dev() {
         "DIRECTIVE on MERGE_CONFLICT returns to IN_DEV"
     );
     assert_eq!(restored.blocked_from, None);
-    assert_eq!(restored.conflict_retries, 2);
+    assert_eq!(restored.conflict_retries, 4);
 
     // Architect RESET on a fresh MERGE_CONFLICT clears only conflict budget.
     let (_i2, p2) = create_initiative_with_package(&mut t.hub);
     let wp2 = t.claim_work_package(p2.id).unwrap();
-    let _ = t.submit_work_package(wp2.id, "s1").unwrap();
-    let _ = t.record_gate_passed(wp2.id, "g1").unwrap();
-    let _ = t.approve_review(wp2.id, "ok").unwrap();
-    let _ = t.report_merge_conflict(wp2.id, "c1").unwrap();
-    let _ = t.submit_work_package(wp2.id, "s2").unwrap();
-    let _ = t.record_gate_passed(wp2.id, "g2").unwrap();
-    let _ = t.approve_review(wp2.id, "ok2").unwrap();
-    let _ = t.report_merge_conflict(wp2.id, "c2").unwrap();
+    let _ = report_blocking_merge_conflict(&mut t, wp2.id, "c4");
     let decision = t.open_decision_for_work_package(wp2.id).unwrap().unwrap();
     assert_eq!(decision.owner_tier, OwnerTier::Architect);
     force_counters(&t, wp2.id, 7, 5, 4);

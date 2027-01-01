@@ -618,8 +618,13 @@ test('registerSettingsApi is a no-op without connection, and apply wires routes 
       'hub_save_handoff',
       'hub_submit',
     ])
-    assert.equal(ctxWithoutConnection.injectCalls.length, 1)
+    assert.deepEqual(
+      ctxWithoutConnection.injectCalls.map((call) => call.deps),
+      [['connection'], ['workspaceRegistry'], ['sessions']],
+    )
     assert.equal(ctxWithoutConnection.injectCalls[0].called, false)
+    assert.equal(ctxWithoutConnection.injectCalls[1].called, true)
+    assert.equal(ctxWithoutConnection.injectCalls[2].called, false)
     await stopWithout()
     await stopWithout()
   } finally {
@@ -643,8 +648,13 @@ test('registerSettingsApi is a no-op without connection, and apply wires routes 
       'hub_save_handoff',
       'hub_submit',
     ])
-    assert.equal(ctx.injectCalls.length, 1)
+    assert.deepEqual(
+      ctx.injectCalls.map((call) => call.deps),
+      [['connection'], ['workspaceRegistry'], ['sessions']],
+    )
     assert.equal(ctx.injectCalls[0].called, true)
+    assert.equal(ctx.injectCalls[1].called, true)
+    assert.equal(ctx.injectCalls[2].called, false)
     assert.deepEqual(
       [...ctx.connection.routes.keys()].sort(),
       [

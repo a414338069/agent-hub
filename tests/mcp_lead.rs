@@ -99,6 +99,52 @@ async fn mock_hub_handler(
         });
 
     match (method.as_str(), path.as_str()) {
+        ("GET", "/api/harness/profiles") => Json(json!({
+            "profiles": [
+                {
+                    "id": "pure-dsh",
+                    "name": "纯 DSH 闭环",
+                    "architect_harness": "dsh_desktop",
+                    "delivery_harnesses": ["dsh_desktop"]
+                },
+                {
+                    "id": "pure-pi",
+                    "name": "纯 Pi 闭环",
+                    "architect_harness": "pi_agent",
+                    "delivery_harnesses": ["pi_agent", "claude_code"]
+                }
+            ],
+            "seats": {
+                "architect": "dsh_desktop",
+                "tech_lead": "dsh_desktop",
+                "tech_leads": ["dsh_desktop", "pi_agent", "claude_code"],
+                "profiles": [
+                    {
+                        "id": "pure-dsh",
+                        "name": "纯 DSH 闭环",
+                        "architect_harness": "dsh_desktop",
+                        "delivery_harnesses": ["dsh_desktop"]
+                    },
+                    {
+                        "id": "pure-pi",
+                        "name": "纯 Pi 闭环",
+                        "architect_harness": "pi_agent",
+                        "delivery_harnesses": ["pi_agent", "claude_code"]
+                    }
+                ]
+            },
+            "prefs_path": "mock://harness-prefs.json"
+        }))
+        .into_response(),
+        ("POST", "/api/initiatives") => Json(json!({
+            "id": 8,
+            "code": echo.get("code").cloned().unwrap_or(Value::Null),
+            "status": "ACTIVE",
+            "profile_id": echo.get("profile_id").cloned().unwrap_or(Value::Null),
+            "delivery_harnesses": echo.get("delivery_harnesses").cloned().unwrap_or(Value::Null),
+            "echo": echo
+        }))
+        .into_response(),
         ("GET", "/api/work-packages/41") => Json(json!({
             "id": 41,
             "code": "WP-MOCK",
@@ -505,7 +551,7 @@ async fn mcp_lead_tools_list_is_isolated_from_architect_tools() {
     );
     assert_eq!(lead.shutdown().await, Some(0));
 
-    // Default architect mode still exposes all 12 tools even when binding env vars exist.
+    // Default architect mode still exposes all 13 tools even when binding env vars exist.
     let mut default_architect = McpSession::start(
         "http://127.0.0.1:9",
         &[],
@@ -517,7 +563,7 @@ async fn mcp_lead_tools_list_is_isolated_from_architect_tools() {
     .await;
     default_architect.initialize().await;
     let architect_tools = default_architect.list_tools().await;
-    assert_eq!(architect_tools.len(), 12);
+    assert_eq!(architect_tools.len(), 13);
     let expected: HashSet<String> = [
         "hub_create_initiative",
         "hub_upsert_work_packages",
@@ -531,6 +577,7 @@ async fn mcp_lead_tools_list_is_isolated_from_architect_tools() {
         "hub_list_decisions",
         "hub_handle_technical_decision",
         "hub_complete_initiative",
+        "hub_list_profiles",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -553,7 +600,7 @@ async fn mcp_lead_tools_list_is_isolated_from_architect_tools() {
     )
     .await;
     explicit_architect.initialize().await;
-    assert_eq!(explicit_architect.list_tools().await.len(), 12);
+    assert_eq!(explicit_architect.list_tools().await.len(), 13);
     assert_eq!(explicit_architect.shutdown().await, Some(0));
 }
 
@@ -611,6 +658,7 @@ async fn mcp_lead_denies_review_tools_and_forged_ids_without_any_http() {
             json!({"decision_id": 1, "action": "retry_with_guidance", "comment": "go"}),
         ),
         ("hub_complete_initiative", json!({"id": 7})),
+        ("hub_list_profiles", json!({})),
         ("hub_unknown_tool", json!({})),
     ];
     let mut id = 10;
@@ -997,7 +1045,7 @@ async fn mcp_architect_mode_keeps_architect_header_and_review_proxy() {
     let mock = MockHub::start().await;
     let mut mcp = McpSession::start(&mock.base, &[], &[]).await;
     mcp.initialize().await;
-    assert_eq!(mcp.list_tools().await.len(), 12);
+    assert_eq!(mcp.list_tools().await.len(), 13);
 
     let package = tool_success(&mcp.call(3, "hub_get_work_package", json!({"id": 41})).await);
     assert_eq!(package["id"], 41);
@@ -1304,5 +1352,174 @@ async fn mcp_lead_four_tools_real_http_closed_loop() {
     );
 
     assert_eq!(escalation_mcp.shutdown().await, Some(0));
+    assert_eq!(mcp.shutdown().await, Some(0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_architect_exposes_hub_list_profiles_and_profile_aware_create() {
+    let mock = MockHub::start().await;
+    let mut mcp = McpSession::start(&mock.base, &[], &[]).await;
+    mcp.initialize().await;
+
+    let tools = mcp.list_tools().await;
+    assert_eq!(tools.len(), 13);
+    assert!(tool_names(&tools).contains("hub_list_profiles"));
+    let profiles_tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "hub_list_profiles")
+        .expect("hub_list_profiles definition");
+    assert_eq!(profiles_tool["inputSchema"]["required"], json!([]));
+    assert_eq!(
+        profiles_tool["inputSchema"]["additionalProperties"],
+        json!(false)
+    );
+    let create_tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "hub_create_initiative")
+        .expect("hub_create_initiative definition");
+    assert_eq!(
+        create_tool["inputSchema"]["properties"]["profile_id"]["type"],
+        json!("string")
+    );
+    assert_eq!(
+        create_tool["inputSchema"]["properties"]["delivery_harnesses"]["type"],
+        json!("array")
+    );
+    assert_eq!(
+        create_tool["inputSchema"]["properties"]["delivery_harnesses"]["items"]["enum"],
+        json!([
+            "antigravity",
+            "dsh_desktop",
+            "claude_code",
+            "codex_cli",
+            "pi_agent"
+        ])
+    );
+
+    // hub_list_profiles is a thin proxy of GET /api/harness/profiles.
+    let listed = tool_success(&mcp.call(3, "hub_list_profiles", json!({})).await);
+    assert_eq!(listed["profiles"].as_array().unwrap().len(), 2);
+    assert_eq!(listed["profiles"][0]["id"], json!("pure-dsh"));
+    assert_eq!(listed["profiles"][1]["name"], json!("纯 Pi 闭环"));
+    assert_eq!(
+        listed["profiles"][1]["delivery_harnesses"],
+        json!(["pi_agent", "claude_code"])
+    );
+    assert_eq!(listed["prefs_path"], json!("mock://harness-prefs.json"));
+
+    // hub_create_initiative forwards the optional profile_id / delivery_harnesses.
+    let created = tool_success(
+        &mcp.call(
+            4,
+            "hub_create_initiative",
+            json!({
+                "title": "Routed via MCP",
+                "repo_path": "/tmp/routed-repo",
+                "base_branch": "main",
+                "blueprint_markdown": "# routed\n",
+                "profile_id": "纯 DSH 闭环",
+                "delivery_harnesses": ["dsh_desktop", "pi_agent"]
+            }),
+        )
+        .await,
+    );
+    assert_eq!(created["profile_id"], json!("纯 DSH 闭环"));
+    assert_eq!(
+        created["delivery_harnesses"],
+        json!(["dsh_desktop", "pi_agent"])
+    );
+    assert_eq!(created["echo"]["profile_id"], json!("纯 DSH 闭环"));
+    assert_eq!(
+        created["echo"]["delivery_harnesses"],
+        json!(["dsh_desktop", "pi_agent"])
+    );
+
+    // Legacy args without profiles keep null optional fields and still work.
+    let legacy = tool_success(
+        &mcp.call(
+            5,
+            "hub_create_initiative",
+            json!({
+                "title": "Legacy via MCP",
+                "repo_path": "/tmp/legacy-repo",
+                "base_branch": "main",
+                "blueprint_markdown": "# legacy\n"
+            }),
+        )
+        .await,
+    );
+    assert!(legacy["echo"]["profile_id"].is_null());
+    assert!(legacy["echo"]["delivery_harnesses"].is_null());
+
+    let recorded = mock.state.recorded();
+    let route_keys: Vec<(&str, &str)> = recorded
+        .iter()
+        .map(|request| (request.method.as_str(), request.path.as_str()))
+        .collect();
+    assert_eq!(
+        route_keys,
+        vec![
+            ("GET", "/api/harness/profiles"),
+            ("POST", "/api/initiatives"),
+            ("POST", "/api/initiatives"),
+        ]
+    );
+    for request in &recorded {
+        assert_eq!(
+            request.client_header.as_deref(),
+            Some("mcp-architect"),
+            "{request:?}"
+        );
+    }
+
+    // Argument validation happens before HTTP: unexpected fields and unknown
+    // harness ids are JSON-RPC invalid-params errors.
+    let extra = mcp
+        .call(6, "hub_list_profiles", json!({"profile_id": "pure-dsh"}))
+        .await;
+    let message = tool_rpc_error(&extra);
+    assert!(message.contains("invalid tool arguments"), "{message}");
+    let forged = mcp
+        .call(
+            7,
+            "hub_create_initiative",
+            json!({
+                "title": "Forged",
+                "repo_path": "/tmp/forged",
+                "base_branch": "main",
+                "blueprint_markdown": "# forged\n",
+                "work_package_id": 999
+            }),
+        )
+        .await;
+    let forged_message = tool_rpc_error(&forged);
+    assert!(
+        forged_message.contains("invalid tool arguments"),
+        "{forged_message}"
+    );
+    let bad_harness = mcp
+        .call(
+            8,
+            "hub_create_initiative",
+            json!({
+                "title": "Bad harness",
+                "repo_path": "/tmp/bad",
+                "base_branch": "main",
+                "blueprint_markdown": "# bad\n",
+                "delivery_harnesses": ["bogus"]
+            }),
+        )
+        .await;
+    let bad_harness_message = tool_rpc_error(&bad_harness);
+    assert!(
+        bad_harness_message.contains("invalid tool arguments"),
+        "{bad_harness_message}"
+    );
+    assert_eq!(
+        mock.state.recorded().len(),
+        recorded.len(),
+        "rejected arguments must not reach HTTP"
+    );
+
     assert_eq!(mcp.shutdown().await, Some(0));
 }
