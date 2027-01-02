@@ -3649,3 +3649,155 @@ async fn claim_hard_routing_rejects_foreign_or_anonymous_seats_with_403() {
     assert_eq!(claimed["status"], json!("IN_DEV"));
     assert!(claimed["claimed_harness"].is_null());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn completed_initiative_probes_real_git_main_merge_status() {
+    let repo = GitRepo::new();
+    let server = TestServer::start().await;
+    let http = &server.http;
+    let repo_path = repo.repo.to_string_lossy().into_owned();
+
+    // 1. Create ACTIVE initiative and verify main_merge_status is omitted.
+    let (status, created) = http
+        .post(
+            "/api/initiatives",
+            Some(json!({
+                "code": "REQ-MERGE-PROBE",
+                "title": "Main merge probe",
+                "repo_path": repo_path,
+                "base_branch": "main",
+                "blueprint_markdown": "# merge probe\n",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let initiative_id = created["id"].as_i64().unwrap();
+    let integration_branch = created["integration_branch"].as_str().unwrap().to_owned();
+    assert!(created.get("main_merge_status").is_none());
+
+    let (status, list_active) = http.get("/api/initiatives").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        list_active
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == initiative_id)
+            .unwrap()
+            .get("main_merge_status")
+            .is_none()
+    );
+    let (status, detail_active) = http.get(&format!("/api/initiatives/{initiative_id}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(detail_active.get("main_merge_status").is_none());
+
+    // Create hub/REQ-MERGE-PROBE with an unmerged commit.
+    repo.git(&repo.repo, &["checkout", "-b", &integration_branch]);
+    repo.write_file(&repo.repo, "feature.txt", "pending merge\n");
+    repo.commit_all(&repo.repo, "feat: add pending file");
+    repo.git(&repo.repo, &["checkout", "main"]);
+
+    // 2. Complete initiative -> pending across complete, list, and detail.
+    let (status, completed) = http
+        .post(&format!("/api/initiatives/{initiative_id}/complete"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{completed}");
+    assert_eq!(completed["status"], "COMPLETED");
+    assert_eq!(completed["main_merge_status"], "pending");
+
+    let (status, list_pending) = http.get("/api/initiatives").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        list_pending
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == initiative_id)
+            .unwrap()["main_merge_status"],
+        "pending"
+    );
+    let (status, detail_pending) = http.get(&format!("/api/initiatives/{initiative_id}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail_pending["main_merge_status"], "pending");
+
+    // 3. Merge integration branch into main -> merged.
+    repo.git(
+        &repo.repo,
+        &[
+            "merge",
+            "--no-ff",
+            &integration_branch,
+            "-m",
+            &format!("Merge branch '{integration_branch}' into main"),
+        ],
+    );
+    let (status, list_merged) = http.get("/api/initiatives").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        list_merged
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == initiative_id)
+            .unwrap()["main_merge_status"],
+        "merged"
+    );
+    let (status, detail_merged) = http.get(&format!("/api/initiatives/{initiative_id}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail_merged["main_merge_status"], "merged");
+
+    // 4. Delete integration branch after merge -> still merged via merge commit log.
+    repo.git(&repo.repo, &["branch", "-d", &integration_branch]);
+    let (status, list_deleted) = http.get("/api/initiatives").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        list_deleted
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == initiative_id)
+            .unwrap()["main_merge_status"],
+        "merged"
+    );
+    let (status, detail_deleted) = http.get(&format!("/api/initiatives/{initiative_id}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail_deleted["main_merge_status"], "merged");
+
+    // 5. Missing repo path after completion -> unknown without failing HTTP 200.
+    let gone_repo = GitRepo::new();
+    let gone_path = gone_repo.repo.to_string_lossy().into_owned();
+    let (status, gone_created) = http
+        .post(
+            "/api/initiatives",
+            Some(json!({
+                "code": "REQ-MERGE-GONE",
+                "title": "Gone repo probe",
+                "repo_path": gone_path,
+                "base_branch": "main",
+                "blueprint_markdown": "# gone\n",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{gone_created}");
+    let gone_id = gone_created["id"].as_i64().unwrap();
+    let (status, gone_done) = http
+        .post(&format!("/api/initiatives/{gone_id}/complete"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{gone_done}");
+    drop(gone_repo);
+
+    let (status, list_gone) = http.get("/api/initiatives").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        list_gone
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == gone_id)
+            .unwrap()["main_merge_status"],
+        "unknown"
+    );
+    let (status, detail_gone) = http.get(&format!("/api/initiatives/{gone_id}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail_gone["main_merge_status"], "unknown");
+}

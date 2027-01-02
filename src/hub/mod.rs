@@ -321,6 +321,7 @@ pub(crate) fn map_initiative_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<In
         profile_name: row.get(12)?,
         architect_harness,
         delivery_harnesses,
+        main_merge_status: None,
         created_at: row.get(15)?,
         updated_at: row.get(16)?,
     })

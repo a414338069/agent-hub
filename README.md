@@ -15,6 +15,13 @@ Agent Hub 把**席位**和**执行端**解耦：席位规定职责，执行端�
 
 主链路：`需求单 → 只读蓝图 → 工作包（独立 worktree）→ hub_submit 机械门禁 → 审阅 approve → 集成分支 hub/<REQ> → 人工最终验收`。工作包卡住或遇到蓝图未覆盖的分叉时，会生成结构化裁决单：纯技术/环境故障先由审阅席在预算内自主处置（默认每工作包最多 2 次），超出预算或遇到蓝图越界、审阅打回熔断、DSH 弹窗阻塞、高风险等主人层红线时才进入「待主人拍板」；审阅席升级时生成「人话视图」（发生了什么 / 影响范围 / 为什么需要你拍板 / 选项后果）。
 
+## v0.7.1 补丁更新
+
+- **真实 Git 主干合入探测（`MainMergeStatus`）**：已收口（`COMPLETED`）需求单由后端在释放 SQLite 读锁后批量探测本地 Git 真实状态（`merged` / `pending` / `unknown`），并按规范化仓库路径去重；对已删除的集成分支回退 `git log --fixed-strings --grep` 识别合入记录，Windows 下复用 `CREATE_NO_WINDOW` 静默执行。
+- **Ref 指纹内存缓存（`MainMergeProbeCache`）**：缓存结果以 `refs/heads/<base>`、`refs/heads/<integration>`、`packed-refs` 与 `reftable/tables.list` 文件指纹 + 60s TTL 失效，合并/删分支/删仓库即时更新，热调用耗时从 ~1.25s 降至 ~10ms。
+- **完成态文案降噪**：工作包完成态简化为「已合入集成分支」（所属需求单确认已合入主干时升级为「已合入主干」），需求单徽标按实测状态动态显示「已合入主干」/「已收口 · 待合入主干」/「已收口」。
+- **版本统一 0.7.1**：`Cargo.toml`、`Cargo.lock`（仅 root `agent-hub` 条目）、四个桥接 `package.json` 与 `scripts/agent-hub.iss` 统一为 `0.7.1`。
+
 ## v0.7.0 新特性
 
 - **多套工作流编队（`WorkflowProfile`）**：执行端装配升级为「工作流编队（可自由新增多套）+ 执行端底座装配（每个客户端只装一次）」双层结构。每套编队 = 1 个审阅席 + 1~N 个交付席，全部 5 端（Antigravity / DSH Desktop / Pi Agent / Claude Code / Codex）均可作审阅席，允许同一客户端跨套复用与同端双席（如「纯 DSH 闭环」「纯 Pi 闭环」）。新增 `GET/PUT /api/harness/profiles` 读写命名编队：`GET` 返回 `{profiles, seats, prefs_path}`，`PUT` 接受 `{profiles: [...]}` 或裸数组并保留其它偏好；列表第一套为默认编队（缺省 `id="default"`、名称「默认编队」）。缺 `profiles` 的旧 `harness-prefs.json` 自动合成 1 套默认编队保持向后兼容；`profiles` 非空时有效交付席池 `effective_tech_leads()` 取全部编队 `delivery_harnesses` 的有序去重并集，确保本地 Worker 托管器自动维持所有被引用 CLI 交付席在线。`PUT /api/harness/profiles` 校验至少 1 套、名称非空、id 唯一（留空按名称生成）、交付席去重保序且至少 1 项；非法请求返回 `400` 且不改动已存偏好；`PUT /api/harness/seats` 未带 `profiles` 时保留已有自定义编队。
@@ -63,7 +70,7 @@ Agent Hub 把**席位**和**执行端**解耦：席位规定职责，执行端�
 
 ### 安装版（推荐）
 
-1. 双击 `AgentHub-Setup-win-x64.exe`（0.7.0；由 `scripts\build-installer.ps1` 默认生成到 `%LOCALAPPDATA%\agent-hub-dist\`；直接编译 `scripts\agent-hub.iss` 时输出到 `dist\`）。
+1. 双击 `AgentHub-Setup-win-x64.exe`（0.7.1；由 `scripts\build-installer.ps1` 默认生成到 `%LOCALAPPDATA%\agent-hub-dist\`；直接编译 `scripts\agent-hub.iss` 时输出到 `dist\`）。
 2. 按向导完成安装：按当前用户安装，不需要管理员权限，默认目录为 `%LOCALAPPDATA%\Programs\agent-hub`；可按需勾选桌面图标与安装后启动。
 3. 启动后确认右下角系统托盘图标已出现。数据默认存放在 `%LOCALAPPDATA%\agent-hub\`（`agent-hub.db`、`worktrees\`、`webview2\`、`desktop.log`）。
 

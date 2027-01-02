@@ -118,6 +118,14 @@ impl InitiativeStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MainMergeStatus {
+    Merged,
+    Pending,
+    Unknown,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum WorkPackageStatus {
@@ -627,6 +635,11 @@ pub struct Initiative {
     /// legacy unrestricted routing; `Some` rejects anonymous or other seats.
     #[serde(default)]
     pub delivery_harnesses: Option<Vec<HarnessId>>,
+    /// Live Git probe result for `COMPLETED` initiatives (`merged`, `pending`,
+    /// or `unknown`). Populated at HTTP read time; `None` for non-completed
+    /// initiatives or direct storage reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_merge_status: Option<MainMergeStatus>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }

@@ -1638,7 +1638,7 @@
   white-space: nowrap;
 }
 
-/* F2 · 完成态明确区分「已合入集成分支 · 待主人合入主干」 */
+/* F2 · 完成态明确区分「已合入集成分支」与「已合入主干」 */
 .done-main {
   grid-area: title;
   display: flex;
@@ -1648,11 +1648,15 @@
 }
 
 .done-state {
-  color: var(--warn);
+  color: var(--muted);
   font-size: var(--fs-12);
   font-weight: 600;
   line-height: 1.35;
   overflow-wrap: anywhere;
+}
+
+.done-state.is-merged {
+  color: var(--ok);
 }
 
 .done-state.is-cancelled {

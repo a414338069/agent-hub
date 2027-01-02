@@ -128,7 +128,14 @@ pub(crate) async fn list_initiatives(
                     .split(',')
                     .any(|item| item.trim().eq_ignore_ascii_case("blueprint"))
         });
-    let initiatives = state.with_read(move |hub| hub.list_initiatives()).await?;
+    let mut initiatives = state.with_read(move |hub| hub.list_initiatives()).await?;
+    let cache = state.main_merge_cache();
+    let initiatives = tokio::task::spawn_blocking(move || {
+        cache.probe_initiatives(&mut initiatives);
+        initiatives
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("blocking operation failed: {error}")))?;
     let mut payload = serde_json::to_value(&initiatives)
         .map_err(|error| ApiError::from(crate::HubError::Serialization(error.to_string())))?;
     if !include_blueprint {
@@ -148,7 +155,14 @@ pub(crate) async fn get_initiative(
     Path(raw_id): Path<String>,
 ) -> Result<Json<Initiative>, ApiError> {
     let id = parse_id(&raw_id)?;
-    let initiative = state.with_read(move |hub| hub.get_initiative(id)).await?;
+    let mut initiative = state.with_read(move |hub| hub.get_initiative(id)).await?;
+    let cache = state.main_merge_cache();
+    let initiative = tokio::task::spawn_blocking(move || {
+        cache.probe_initiative(&mut initiative);
+        initiative
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("blocking operation failed: {error}")))?;
     Ok(Json(initiative))
 }
 
@@ -238,7 +252,14 @@ pub(crate) async fn complete_initiative(
     Path(raw_id): Path<String>,
 ) -> Result<Json<Initiative>, ApiError> {
     let id = parse_id(&raw_id)?;
-    let initiative = operations::complete_initiative(&state, id).await?;
+    let mut initiative = operations::complete_initiative(&state, id).await?;
+    let cache = state.main_merge_cache();
+    let initiative = tokio::task::spawn_blocking(move || {
+        cache.probe_initiative(&mut initiative);
+        initiative
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("blocking operation failed: {error}")))?;
     Ok(Json(initiative))
 }
 

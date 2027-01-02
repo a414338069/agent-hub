@@ -95,7 +95,7 @@ fn embedded_pi_bridge_ships_ten_runtime_files_without_tests() {
         .find(|(path, _)| path == "package.json")
         .expect("embedded package.json");
     let text = std::str::from_utf8(&package.1).expect("package.json is UTF-8");
-    assert!(text.contains("\"version\": \"0.7.0\""), "{text}");
+    assert!(text.contains("\"version\": \"0.7.1\""), "{text}");
     assert!(text.contains("\"extensions\""), "pi extension manifest is preserved: {text}");
 
     // DSH bridge remains 17 files and never embeds its test trees either.
@@ -314,10 +314,10 @@ fn pi_agent_architect_only_assembly_never_releases_or_removes_delivery_extension
 
 #[test]
 fn v050_versions_and_packaging_scripts_are_aligned() {
-    assert_eq!(env!("CARGO_PKG_VERSION"), "0.7.0");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "0.7.1");
 
     let cargo_toml = include_str!("../Cargo.toml");
-    assert!(cargo_toml.contains("version = \"0.7.0\""), "Cargo.toml must be 0.7.0");
+    assert!(cargo_toml.contains("version = \"0.7.1\""), "Cargo.toml must be 0.7.1");
     assert!(!cargo_toml.contains("version = \"0.6.1\""), "Cargo.toml still carries 0.6.1");
     let cargo_lock = include_str!("../Cargo.lock");
     let agent_hub_entry = cargo_lock
@@ -325,8 +325,8 @@ fn v050_versions_and_packaging_scripts_are_aligned() {
         .nth(1)
         .expect("Cargo.lock agent-hub entry");
     assert!(
-        agent_hub_entry.trim_start().starts_with("version = \"0.7.0\""),
-        "Cargo.lock agent-hub must be 0.7.0: {:.120}",
+        agent_hub_entry.trim_start().starts_with("version = \"0.7.1\""),
+        "Cargo.lock agent-hub must be 0.7.1: {:.120}",
         agent_hub_entry
     );
     let dsh_pkg = include_str!("../dsh-hub-bridge/package.json");
@@ -339,13 +339,13 @@ fn v050_versions_and_packaging_scripts_are_aligned() {
         ("codex-hub-bridge/package.json", codex_pkg),
         ("claude-hub-bridge/package.json", claude_pkg),
     ] {
-        assert!(source.contains("\"version\": \"0.7.0\""), "{label} must be 0.7.0");
+        assert!(source.contains("\"version\": \"0.7.1\""), "{label} must be 0.7.1");
         assert!(!source.contains("\"version\": \"0.6.1\""), "{label} still carries 0.6.1");
         assert!(!source.contains("\"version\": \"0.6.0\""), "{label} still carries 0.6.0");
         assert!(!source.contains("\"version\": \"0.5.0\""), "{label} still carries 0.5.0");
     }
     let iss = include_str!("../scripts/agent-hub.iss");
-    assert!(iss.contains("#define MyAppVersion \"0.7.0\""), "installer version must be 0.7.0");
+    assert!(iss.contains("#define MyAppVersion \"0.7.1\""), "installer version must be 0.7.1");
     assert!(!iss.contains("\"0.6.1\""), "installer must not keep the old 0.6.1 version");
     assert!(!iss.contains("\"0.6.0\""), "installer must not keep the old 0.6.0 version");
     assert!(!iss.contains("\"0.5.0\""), "installer must not keep the old version");

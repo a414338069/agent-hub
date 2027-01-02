@@ -389,6 +389,7 @@ struct StateInner {
     read_cursor: AtomicUsize,
     events: EventBus,
     git: SharedGitEngine,
+    main_merge_cache: Arc<crate::git_ops::MainMergeProbeCache>,
     repo_locks: Mutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>,
     /// One-shot waiters for `dsh_sessions_cleanup` receipts keyed by
     /// `request_id`; only populated while a request waits with `wait_ms > 0`.
@@ -441,6 +442,7 @@ impl AppState {
                 read_cursor: AtomicUsize::new(0),
                 events,
                 git,
+                main_merge_cache: Arc::new(crate::git_ops::MainMergeProbeCache::new()),
                 repo_locks: Mutex::new(HashMap::new()),
                 dsh_cleanup_waiters: Mutex::new(HashMap::new()),
                 runners: OnceLock::new(),
@@ -511,6 +513,10 @@ impl AppState {
 
     pub(crate) fn git(&self) -> &SharedGitEngine {
         &self.inner.git
+    }
+
+    pub(crate) fn main_merge_cache(&self) -> Arc<crate::git_ops::MainMergeProbeCache> {
+        Arc::clone(&self.inner.main_merge_cache)
     }
 
     /// Serialize Git mutations only within the same canonical repository.

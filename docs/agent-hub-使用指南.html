@@ -3,8 +3,8 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Agent Hub 使用指南 · v0.7.0</title>
-<meta name="description" content="Agent Hub v0.7.0 主人使用指南：术语速查、首次装配、日常 5 步、命令与排障、维护者与版本参考。">
+<title>Agent Hub 使用指南 · v0.7.1</title>
+<meta name="description" content="Agent Hub v0.7.1 主人使用指南：术语速查、首次装配、日常 5 步、命令与排障、维护者与版本参考。">
 <meta name="color-scheme" content="light dark">
 <link rel="stylesheet" href="../web/assets/tokens.css">
 <script>
@@ -336,7 +336,7 @@
       <path d="M12.05 17.15 17.246 20.15 17.246 26.15 12.05 29.15Z" fill="#E3EFE9"/>
       <path d="M23.95 17.15 29.146 20.15 29.146 26.15 23.95 29.15 18.754 26.15 18.754 20.15Z" fill="#F7FCF8"/>
       <path d="M23.95 17.15 29.146 20.15 29.146 26.15 23.95 29.15Z" fill="#E3EFE9"/>
-    </svg><span>Agent Hub 使用指南</span><span class="ver">v0.7.0</span></a>
+    </svg><span>Agent Hub 使用指南</span><span class="ver">v0.7.1</span></a>
     <nav class="nav-links" aria-label="页头快捷链接">
       <a class="ext" href="http://127.0.0.1:7788/" target="_blank" rel="noopener">打开主看板</a>
       <button type="button" class="theme-btn" id="themeBtn" aria-pressed="false" title="切换深浅主题（与看板共用 agent-hub-theme）">
@@ -375,7 +375,7 @@
   <main id="main" class="content">
 
     <div class="hero" id="hero">
-      <div class="tag">v0.7.0 · 主人使用指南</div>
+      <div class="tag">v0.7.1 · 主人使用指南</div>
       <h1>Agent Hub 使用指南</h1>
       <p class="hero-lead">你只做三件事：<b>起点定蓝图</b>、<b>红线点拍板</b>、<b>终点做验收</b>。中间的拆解、实现、门禁、审阅与接力由审阅席和交付席自动推进，服务只监听本机 <code>127.0.0.1</code>。</p>
       <div class="quick-actions">
@@ -384,7 +384,7 @@
         <span class="addr-row"><code class="addr">http://127.0.0.1:7788</code><button type="button" class="copy-btn" data-copy="http://127.0.0.1:7788" aria-label="复制主看板地址">复制地址</button></span>
       </div>
       <div class="meta-bar">
-        <span class="pill ok">v0.7.0 · 5/5 执行端均可作审阅席 · 四端自动交付 · 本地 Worker 托管器</span>
+        <span class="pill ok">v0.7.1 · 5/5 执行端均可作审阅席 · 四端自动交付 · 本地 Worker 托管器</span>
         <span class="pill">仅本机 127.0.0.1 · 永不自动 git push · 不替你合并主干</span>
         <span class="pill warn">待你拍板：主人层红线裁决单</span>
       </div>
@@ -570,7 +570,7 @@
               <tr><th scope="row"><span class="status-chip status-chip--gate_checking">GATE_CHECKING</span></th><td>门禁检查中</td><td>开发中</td><td>机械门禁校验中；失败会退回交付席自修。</td></tr>
               <tr><th scope="row"><span class="status-chip status-chip--in_review">IN_REVIEW</span></th><td>待审阅</td><td>待审阅</td><td>等待审阅席审阅；通过后自动合入集成分支。</td></tr>
               <tr><th scope="row"><span class="status-chip status-chip--merging">MERGING</span></th><td>合入中</td><td>待审阅</td><td>审阅已通过；中台正在合入集成分支。</td></tr>
-              <tr><th scope="row"><span class="status-chip status-chip--done">DONE</span></th><td>已完成</td><td>已完成</td><td>已合入集成分支 · 待主人合入主干</td></tr>
+              <tr><th scope="row"><span class="status-chip status-chip--done">DONE</span></th><td>已完成</td><td>已完成</td><td>已合入集成分支；需求单收口后由中台自动检测是否已合入主干（显示「已合入主干」或「已收口 · 待合入主干」）。</td></tr>
               <tr><th scope="row"><span class="status-chip status-chip--blocked_on_human">BLOCKED_ON_HUMAN</span></th><td>待裁决</td><td>待裁决</td><td>等你拍板；到「待主人拍板」批复对应裁决单。</td></tr>
               <tr><th scope="row"><span class="status-chip status-chip--paused">PAUSED</span></th><td>已暂停</td><td>待裁决</td><td>单包已暂停；在卡片上点恢复后继续。</td></tr>
               <tr><th scope="row"><span class="status-chip status-chip--cancelled">CANCELLED</span></th><td>已取消</td><td>已完成</td><td>已取消，不再派发；临时 worktree 与分支由清理任务回收。</td></tr>
@@ -1087,6 +1087,13 @@ Get-Content "$env:LOCALAPPDATA\agent-hub\desktop.log" -Tail 40</pre></div>
         <summary><span class="summary-text">版本变更记录：v0.7.0、v0.6.1 与五段 0.x 历史</span></summary>
         <div class="d-body">
           <div class="changelog">
+            <h3>0.7.1 补丁更新 · 真实 Git 主干合入探测、缓存与完成态文案降噪</h3>
+            <ul>
+              <li><b>真实 Git 主干合入探测</b>：已收口需求单由后端批量探测本地 Git 是否已合入主干（<code>merged</code> / <code>pending</code> / <code>unknown</code>），并按规范化仓库路径去重；已删集成分支回退 <code>git log --fixed-strings --grep</code> 识别。</li>
+              <li><b>Ref 指纹缓存与文案降噪</b>：基于 <code>refs/heads</code>、<code>packed-refs</code> 与 <code>reftable/tables.list</code> 文件指纹 + 60s TTL 缓存，热调用耗时从 ~1.25s 降至 ~10ms；工作包完成态简化为「已合入集成分支」（已合主干时升级为「已合入主干」），需求单徽标动态显示「已合入主干」/「已收口 · 待合入主干」/「已收口」；版本统一 <code>0.7.1</code>。</li>
+            </ul>
+          </div>
+          <div class="changelog">
             <h3>0.7.0 新特性 · 多套工作流编队、全 5 端审阅席原生 MCP 与固定侧边栏开关</h3>
             <ul>
               <li><b>多套工作流编队（<code>WorkflowProfile</code>）</b>：执行端装配升级为「工作流编队（可自由新增多套）+ 执行端底座装配（每个客户端只装一次）」双层结构；每套编队 = 1 个审阅席 + 1~N 个交付席，全部 5 端均可作审阅席并允许跨套复用与同端双席。新增 <code>GET/PUT /api/harness/profiles</code>；缺 <code>profiles</code> 的旧偏好自动合成 1 套默认编队；有效交付席池取全部编队 <code>delivery_harnesses</code> 的有序去重并集。</li>
@@ -1134,7 +1141,7 @@ Get-Content "$env:LOCALAPPDATA\agent-hub\desktop.log" -Tail 40</pre></div>
           <p>安装版与便携包由仓库脚本产出；日常使用不需要执行它们。</p>
           <ul>
             <li><code>.\scripts\package-desktop.ps1</code>：构建带折纸蜂巢图标的 release 双二进制，打包到 <code>%LOCALAPPDATA%\Programs\agent-hub\</code>，内含三件套（<code>agent-hub-desktop.exe</code>、<code>WebView2Loader.dll</code>、<code>agent-hub.exe</code>）、<code>skills\</code> 与四套纯净桥接运行期目录：<code>dsh-hub-bridge</code>（<b>17 个</b>文件，含 <code>lib/usage.js</code>）、<code>pi-hub-bridge</code>（<b>10 个</b>文件，含 <code>worker.mjs</code>）、<code>codex-hub-bridge</code>（9 个文件）、<code>claude-hub-bridge</code>（9 个文件）；均不含 <code>test\</code> / <code>test-kit\</code>，并执行 <code>icacls</code> 低完整性检查。支持 <code>-OutDir</code>。</li>
-            <li><code>.\scripts\build-installer.ps1</code>：检测到 Inno Setup 6 的 <code>ISCC.exe</code> 时编译免管理员单文件安装包 <code>%LOCALAPPDATA%\agent-hub-dist\AgentHub-Setup-win-x64.exe</code>（0.7.0；本机可先 <code>winget install JRSoftware.InnoSetup</code>）；否则回退生成带 <code>SHA256SUMS.txt</code> 的便携包 <code>AgentHub-portable-win-x64.zip</code>。支持 <code>-OutDir</code>。</li>
+            <li><code>.\scripts\build-installer.ps1</code>：检测到 Inno Setup 6 的 <code>ISCC.exe</code> 时编译免管理员单文件安装包 <code>%LOCALAPPDATA%\agent-hub-dist\AgentHub-Setup-win-x64.exe</code>（0.7.1；本机可先 <code>winget install JRSoftware.InnoSetup</code>）；否则回退生成带 <code>SHA256SUMS.txt</code> 的便携包 <code>AgentHub-portable-win-x64.zip</code>。支持 <code>-OutDir</code>。</li>
             <li><b>避免 Low Mandatory Level 目录：</b>不要把桌面端放在带该完整性标签的目录中运行，否则 Windows UIPI 会拦截对 Explorer 的托盘注册，导致右下角看不到托盘图标；请安装或解压到 <code>%LOCALAPPDATA%\Programs\agent-hub</code> 这类普通 Medium 完整性目录。</li>
             <li><b>macOS：</b>GUI <code>.app</code> 启动时补全登录 shell PATH 与 <code>/opt/homebrew/bin</code>、<code>/usr/local/bin</code>、<code>~/.volta/bin</code>、<code>~/.local/bin</code>、<code>~/.nvm/versions/node/*/bin</code> 并透传给托管 Worker；macOS / Unix 使用独立进程组与 stdin 生命线，停止时先 <code>SIGTERM</code>、宽限 5 秒后 <code>SIGKILL</code>。打包脚本在 <code>.app</code> 内随带 <code>dsh-hub-bridge</code>（17 个）、<code>codex-hub-bridge</code>（9 个）、<code>claude-hub-bridge</code>（9 个）三套运行期资产；详见仓库 <a href="./MACOS-PACKAGING.md" data-repo-path="docs/MACOS-PACKAGING.md">MACOS-PACKAGING.md</a>。</li>
           </ul>
@@ -1220,7 +1227,7 @@ Get-Content "$env:LOCALAPPDATA\agent-hub\desktop.log" -Tail 40</pre></div>
     </section>
 
     <footer class="foot">
-      <p>Agent Hub 使用指南 · v0.7.0 · 权威源：<a href="../GLOSSARY.md" data-repo-path="GLOSSARY.md">GLOSSARY.md</a> · <a href="./SPEC.md" data-repo-path="docs/SPEC.md">SPEC.md</a><span class="foot-src-extra">；试飞脚本与验收底稿见 <a href="./E2E-RUNBOOK.md" data-repo-path="docs/E2E-RUNBOOK.md">E2E-RUNBOOK.md</a></span></p>
+      <p>Agent Hub 使用指南 · v0.7.1 · 权威源：<a href="../GLOSSARY.md" data-repo-path="GLOSSARY.md">GLOSSARY.md</a> · <a href="./SPEC.md" data-repo-path="docs/SPEC.md">SPEC.md</a><span class="foot-src-extra">；试飞脚本与验收底稿见 <a href="./E2E-RUNBOOK.md" data-repo-path="docs/E2E-RUNBOOK.md">E2E-RUNBOOK.md</a></span></p>
       <p class="foot-links"><a href="http://127.0.0.1:7788/" target="_blank" rel="noopener">打开主看板</a><span>·</span><a href="http://127.0.0.1:7788/guide" data-guide-self>在线版 /guide</a><span>·</span><span>集成分支 <code>hub/&lt;REQ&gt;</code> · 临时分支 <code>hub-wp/&lt;REQ&gt;/&lt;WP&gt;</code></span></p>
     </footer>
 

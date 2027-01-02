@@ -11,7 +11,10 @@ mod local;
 mod model;
 
 pub use error::GitOpsError;
-pub use local::LocalGitEngine;
+pub use local::{
+    LocalGitEngine, MainMergeProbeCache, probe_initiative_main_merge_status,
+    probe_initiatives_main_merge_status,
+};
 pub use model::{
     BranchSetup, CleanupReport, GateEvidence, GateLimits, GateOutcome, GitEngineConfig,
     MergeCompletion, MergeOutcome, PreparedWorktree, default_worktree_root,

@@ -17,7 +17,7 @@
     GATE_CHECKING: '门禁检查中',
     IN_REVIEW: '待审阅',
     MERGING: '合入中',
-    DONE: '已合入集成分支 · 待主人合入主干',
+    DONE: '已合入集成分支',
     BLOCKED_ON_HUMAN: '待裁决',
     PAUSED: '已暂停',
     CANCELLED: '已取消',
@@ -26,14 +26,16 @@
   const INITIATIVE_STATUS = {
     ACTIVE: '进行中',
     PAUSED: '已急停',
-    COMPLETED: '已收口 · 待主人合入主干',
+    COMPLETED: '已收口',
     CANCELLED: '已取消',
   };
 
-  // 完成态不再含糊地说「已完成」：系统只把工作包合入集成分支，主干由主人本地验收后手动合入。
+  // 工作包合入集成分支后由需求单级检测是否已合入主干（main），避免在每条工作包重复挂「待合入主干」。
   const MERGE_STATE_LABELS = {
-    integration: '已合入集成分支 · 待主人合入主干',
+    integration: '已合入集成分支',
+    pending: '已收口 · 待合入主干',
     main: '已合入主干',
+    closed: '已收口',
   };
 
   const SESSION_STATUS = {
@@ -936,8 +938,40 @@
     return initiative ? initiative.code : `#${id}`;
   }
 
-  function initiativeStatusLabel(status) {
-    return INITIATIVE_STATUS[status] || status || '未知';
+  function initiativeMainMergeStatus(initiative) {
+    if (initiative && initiative.main_merge_status === 'merged') return 'merged';
+    if (initiative && initiative.main_merge_status === 'pending') return 'pending';
+    if (initiative && initiative.status === 'COMPLETED' && hasText(initiative.base_branch) && initiative.base_branch === initiative.integration_branch) {
+      return 'merged';
+    }
+    return 'unknown';
+  }
+
+  function initiativeStatusLabel(statusOrInitiative) {
+    if (statusOrInitiative && typeof statusOrInitiative === 'object') {
+      if (statusOrInitiative.status === 'COMPLETED') {
+        const merge = initiativeMainMergeStatus(statusOrInitiative);
+        if (merge === 'merged') return MERGE_STATE_LABELS.main;
+        if (merge === 'pending') return MERGE_STATE_LABELS.pending;
+        return MERGE_STATE_LABELS.closed;
+      }
+      return INITIATIVE_STATUS[statusOrInitiative.status] || statusOrInitiative.status || '未知';
+    }
+    return INITIATIVE_STATUS[statusOrInitiative] || statusOrInitiative || '未知';
+  }
+
+  function initiativeStatusBadge(initiative) {
+    if (initiative && initiative.status === 'COMPLETED') {
+      const merge = initiativeMainMergeStatus(initiative);
+      if (merge === 'merged') {
+        return `<span class="badge badge--ok" data-initiative-status="COMPLETED" data-main-merge="merged" title="集成分支 ${esc(initiative.integration_branch)} 已合入主干（${esc(initiative.base_branch)}）">已合入主干</span>`;
+      }
+      if (merge === 'pending') {
+        return `<span class="badge badge--warn" data-initiative-status="COMPLETED" data-main-merge="pending" title="集成分支 ${esc(initiative.integration_branch)} 仍有提交未合入主干（${esc(initiative.base_branch)}），请本地验收后手动合入">已收口 · 待合入主干</span>`;
+      }
+      return `<span class="badge badge--info" data-initiative-status="COMPLETED" data-main-merge="unknown" title="需求单已收口（未检测到本地分支状态，可能已清理或仓库不可访问）">已收口</span>`;
+    }
+    return tokenPill(initiative ? initiative.status : '');
   }
 
   function seatLabel(seat) {
@@ -2035,7 +2069,7 @@
       const selected = state.filter === initiative.id;
       const progress = initiativeProgress(initiative, stats);
       const statusKey = esc(String(initiative.status || '').toLowerCase());
-      const statusText = esc(initiativeStatusLabel(initiative.status));
+      const statusText = esc(initiativeStatusLabel(initiative));
       const percent = Math.max(0, Math.min(100, progress.percent));
       const usage = usageOfInitiative(initiative.id);
       const profileBound = initiativeProfileBound(initiative);
@@ -2123,7 +2157,7 @@
           <button type="button" class="initiative-title-btn" data-action="open-initiative-detail" data-initiative-id="${initiative.id}" title="点击查看需求说明、目标、项目路径与蓝图文档：${esc(initiative.title)}">
             <strong class="initiative-title">${esc(initiative.title)}</strong>
           </button>
-          ${tokenPill(initiative.status)}
+          ${initiativeStatusBadge(initiative)}
         </div>
         <div class="initiative-actions">
           <button type="button" class="btn btn--sm initiative-doc-btn" data-action="open-initiative-detail" data-initiative-id="${initiative.id}" title="查看需求说明、项目仓库与完整蓝图文档">${ICONS.doc}<span>需求蓝图</span></button>
@@ -2762,23 +2796,25 @@
     const selected = state.selectedPackageId === pkg.id;
     const cancelled = pkg.status === 'CANCELLED';
     const initiative = findInitiative(pkg.initiative_id);
-    // 常规需求单的集成分支不同于主干（main），完成态只承诺「已合入集成分支 · 待主人合入主干」；
-    // 仅当需求单的基准分支与集成分支同名（本就直连主干）时才显示「已合入主干」。
-    const mergedToMain = Boolean(initiative && hasText(initiative.base_branch) && initiative.base_branch === initiative.integration_branch);
+    // 工作包完成态只表示已合入集成分支；当需求单已检测到合入主干时升级为「已合入主干」。
+    const mergedToMain = Boolean(initiative && initiativeMainMergeStatus(initiative) === 'merged');
+    const sameBranch = Boolean(initiative && hasText(initiative.base_branch) && initiative.base_branch === initiative.integration_branch);
     const time = compactTimeParts(pkg.updated_at);
     const stamp = formatTime(pkg.updated_at);
     const statusText = cancelled ? '已取消' : (mergedToMain ? MERGE_STATE_LABELS.main : MERGE_STATE_LABELS.integration);
     const markTitle = cancelled
       ? '已取消'
       : (mergedToMain
-        ? `${MERGE_STATE_LABELS.main}（需求单基准分支与集成分支同名）`
+        ? (sameBranch
+          ? `${MERGE_STATE_LABELS.main}（需求单基准分支与集成分支同名）`
+          : `${MERGE_STATE_LABELS.main}（集成分支已合入 ${initiative.base_branch}）`)
         : `${MERGE_STATE_LABELS.integration}；主人本地验收后手动合入主干（main）才算${MERGE_STATE_LABELS.main}`);
     return `<article class="pkg-card pkg-card--done${cancelled ? ' pkg-card--cancelled' : ''}${selected ? ' is-selected' : ''}" data-action="open-package" data-package-id="${pkg.id}" tabindex="0" aria-label="打开工作包 ${esc(pkg.code)}：${esc(pkg.title)} · ${statusText}">
       <span class="done-mark" title="${esc(markTitle)}">${cancelled ? ICONS.close : ICONS.check}</span>
       <span class="pkg-code">${esc(pkg.code)}</span>
       <div class="done-main">
         <h4 class="done-title" title="${esc(pkg.title)}">${esc(pkg.title)}</h4>
-        <span class="done-state${cancelled ? ' is-cancelled' : ''}" title="${esc(markTitle)}">${esc(statusText)}</span>
+        <span class="done-state${cancelled ? ' is-cancelled' : (mergedToMain ? ' is-merged' : '')}" title="${esc(markTitle)}">${esc(statusText)}</span>
       </div>
       <time class="done-time" datetime="${esc(isoTime(pkg.updated_at))}" title="更新于 ${esc(stamp)}"><span>${esc(time.date)}</span><span>${esc(time.time)}</span></time>
     </article>`;
@@ -2837,7 +2873,7 @@
       const progress = initiativeProgress(initiative, stats);
       const percent = Math.max(0, Math.min(100, progress.percent));
       const statusKey = esc(String(initiative.status || '').toLowerCase());
-      const statusText = esc(initiativeStatusLabel(initiative.status));
+      const statusText = esc(initiativeStatusLabel(initiative));
       const packages = visible
         .filter((pkg) => pkg.initiative_id === initiative.id)
         .slice()
@@ -3240,7 +3276,7 @@
         <span class="eyebrow">需求单详情</span>
         <h2 id="drawer-title" class="drawer-title"><span class="mono">${esc(initiative.code)}</span> ${esc(initiative.title)}</h2>
         <div class="drawer-meta">
-          ${tokenPill(initiative.status)}
+          ${initiativeStatusBadge(initiative)}
           <span class="badge ${initiative.blueprint_locked ? 'badge--accent' : 'badge--warn'}">蓝图 v${formatNumber(initiative.blueprint_version)} · ${initiative.blueprint_locked ? '已锁定' : '未锁定'}</span>
           <span>创建于 ${esc(formatTime(initiative.created_at))}</span>
           ${isTerminalInit ? `<button type="button" class="btn btn--xs btn--ghost init-meta-action" data-action="cleanup-dsh-sessions" data-initiative-id="${initiative.id}" title="批量归档或删除该需求单在 DSH 中产生的历史会话">清理 DSH 会话</button>` : ''}
@@ -3530,7 +3566,7 @@
     const bpTools = hasBp
       ? `<button type="button" class="btn btn--xs btn--ghost push-right" data-action="toggle-blueprint-raw" title="切换 Markdown 渲染 / 源码视图">${ICONS.code}<span>${state.blueprintRawMode ? '渲染视图' : '查看源码'}</span></button>
          <button type="button" class="btn btn--xs btn--ghost" data-action="copy-blueprint" data-initiative-id="${initiative.id}" title="复制蓝图 Markdown 原文">${ICONS.copy}<span>复制</span></button>`
-      : `<span class="badge push-right">${esc(initiativeStatusLabel(initiative.status))}</span>`;
+      : `<span class="badge push-right">${esc(initiativeStatusLabel(initiative))}</span>`;
     return `<section class="detail-section" aria-label="所属需求单蓝图">
       <div class="detail-section-head">
         <h3>需求蓝图</h3>
@@ -4337,7 +4373,7 @@
       || (item.status === 'PAUSED' && item.paused_from === 'READY_FOR_DEV')
     ));
     const initiativeListText = activeInitiatives
-      .map((item) => `${item.code}（${initiativeStatusLabel(item.status)} · 并发 ${formatNumber(item.max_concurrency)}）`)
+      .map((item) => `${item.code}（${initiativeStatusLabel(item)} · 并发 ${formatNumber(item.max_concurrency)}）`)
       .join('、');
     const pendingCodes = pending.slice(0, 8).map((item) => item.code);
     const pendingMore = pending.length > pendingCodes.length ? ` 等 ${formatNumber(pending.length)} 个` : '';
@@ -4625,7 +4661,7 @@
     const target = activeInitiatives.some((item) => item.id === initiativeId) ? initiativeId : activeInitiatives[0].id;
     const options = state.initiatives.map((item) => ({
       value: String(item.id),
-      label: `${item.code} · ${item.title}${item.status === 'ACTIVE' ? '' : `（${initiativeStatusLabel(item.status)}，不可新增）`}`,
+      label: `${item.code} · ${item.title}${item.status === 'ACTIVE' ? '' : `（${initiativeStatusLabel(item)}，不可新增）`}`,
       disabled: item.status !== 'ACTIVE',
     }));
     const body = [
@@ -4704,7 +4740,7 @@
       subtitle: `${initiative.code} · ${initiative.title}`,
       submitLabel: '确认收口',
       body: `<p class="confirm-summary">将需求单 <code class="inline-code">${esc(initiative.code)}</code> 标记为已收口，清理残留的临时 worktree 与分支，并自动同步审阅席 Token 账本。</p>
-        <div class="warn-callout">收口不会自动把集成分支合入主干（main），需主人本地验收后手动合入。合入前界面只会把工作包显示为「${esc(MERGE_STATE_LABELS.integration)}」，不会冒充「${esc(MERGE_STATE_LABELS.main)}」。</div>
+        <div class="warn-callout">收口不会自动把集成分支合入主干（main），需主人本地验收后手动合入。合入前需求单会显示为「${esc(MERGE_STATE_LABELS.pending)}」，检测到合入后自动变为「${esc(MERGE_STATE_LABELS.main)}」。</div>
         ${verdict}<p class="confirm-detail">收口后需求单不再接受新增工作包或流转；页面不提供回退。</p>`,
       onSubmit: async () => {
         const updated = await api(`/api/initiatives/${initiativeId}/complete`, { method: 'POST' });

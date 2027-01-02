@@ -1069,7 +1069,6 @@ fn ai_slop_cleanup_flattens_decoration_typescale_responsive_and_help_contracts()
         "待审阅",
         "合入中",
         "已合入集成分支",
-        "待主人合入主干",
         "待裁决",
         "已暂停",
         "已取消",
@@ -1821,8 +1820,8 @@ fn docs_and_installer_reflect_v040_two_tier_usage_and_one_click_plugin() {
         "README must describe the 0.3 sidebar + dual-view workspace"
     );
     assert!(
-        INSTALLER_ISS.contains("#define MyAppVersion \"0.7.0\""),
-        "scripts/agent-hub.iss must bump MyAppVersion to 0.7.0"
+        INSTALLER_ISS.contains("#define MyAppVersion \"0.7.1\""),
+        "scripts/agent-hub.iss must bump MyAppVersion to 0.7.1"
     );
     assert!(
         !INSTALLER_ISS.contains("\"0.6.0\""),
@@ -4043,17 +4042,24 @@ fn slop02_main_workbench_fixes_human_copy_safety_and_sse_resilience_contracts() 
         "toolbar decision capsule must not mix in global OPEN decisions"
     );
 
-    // F2：完成态区分「已合入集成分支 · 待主人合入主干」与「已合入主干」，收口模态写明不会自动合入 main。
+    // F2：工作包显示「已合入集成分支」，需求单收口后按真实 Git 状态区分「已合入主干」/「已收口 · 待合入主干」/「已收口」。
     for needle in [
-        "DONE: '已合入集成分支 · 待主人合入主干'",
-        "COMPLETED: '已收口 · 待主人合入主干'",
-        "integration: '已合入集成分支 · 待主人合入主干'",
+        "DONE: '已合入集成分支'",
+        "COMPLETED: '已收口'",
+        "integration: '已合入集成分支'",
+        "pending: '已收口 · 待合入主干'",
         "main: '已合入主干'",
-        "const mergedToMain = Boolean(initiative && hasText(initiative.base_branch) && initiative.base_branch === initiative.integration_branch);",
+        "closed: '已收口'",
+        "function initiativeMainMergeStatus(initiative)",
+        "function initiativeStatusBadge(initiative)",
+        "data-main-merge=\"merged\"",
+        "data-main-merge=\"pending\"",
+        "data-main-merge=\"unknown\"",
+        "const mergedToMain = Boolean(initiative && initiativeMainMergeStatus(initiative) === 'merged');",
         "const statusText = cancelled ? '已取消' : (mergedToMain ? MERGE_STATE_LABELS.main : MERGE_STATE_LABELS.integration);",
         "收口不会自动把集成分支合入主干（main），需主人本地验收后手动合入",
-        "不会冒充「${esc(MERGE_STATE_LABELS.main)}」",
-        "<span class=\"done-state${cancelled ? ' is-cancelled' : ''}\"",
+        "检测到合入后自动变为「${esc(MERGE_STATE_LABELS.main)}」",
+        "<span class=\"done-state${cancelled ? ' is-cancelled' : (mergedToMain ? ' is-merged' : '')}\"",
     ] {
         assert!(
             APP_JS.contains(needle),
@@ -4061,6 +4067,7 @@ fn slop02_main_workbench_fixes_human_copy_safety_and_sse_resilience_contracts() 
         );
     }
     assert!(!APP_JS.contains("DONE: '已完成'"), "DONE must not be labelled 已完成");
+    assert!(!APP_JS.contains("待主人合入主干"), "stale hard-coded 待主人合入主干 label must be removed");
     assert!(
         INDEX_HTML.contains("已合入集成分支") && INDEX_HTML.contains("已合入主干"),
         "index help reference must explain integration-branch merge vs main merge"
@@ -4562,7 +4569,7 @@ async fn guide_route_serves_the_embedded_guide_with_online_stylesheet_and_hashed
 
     let body = response.text().await.expect("read guide HTML");
     assert!(body.starts_with("<!DOCTYPE html>"));
-    assert!(body.contains("<title>Agent Hub 使用指南 · v0.7.0</title>"));
+    assert!(body.contains("<title>Agent Hub 使用指南 · v0.7.1</title>"));
     assert!(body.contains("lang=\"zh-CN\""));
     assert!(body.contains("id=\"main\""));
     assert!(body.contains("id=\"guideSearch\""));
@@ -4892,7 +4899,7 @@ fn usage_guide_v070_uses_tokens_semantic_colors_and_matches_glossary() {
     // F8/F12/F13/F26: shared stylesheet stays in source, hero tag is honest,
     // body uses --font-sans, semantic status/redline tokens drive chips.
     assert!(GUIDE_HTML.contains("<link rel=\"stylesheet\" href=\"../web/assets/tokens.css\">"));
-    assert!(GUIDE_HTML.contains("<div class=\"tag\">v0.7.0 · 主人使用指南</div>"));
+    assert!(GUIDE_HTML.contains("<div class=\"tag\">v0.7.1 · 主人使用指南</div>"));
     assert!(!GUIDE_HTML.contains("共享 tokens.css（缺样式表也能读）"));
     assert!(!GUIDE_HTML.contains("零外部依赖"));
     assert!(GUIDE_HTML.contains("font-family: var(--font-sans,"));
@@ -5067,7 +5074,7 @@ fn usage_guide_v070_polish_f1_to_f5_f11_f12_contracts() {
     }
 
     // F3: no first-screen tokens.css self-narration; table 2 uses owner language.
-    assert!(GUIDE_HTML.contains("<div class=\"tag\">v0.7.0 · 主人使用指南</div>"));
+    assert!(GUIDE_HTML.contains("<div class=\"tag\">v0.7.1 · 主人使用指南</div>"));
     assert!(!GUIDE_HTML.contains("共享 tokens.css（缺样式表也能读）"));
     assert!(GUIDE_HTML.contains("<link rel=\"stylesheet\" href=\"../web/assets/tokens.css\">"));
     let status_start = GUIDE_HTML.find("id=\"status-legend\"").expect("status legend");
@@ -5081,7 +5088,7 @@ fn usage_guide_v070_polish_f1_to_f5_f11_f12_contracts() {
         "table 2 must stop exposing raw --status-*-fg variables"
     );
     assert!(status_legend.contains("含义与下一步"));
-    assert!(status_legend.contains("已合入集成分支 · 待主人合入主干"));
+    assert!(status_legend.contains("已合入集成分支；需求单收口后由中台自动检测是否已合入主干（显示「已合入主干」或「已收口 · 待合入主干」）。"));
     for label in [
         "还没排期",
         "等待前置工作包合入集成分支后自动解锁",
@@ -5183,7 +5190,7 @@ fn usage_guide_v070_polish_f1_to_f5_f11_f12_contracts() {
     assert!(!toc_active.contains("border-left"));
 
     // F12: footer first paragraph is rephrased so E2E-RUNBOOK.md is not a lone trailing word.
-    assert!(GUIDE_HTML.contains("Agent Hub 使用指南 · v0.7.0 · 权威源："));
+    assert!(GUIDE_HTML.contains("Agent Hub 使用指南 · v0.7.1 · 权威源："));
     assert!(GUIDE_HTML.contains(
         "试飞脚本与验收底稿见 <a href=\"./E2E-RUNBOOK.md\" data-repo-path=\"docs/E2E-RUNBOOK.md\">E2E-RUNBOOK.md</a>"
     ));

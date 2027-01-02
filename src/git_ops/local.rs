@@ -1,8 +1,11 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
 
 use super::model::{
     BranchSetup, CleanupReport, GateEvidence, GateLimits, GateOutcome, GitEngineConfig,
@@ -11,7 +14,9 @@ use super::model::{
 use super::{GitGateEngine, GitOpsError, GitPhaseEngine};
 use crate::error::HubError;
 use crate::hub::Hub;
-use crate::model::{Initiative, WorkPackage, WorkPackageStatus};
+use crate::model::{
+    Initiative, InitiativeStatus, MainMergeStatus, WorkPackage, WorkPackageStatus,
+};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -1532,6 +1537,481 @@ impl GitPhaseEngine for LocalGitEngine {
             &initiative.integration_branch,
             &initiative.base_branch,
         )
+    }
+}
+
+const MAIN_MERGE_CACHE_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct MergeProbeKey {
+    repo_key: String,
+    base_branch: String,
+    integration_branch: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RefFingerprint {
+    base_ref_content: Option<String>,
+    integration_ref_content: Option<String>,
+    packed_refs_meta: Option<(u64, Option<SystemTime>)>,
+    reftable_meta: Option<(u64, Option<SystemTime>)>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedMergeStatus {
+    fingerprint: RefFingerprint,
+    status: MainMergeStatus,
+    cached_at: Instant,
+}
+
+struct PendingProbe {
+    idx: usize,
+    key: MergeProbeKey,
+    fingerprint: Option<RefFingerprint>,
+}
+
+/// In-memory cache of live Git main-merge probes invalidated by ref
+/// fingerprints (`refs/heads/<base>`, `refs/heads/<integration>`,
+/// `packed-refs`, and `reftable/tables.list`) and a short TTL.
+#[derive(Default)]
+pub struct MainMergeProbeCache {
+    entries: Mutex<HashMap<MergeProbeKey, CachedMergeStatus>>,
+}
+
+impl MainMergeProbeCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn probe_initiative(&self, initiative: &mut Initiative) {
+        self.probe_initiatives(std::slice::from_mut(initiative));
+    }
+
+    pub fn probe_initiatives(&self, initiatives: &mut [Initiative]) {
+        probe_initiatives_impl(initiatives, Some(self));
+    }
+
+    #[cfg(test)]
+    fn cache_len(&self) -> usize {
+        self.entries
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .len()
+    }
+
+    #[cfg(test)]
+    fn cached_at(&self, key: &MergeProbeKey) -> Option<Instant> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(key)
+            .map(|entry| entry.cached_at)
+    }
+}
+
+fn resolve_git_dir(repo: &Path) -> Option<PathBuf> {
+    let dot_git = repo.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    if dot_git.is_file() {
+        let text = fs::read_to_string(&dot_git).ok()?;
+        let raw = text
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("gitdir:"))?
+            .trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(raw);
+        return Some(if path.is_absolute() {
+            path
+        } else {
+            repo.join(path)
+        });
+    }
+    None
+}
+
+fn file_meta_sig(path: &Path) -> Option<(u64, Option<SystemTime>)> {
+    fs::metadata(path)
+        .ok()
+        .map(|meta| (meta.len(), meta.modified().ok()))
+}
+
+fn read_ref_content(git_dir: &Path, branch: &str) -> Option<String> {
+    fs::read_to_string(git_dir.join("refs/heads").join(branch))
+        .ok()
+        .map(|content| content.trim().to_owned())
+}
+
+fn compute_ref_fingerprint(
+    repo: &Path,
+    base_branch: &str,
+    integration_branch: &str,
+) -> Option<RefFingerprint> {
+    let git_dir = resolve_git_dir(repo)?;
+    Some(RefFingerprint {
+        base_ref_content: read_ref_content(&git_dir, base_branch),
+        integration_ref_content: read_ref_content(&git_dir, integration_branch),
+        packed_refs_meta: file_meta_sig(&git_dir.join("packed-refs")),
+        reftable_meta: file_meta_sig(&git_dir.join("reftable/tables.list")),
+    })
+}
+
+fn run_git_probe(repo: &Path, args: &[&str]) -> Option<ProcOutput> {
+    let output = git_command(repo).args(args).output().ok()?;
+    Some(ProcOutput {
+        success: output.status.success(),
+        code: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    })
+}
+
+/// Probe a single initiative's live Git main-merge status without caching.
+pub fn probe_initiative_main_merge_status(initiative: &mut Initiative) {
+    probe_initiatives_main_merge_status(std::slice::from_mut(initiative));
+}
+
+/// Batch-probe live Git main-merge status for `COMPLETED` initiatives without caching.
+///
+/// Groups initiatives by normalized `repo_path` (case-insensitive on Windows)
+/// so each repository runs `git show-ref` once and each unique base branch runs
+/// `git for-each-ref --merged=...` once. Uses [`git_command`] so Windows spawns
+/// with `CREATE_NO_WINDOW`.
+pub fn probe_initiatives_main_merge_status(initiatives: &mut [Initiative]) {
+    probe_initiatives_impl(initiatives, None);
+}
+
+fn probe_initiatives_impl(initiatives: &mut [Initiative], cache: Option<&MainMergeProbeCache>) {
+    let mut by_repo: BTreeMap<String, (PathBuf, Vec<PendingProbe>)> = BTreeMap::new();
+    let mut candidates: Vec<(usize, PathBuf, MergeProbeKey, Option<RefFingerprint>)> = Vec::new();
+
+    for (idx, initiative) in initiatives.iter_mut().enumerate() {
+        if initiative.status != InitiativeStatus::Completed {
+            initiative.main_merge_status = None;
+            continue;
+        }
+        let repo_path = initiative.repo_path.trim();
+        let base_branch = initiative.base_branch.trim();
+        let integration_branch = initiative.integration_branch.trim();
+
+        if !base_branch.is_empty() && base_branch == integration_branch {
+            initiative.main_merge_status = Some(MainMergeStatus::Merged);
+            continue;
+        }
+        let repo_buf = PathBuf::from(repo_path);
+        if repo_path.is_empty()
+            || base_branch.is_empty()
+            || integration_branch.is_empty()
+            || base_branch.starts_with('-')
+            || integration_branch.starts_with('-')
+            || !repo_buf.is_dir()
+        {
+            initiative.main_merge_status = Some(MainMergeStatus::Unknown);
+            continue;
+        }
+
+        let key = MergeProbeKey {
+            repo_key: normalized_path(&repo_buf),
+            base_branch: base_branch.to_owned(),
+            integration_branch: integration_branch.to_owned(),
+        };
+        let fingerprint = cache
+            .and_then(|_| compute_ref_fingerprint(&repo_buf, base_branch, integration_branch));
+        candidates.push((idx, repo_buf, key, fingerprint));
+    }
+
+    if let Some(cache) = cache {
+        let guard = cache.entries.lock().unwrap_or_else(|err| err.into_inner());
+        for (idx, repo_buf, key, fingerprint) in candidates {
+            if let Some(ref fp) = fingerprint
+                && let Some(entry) = guard.get(&key)
+                && entry.fingerprint == *fp
+                && entry.cached_at.elapsed() < MAIN_MERGE_CACHE_TTL
+            {
+                initiatives[idx].main_merge_status = Some(entry.status);
+                continue;
+            }
+            by_repo
+                .entry(key.repo_key.clone())
+                .or_insert_with(|| (repo_buf, Vec::new()))
+                .1
+                .push(PendingProbe {
+                    idx,
+                    key,
+                    fingerprint,
+                });
+        }
+    } else {
+        for (idx, repo_buf, key, fingerprint) in candidates {
+            by_repo
+                .entry(key.repo_key.clone())
+                .or_insert_with(|| (repo_buf, Vec::new()))
+                .1
+                .push(PendingProbe {
+                    idx,
+                    key,
+                    fingerprint,
+                });
+        }
+    }
+
+    if by_repo.is_empty() {
+        return;
+    }
+
+    let mut updates: Vec<(MergeProbeKey, RefFingerprint, MainMergeStatus)> = Vec::new();
+    for (_repo_key, (repo, pending)) in by_repo {
+        let Some(refs_output) = run_git_probe(&repo, &["show-ref", "--heads"]) else {
+            for item in pending {
+                initiatives[item.idx].main_merge_status = Some(MainMergeStatus::Unknown);
+                if let Some(fp) = item.fingerprint {
+                    updates.push((item.key, fp, MainMergeStatus::Unknown));
+                }
+            }
+            continue;
+        };
+        if refs_output.code != Some(0) && refs_output.code != Some(1) {
+            for item in pending {
+                initiatives[item.idx].main_merge_status = Some(MainMergeStatus::Unknown);
+                if let Some(fp) = item.fingerprint {
+                    updates.push((item.key, fp, MainMergeStatus::Unknown));
+                }
+            }
+            continue;
+        }
+
+        let existing_heads: HashSet<String> = refs_output
+            .stdout
+            .lines()
+            .filter_map(|line| {
+                let (_, reference) = line.split_once(char::is_whitespace)?;
+                reference
+                    .trim()
+                    .strip_prefix("refs/heads/")
+                    .map(str::to_owned)
+            })
+            .collect();
+
+        let mut merged_into_base: HashMap<String, Option<HashSet<String>>> = HashMap::new();
+        for item in &pending {
+            let base_branch = &item.key.base_branch;
+            if !existing_heads.contains(base_branch) || merged_into_base.contains_key(base_branch)
+            {
+                continue;
+            }
+            let merged_flag = format!("--merged=refs/heads/{base_branch}");
+            let result = run_git_probe(
+                &repo,
+                &[
+                    "for-each-ref",
+                    &merged_flag,
+                    "--format=%(refname:short)",
+                    "refs/heads",
+                ],
+            )
+            .filter(|output| output.success)
+            .map(|output| {
+                output
+                    .stdout
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_owned)
+                    .collect::<HashSet<String>>()
+            });
+            merged_into_base.insert(base_branch.clone(), result);
+        }
+
+        for item in pending {
+            let base_branch = item.key.base_branch.as_str();
+            let integration_branch = item.key.integration_branch.as_str();
+
+            let status = if !existing_heads.contains(base_branch) {
+                MainMergeStatus::Unknown
+            } else if existing_heads.contains(integration_branch) {
+                match merged_into_base.get(base_branch) {
+                    Some(Some(set)) if set.contains(integration_branch) => MainMergeStatus::Merged,
+                    Some(Some(_)) => MainMergeStatus::Pending,
+                    _ => MainMergeStatus::Unknown,
+                }
+            } else {
+                let base_ref = format!("refs/heads/{base_branch}");
+                let log_output = run_git_probe(
+                    &repo,
+                    &[
+                        "log",
+                        &base_ref,
+                        "--fixed-strings",
+                        "--grep",
+                        integration_branch,
+                        "-n",
+                        "1",
+                        "--format=%H",
+                    ],
+                );
+                match log_output {
+                    Some(output) if output.success && !output.stdout.trim().is_empty() => {
+                        MainMergeStatus::Merged
+                    }
+                    _ => MainMergeStatus::Unknown,
+                }
+            };
+            initiatives[item.idx].main_merge_status = Some(status);
+            if let Some(fp) = item.fingerprint {
+                updates.push((item.key, fp, status));
+            }
+        }
+    }
+
+    if let Some(cache) = cache
+        && !updates.is_empty()
+    {
+        let now = Instant::now();
+        let mut guard = cache.entries.lock().unwrap_or_else(|err| err.into_inner());
+        for (key, fingerprint, status) in updates {
+            guard.insert(
+                key,
+                CachedMergeStatus {
+                    fingerprint,
+                    status,
+                    cached_at: now,
+                },
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod main_merge_cache_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "agent-hub-{prefix}-{}-{id}-{nanos}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn git(repo: &Path, args: &[&str]) {
+        let output = git_command(repo).args(args).output().expect("spawn git");
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn make_completed_initiative(repo_path: &Path, integration_branch: &str) -> Initiative {
+        Initiative {
+            id: 1,
+            code: "REQ-CACHE".into(),
+            title: "cache test".into(),
+            repo_path: repo_path.to_string_lossy().into_owned(),
+            base_branch: "main".into(),
+            integration_branch: integration_branch.into(),
+            blueprint_markdown: String::new(),
+            blueprint_version: 1,
+            blueprint_locked: true,
+            status: InitiativeStatus::Completed,
+            max_concurrency: 1,
+            profile_id: None,
+            profile_name: None,
+            architect_harness: None,
+            delivery_harnesses: None,
+            main_merge_status: None,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn cache_reuses_entry_and_invalidates_on_ref_change_delete_and_repo_removal() {
+        let temp = TempDir::new("merge-cache");
+        let repo = &temp.0;
+        git(repo, &["init", "-b", "main"]);
+        git(repo, &["config", "user.email", "test@example.com"]);
+        git(repo, &["config", "user.name", "Test"]);
+        fs::write(repo.join("a.txt"), "init\n").unwrap();
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-m", "init"]);
+        git(repo, &["checkout", "-b", "hub/REQ-CACHE"]);
+        fs::write(repo.join("b.txt"), "feature\n").unwrap();
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-m", "feature"]);
+        git(repo, &["checkout", "main"]);
+
+        let cache = MainMergeProbeCache::new();
+        let key = MergeProbeKey {
+            repo_key: normalized_path(repo),
+            base_branch: "main".into(),
+            integration_branch: "hub/REQ-CACHE".into(),
+        };
+
+        // First call misses cache and probes Pending.
+        let mut init = make_completed_initiative(repo, "hub/REQ-CACHE");
+        cache.probe_initiative(&mut init);
+        assert_eq!(init.main_merge_status, Some(MainMergeStatus::Pending));
+        assert_eq!(cache.cache_len(), 1);
+        let first_ts = cache.cached_at(&key).expect("cached timestamp");
+
+        // Second call with identical refs hits the cache (same cached_at).
+        init.main_merge_status = None;
+        cache.probe_initiative(&mut init);
+        assert_eq!(init.main_merge_status, Some(MainMergeStatus::Pending));
+        assert_eq!(cache.cached_at(&key), Some(first_ts));
+
+        // Merging updates refs/heads/main -> immediate invalidation to Merged.
+        git(
+            repo,
+            &[
+                "merge",
+                "--no-ff",
+                "hub/REQ-CACHE",
+                "-m",
+                "Merge branch 'hub/REQ-CACHE' into main",
+            ],
+        );
+        init.main_merge_status = None;
+        cache.probe_initiative(&mut init);
+        assert_eq!(init.main_merge_status, Some(MainMergeStatus::Merged));
+        let merged_ts = cache.cached_at(&key).expect("refreshed timestamp");
+
+        // Deleting integration branch updates refs/heads/hub/REQ-CACHE -> re-probes Merged.
+        git(repo, &["branch", "-d", "hub/REQ-CACHE"]);
+        init.main_merge_status = None;
+        cache.probe_initiative(&mut init);
+        assert_eq!(init.main_merge_status, Some(MainMergeStatus::Merged));
+        assert!(cache.cached_at(&key).unwrap() >= merged_ts);
+
+        // Removing the repo directory immediately returns Unknown without spawning git.
+        drop(temp);
+        init.main_merge_status = None;
+        cache.probe_initiative(&mut init);
+        assert_eq!(init.main_merge_status, Some(MainMergeStatus::Unknown));
     }
 }
 
